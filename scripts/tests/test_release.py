@@ -329,7 +329,8 @@ class RecoveryTests(unittest.TestCase):
 class CleanCheckoutTests(unittest.TestCase):
     def test_private_environment_drops_credentials_and_source_overrides(self):
         private_home = Path("/private-fixture")
-        program_dirs = {"PROGRAMFILES": r"C:\Program Files", "PROGRAMFILES(X86)": r"C:\Program Files (x86)"}
+        program_dirs = {"PROGRAMFILES": r"C:\Program Files", "PROGRAMFILES(X86)": r"C:\Program Files (x86)",
+                        "LIB": r"C:\SDK\Lib"}
         with patch.dict(os.environ, {"KEY_KIMI_CODE": "secret", "OPENAI_API_KEY": "secret",
                 "CARGO_INCREMENTAL": "1", "CARGO_PROFILE_RELEASE_LTO": "off",
                 "RUSTFLAGS": "override", "PLUGINS_DIR": "/user", "APPLE_PASSWORD": "secret",

@@ -32,7 +32,18 @@ jobs:
       - name: Pinned Rust components
         run: rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
       - name: Fixed commit, private HOME, complete gate
+        if: runner.os != 'Windows'
         run: python scripts/check-clean.py
+      - name: Fixed commit with the Microsoft C++ toolchain
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $visualStudio = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $visualStudio) { throw 'Visual Studio with x64 C++ tools is required' }
+          $developerCommand = Join-Path $visualStudio 'Common7\Tools\VsDevCmd.bat'
+          & cmd.exe /d /c ('call "{0}" -no_logo -arch=x64 -host_arch=x64 && python scripts/check-clean.py' -f $developerCommand)
+          exit $LASTEXITCODE
       - name: Preserve check evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
