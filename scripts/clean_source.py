@@ -14,6 +14,9 @@ def isolated_env(home, *, signing=False):
             "PATHEXT", "LANG", "LC_ALL", "USER", "LOGNAME", "CI", "GITHUB_ACTIONS",
             "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "CARGO_NET_OFFLINE",
             "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"}
+    if os.name == "nt":
+        # Rust locates Visual Studio's vswhere.exe through these system paths.
+        keep.update(("PROGRAMFILES", "PROGRAMFILES(X86)"))
     npm_options = {"proxy", "https_proxy", "fetch_retries", "fetch_timeout", "fetch_retry_mintimeout",
                    "fetch_retry_maxtimeout", "audit", "fund", "cache"}
     keep.update(name for name in os.environ if name.lower().removeprefix("npm_config_") in npm_options)
