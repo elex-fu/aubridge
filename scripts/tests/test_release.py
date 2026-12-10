@@ -328,15 +328,16 @@ class RecoveryTests(unittest.TestCase):
 
 class CleanCheckoutTests(unittest.TestCase):
     def test_private_environment_drops_credentials_and_source_overrides(self):
+        private_home = Path("/private-fixture")
         with patch.dict(os.environ, {"KEY_KIMI_CODE": "secret", "OPENAI_API_KEY": "secret",
                 "CARGO_INCREMENTAL": "1", "CARGO_PROFILE_RELEASE_LTO": "off",
                 "RUSTFLAGS": "override", "PLUGINS_DIR": "/user", "APPLE_PASSWORD": "secret",
                 "npm_config_userconfig": "/secret/npmrc", "npm_config_fetch_header_token": "secret"}):
-            env = clean_source.isolated_env(Path("/private-fixture"))
+            env = clean_source.isolated_env(private_home)
         for name in ("KEY_KIMI_CODE", "OPENAI_API_KEY", "RUSTFLAGS", "PLUGINS_DIR", "CARGO_PROFILE_RELEASE_LTO",
                      "APPLE_PASSWORD", "npm_config_userconfig", "npm_config_fetch_header_token"):
             self.assertNotIn(name, env)
-        self.assertEqual(env["HOME"], "/private-fixture")
+        self.assertEqual(env["HOME"], str(private_home))
         self.assertEqual(env["CARGO_INCREMENTAL"], "0")
         self.assertIn("localhost", env["NO_PROXY"])
 
