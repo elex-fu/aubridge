@@ -9,12 +9,13 @@ import { Proxy } from "./Proxy";
 import { Settings } from "./Settings";
 import type { AgentPrerequisite } from "./agent-flow";
 import type { AnalyticsRange } from "./analytics-types";
+import type { SourceDestination } from "./SourceAttention";
 
 // Keep navigation shared by Agent actions and the six existing pages.
 export type AppTab = "agents" | "providers" | "models" | "proxy" | "plugins" | "settings";
 
 const TABS: { key: AppTab; label: string }[] = [
-  { key: "agents", label: "Agents" },
+  { key: "agents", label: "应用" },
   { key: "providers", label: "模型源" },
   { key: "models", label: "模型" },
   { key: "proxy", label: "代理" },
@@ -28,8 +29,9 @@ export function App() {
   const main = useRef<HTMLElement>(null);
   const originScroll = useRef(0);
   const reportFocus = useRef<HTMLElement | null>(null);
+  const sourceFocus = useRef<HTMLElement | null>(null);
   const sequence = useRef(0);
-  const [returnIntent, setReturnIntent] = useState<{ kind: "source"; agent: AgentPrerequisite } | { kind: "analytics" } | null>(null);
+  const [returnIntent, setReturnIntent] = useState<{ kind: "source"; agent?: AgentPrerequisite; startAdding: boolean; target?: SourceDestination } | { kind: "analytics" } | null>(null);
   const [refreshRevision, setRefreshRevision] = useState(0);
   const [sourceBusy, setSourceBusy] = useState(false);
   const [modelsBusy, setModelsBusy] = useState(false);
@@ -39,10 +41,11 @@ export function App() {
   const resumeOrigin = () => {
     if (!returnIntent || navigationBusy) return;
     const returningToReport = returnIntent.kind === "analytics";
+    const focus = returningToReport ? reportFocus.current : sourceFocus.current;
     setTab("agents"); setReturnIntent(null); setRefreshRevision(current => current + 1);
     window.requestAnimationFrame(() => {
       if (main.current) main.current.scrollTop = originScroll.current;
-      if (returningToReport && reportFocus.current?.isConnected) reportFocus.current.focus({ preventScroll: true });
+      if (focus?.isConnected) focus.focus({ preventScroll: true });
     });
   };
   const navigate = (next: AppTab) => {
@@ -51,9 +54,10 @@ export function App() {
     setReturnIntent(null); setHistoryEntry(null); setTab(next);
     window.requestAnimationFrame(() => { if (main.current) main.current.scrollTop = 0; });
   };
-  const prepareSources = (agent: AgentPrerequisite) => {
+  const prepareSources = (agent?: AgentPrerequisite, startAdding = false, target?: SourceDestination) => {
     originScroll.current = main.current?.scrollTop || 0;
-    setReturnIntent({ kind: "source", agent }); setTab("providers");
+    sourceFocus.current = target && document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setReturnIntent({ kind: "source", agent, startAdding, target }); setTab("providers");
     window.requestAnimationFrame(() => { if (main.current) main.current.scrollTop = 0; });
   };
   const inspectRange = (range: AnalyticsRange) => {
@@ -82,8 +86,12 @@ export function App() {
           </div>
         )}
         <main ref={main} className={`app-main ${tab}-view`} aria-label={TABS.find(item => item.key === tab)?.label}>
-          {(tab === "agents" || returnIntent !== null) && <div className="task-workspace-pane" hidden={tab !== "agents"}><Agents setErr={setErr} go={navigate} active={tab === "agents"} refreshRevision={refreshRevision} onPrerequisites={prepareSources} onOpenRequests={inspectRange} /></div>}
-          {tab === "providers" && <Providers setErr={setErr} onBusyChange={setSourceBusy} onReturn={returnIntent?.kind === "source" ? resumeOrigin : undefined} returnLabel={returnIntent?.kind === "source" ? `返回 ${returnIntent.agent.agentName} 验证` : undefined} />}
+          {(tab === "agents" || returnIntent !== null) && <div className="task-workspace-pane" hidden={tab !== "agents"}><Agents setErr={setErr} go={navigate}
+            active={tab === "agents"} refreshRevision={refreshRevision} onPrerequisites={prepareSources} onOpenRequests={inspectRange}
+            onOpenSource={target => prepareSources(undefined, false, target)} /></div>}
+          {tab === "providers" && <Providers setErr={setErr} onBusyChange={setSourceBusy} startAdding={returnIntent?.kind === "source" && returnIntent.startAdding}
+            target={returnIntent?.kind === "source" ? returnIntent.target : undefined} onReturn={returnIntent?.kind === "source" ? resumeOrigin : undefined}
+            returnLabel={returnIntent?.kind === "source" ? returnIntent.agent ? `返回 ${returnIntent.agent.agentName} 验证` : returnIntent.target ? "返回应用概览" : "返回应用连接" : undefined} />}
           {tab === "models" && <Models setErr={setErr} onBusyChange={setModelsBusy} />}
           {tab === "proxy" && <Proxy setErr={setErr} go={navigate} initialHistoryRange={historyEntry?.range} historyEntryKey={historyEntry?.sequence} onBackToAnalytics={returnIntent?.kind === "analytics" ? resumeOrigin : undefined} />}
           {tab === "plugins" && <Plugins setErr={setErr} onBusyChange={setPluginsBusy} />}

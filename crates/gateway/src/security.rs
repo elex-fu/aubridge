@@ -34,6 +34,10 @@ pub async fn guard(
     mut req: Request,
     next: Next,
 ) -> Response {
+    use crate::diagnostics::{AGENT, CLIENT_ID};
+    // Identity is exclusively the result of this process's credential lookup.
+    req.headers_mut().remove(AGENT);
+    req.headers_mut().remove(CLIENT_ID);
     let google =
         req.uri().path() == "/v1beta/models" || req.uri().path().starts_with("/v1beta/models/");
     let headers = req.headers();
@@ -83,6 +87,16 @@ pub async fn guard(
                 StatusCode::UNAUTHORIZED,
                 "Missing or conflicting gateway keys",
             );
+        }
+        if google || req.uri().path().starts_with("/v1/") {
+            if let Some(caller) = state.inference_caller(caller_key(req.headers()).as_deref()) {
+                req.headers_mut()
+                    .insert(AGENT, caller.agent.parse().expect("ASCII agent"));
+                if let Some(id) = caller.client_id {
+                    req.headers_mut()
+                        .insert(CLIENT_ID, id.parse().expect("ASCII connection id"));
+                }
+            }
         }
         next.run(req).await
     };

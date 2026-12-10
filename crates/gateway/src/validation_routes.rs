@@ -38,7 +38,8 @@ fn project_env_error(reason: &str) -> Response<Body> {
         "project_env_invalid_operation" | "project_env_confirmation_required" => {
             StatusCode::BAD_REQUEST
         }
-        "project_env_conflict"
+        "registered_cli_unavailable"
+        | "project_env_conflict"
         | "project_env_changed"
         | "project_env_preview_expired"
         | "project_env_preview_unknown"

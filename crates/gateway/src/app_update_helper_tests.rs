@@ -44,6 +44,46 @@ fn receipt(files: Manifest) -> Receipt {
     }
 }
 
+#[test]
+fn registered_install_requires_a_bundle_that_can_keep_legacy_access_disabled() {
+    let root = Fixture::new();
+    let journal = journal(&root.0);
+    let path = journal.data_dir.join("ledger.sqlite");
+    assert!(check_client_auth_contract(&journal.app, &journal.data_dir).is_ok());
+    assert!(!path.exists());
+    let mut db = ledger::Ledger::open(&path).unwrap();
+    assert_eq!(
+        check_client_auth_contract(&journal.app, &journal.data_dir).unwrap_err(),
+        "package-does-not-support-client-cost-policy"
+    );
+    db.set_client_mode("compat", "registered").unwrap();
+    drop(db);
+    assert!(check_client_auth_contract(&journal.app, &journal.data_dir).is_err());
+    let resources = journal.app.join("Contents/Resources");
+    fs::create_dir_all(&resources).unwrap();
+    let metadata = resources.join("aubridge-build.json");
+    atomic_json(
+        &metadata,
+        &serde_json::json!({
+            "client_auth_contract": ledger::REGISTERED_AUTH_CONTRACT
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        check_client_auth_contract(&journal.app, &journal.data_dir).unwrap_err(),
+        "package-does-not-support-client-cost-policy"
+    );
+    atomic_json(
+        &metadata,
+        &serde_json::json!({
+            "client_auth_contract": ledger::REGISTERED_AUTH_CONTRACT,
+            "client_cost_contract": ledger::CLIENT_COST_CONTRACT,
+        }),
+    )
+    .unwrap();
+    assert!(check_client_auth_contract(&journal.app, &journal.data_dir).is_ok());
+}
+
 fn journal(root: &Path) -> Journal {
     let app = root.join("aubridge.app");
     fs::create_dir(&app).unwrap();

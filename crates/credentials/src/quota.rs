@@ -92,6 +92,13 @@ impl<T: Clone> QuotaCache<T> {
 }
 
 pub(crate) async fn response_text(request: reqwest::RequestBuilder) -> Result<String, QuotaIssue> {
+    response_text_with_timeout(request, Duration::from_secs(10)).await
+}
+
+pub(crate) async fn response_text_with_timeout(
+    request: reqwest::RequestBuilder,
+    timeout: Duration,
+) -> Result<String, QuotaIssue> {
     let issue = |error: reqwest::Error| {
         if error.is_timeout() {
             QuotaIssue::Timeout
@@ -99,11 +106,7 @@ pub(crate) async fn response_text(request: reqwest::RequestBuilder) -> Result<St
             QuotaIssue::Network
         }
     };
-    let mut response = request
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(issue)?;
+    let mut response = request.timeout(timeout).send().await.map_err(issue)?;
     match response.status().as_u16() {
         200..=299 => {}
         401 | 403 => return Err(QuotaIssue::Authentication),

@@ -202,14 +202,16 @@ export function ProjectTask({ agent, canRun, loading, onReload, onBack, onBusyCh
       {check.actions.includes("run_project_task") && !running && !currentPass && canRun && (!needsRecheck || newPrepared) && !preview && <label className="row"><input type="checkbox" disabled={busy || loading} checked={consent} onChange={event => setConsent(event.target.checked)} />同意在此原项目创建临时文件并运行真实 CLI 工具任务，结束后清理；可能使用额度或产生费用。</label>}
     </div>}
     {agent.id === "gemini" && check && !running && !preview && <div className="row">
-      {check.actions.includes("preview_project_env_add") && <button disabled={busy || loading} onClick={() => void projectEnv("add")}>预览补齐本项目连接</button>}
+      {check.actions.includes("preview_project_env_add") && (agent.access === "registered"
+        ? <p>请核对项目是否遮蔽用户配置，专属凭据保存在用户目录。</p>
+        : <button disabled={busy || loading} onClick={() => void projectEnv("add")}>预览补齐本项目连接</button>)}
       {check.actions.includes("preview_project_env_undo") && <button disabled={busy || loading} onClick={() => void projectEnv("undo")}>撤销本项目连接</button>}
     </div>}
     {preview && <section aria-label="本项目连接方案">
       <p>{preview.project_alias} · {layers[preview.layer] || "未知层级"}</p>
       <p>{preview.operation === "undo" ? "移除本应用为该项目新增的连接行。" : "Gemini 会从这个项目环境文件连接本机。"}仅处理下列连接键，保留其余内容。</p>
       {preview.changes.filter(change => ["GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"].includes(change.key)).map(change => <p key={change.key}>{change.key === "GOOGLE_GEMINI_BASE_URL" ? "接入地址" : "本地连接标识"}：{change.action === "add" ? "补齐" : change.action === "keep" ? "保持" : "移除本应用新增行"}</p>)}
-      <div className="row"><button className="button-primary" disabled={busy || loading} onClick={() => void applyProjectEnv()}>确认{preview.operation === "undo" ? "撤销" : "合并补齐"}</button><button disabled={busy} onClick={() => { setPreview(null); setEnvNotice("保持不变；该项目尚未验证。"); }}>保持不变</button></div>
+      <div className="row"><button className="button-primary" disabled={busy || loading || preview.operation === "add" && agent.access === "registered"} onClick={() => void applyProjectEnv()}>确认{preview.operation === "undo" ? "撤销" : "合并补齐"}</button><button disabled={busy} onClick={() => { setPreview(null); setEnvNotice("保持不变；该项目尚未验证。"); }}>保持不变</button></div>
     </section>}
     {!canRun && <p className="muted">可检查或撤销项目连接。运行文件任务前，请返回 CLI 连接，确认连接、CLI、网关、来源和费用范围。</p>}
     {envNotice && <p role="status">{envNotice}</p>}

@@ -530,7 +530,8 @@ impl GatewayState {
                         .keys
                         .read()
                         .map_err(|_| "凭据状态不可用")?
-                        .contains_key(&manifest.id)
+                        .get(&manifest.id)
+                        .is_some_and(Result::is_ok)
                     || self.chatgpt.owns(manifest) && self.chatgpt.has_login())
             {
                 sources.push(source(manifest, SourceKind::Preset));
@@ -743,7 +744,9 @@ impl GatewayState {
         }
         self.key_store
             .as_ref()
-            .and_then(|store| store.get(&source.id))
+            .ok_or("本机钥匙串未接线")?
+            .get(&source.id)
+            .map_err(|err| err.to_string())?
             .filter(|key| !key.trim().is_empty())
             .map(Some)
             .ok_or_else(|| "未取得本机钥匙串凭据，请补齐后重试".into())
@@ -1040,14 +1043,14 @@ impl GatewayState {
         let mut keys = self.keys.write().expect("keys lock");
         keys.retain(|id, _| manifests.contains_key(id));
         for (id, key) in bound_keys {
-            if keys.get(&id) != Some(&key) {
+            if keys.get(&id).and_then(|cached| cached.as_ref().ok()) != Some(&key) {
                 versions.insert(id.clone(), Arc::new(()));
                 if let Some(provider) = providers.get_mut(&id) {
                     provider.key_retry_at = None;
                 }
                 self.mark_dirty(&id);
             }
-            keys.insert(id, key);
+            keys.insert(id, Ok(key));
         }
         self.chatgpt
             .set_login_source(if settings.chatgpt_login_source.is_empty() {
@@ -1247,7 +1250,12 @@ mod tests {
         );
         assert!(target
             .state
-            .cost_block(&vendor, &vendor.free_models[0], 0)
+            .cost_block(
+                &vendor,
+                &vendor.free_models[0],
+                0,
+                crate::usage_policy::CostAccess::Legacy
+            )
             .is_some());
         let restarted = GatewayState::from_manifests(
             BTreeMap::from([(vendor.id.clone(), vendor.clone())]),
@@ -1263,7 +1271,12 @@ mod tests {
             Some(CostIntent::ConfirmedFreeOnly)
         );
         assert!(restarted
-            .cost_block(&vendor, &vendor.free_models[0], 0)
+            .cost_block(
+                &vendor,
+                &vendor.free_models[0],
+                0,
+                crate::usage_policy::CostAccess::Legacy
+            )
             .is_some());
     }
     #[test]
@@ -1320,7 +1333,12 @@ mod tests {
         assert!(f.state.cost_policy().subscription_authorizations.is_empty());
         assert!(f
             .state
-            .cost_block(&provider, &provider.free_models[0], 0)
+            .cost_block(
+                &provider,
+                &provider.free_models[0],
+                0,
+                crate::usage_policy::CostAccess::Legacy
+            )
             .is_some());
         let restarted = GatewayState::from_manifests(
             BTreeMap::from([(provider.id.clone(), provider.clone())]),
@@ -1353,7 +1371,12 @@ mod tests {
         assert!(config.get("restored_desired_cost_intent").is_none());
         assert!(f
             .state
-            .cost_block(&provider, &provider.free_models[0], 0)
+            .cost_block(
+                &provider,
+                &provider.free_models[0],
+                0,
+                crate::usage_policy::CostAccess::Legacy
+            )
             .is_none());
         assert!(f
             .action("undo", json!({"restore_id":staged["restore_id"]}))
@@ -1426,7 +1449,7 @@ mod tests {
             release: Arc<std::sync::Barrier>,
         }
         impl KeyStore for WaitingStore {
-            fn get(&self, id: &str) -> Option<String> {
+            fn get(&self, id: &str) -> credentials::KeyRead {
                 self.entered.wait();
                 self.release.wait();
                 self.inner.get(id)
@@ -1542,7 +1565,7 @@ mod tests {
             .unwrap_err()
             .contains("归属冲突"));
         assert_eq!(
-            f.keys.get(&source.id).as_deref(),
+            f.keys.get(&source.id).unwrap().as_deref(),
             Some("original-plugin-key")
         );
     }
@@ -1554,7 +1577,7 @@ mod tests {
             writes: std::sync::atomic::AtomicU64,
         }
         impl KeyStore for CountStore {
-            fn get(&self, id: &str) -> Option<String> {
+            fn get(&self, id: &str) -> credentials::KeyRead {
                 self.reads
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.inner.get(id)
@@ -1600,7 +1623,7 @@ mod tests {
         assert_eq!(store.reads.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(store.writes.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(
-            f.keys.get(&source.id).as_deref(),
+            f.keys.get(&source.id).unwrap().as_deref(),
             Some("original-disabled-plugin-key")
         );
     }
@@ -1638,7 +1661,7 @@ mod tests {
         .unwrap();
         assert!(f.state.manifest(&active.id).is_some());
         assert!(f.state.manifest(&dormant.id).is_none());
-        assert!(f.keys.get(&dormant.id).is_none());
+        assert!(f.keys.get(&dormant.id).unwrap().is_none());
         let status = f.action("status", json!({})).unwrap();
         assert!(status["pending"].is_null());
         assert_eq!(status["dormant"].as_array().unwrap().len(), 1);

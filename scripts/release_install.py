@@ -1,11 +1,13 @@
 """macOS same-volume app replacement with a recoverable journal."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import signal
+import sqlite3
+import stat
 import subprocess
 import time
 import urllib.parse
@@ -13,6 +15,49 @@ import urllib.request
 
 from clean_source import isolated_env
 from release_common import check_app, copy_app, digest, executable, manifest, run, write_json
+
+
+class IncompatibleClientAuth(RuntimeError):
+    pass
+
+
+def check_client_auth_contract(app, data_dir):
+    """Read without migrating. Only launch a verified bundle able to enforce the saved mode."""
+    database = Path(data_dir) / "ledger.sqlite"
+    if database.is_symlink():
+        raise RuntimeError("Cannot verify client access mode through a symlink")
+    try:
+        if not stat.S_ISREG(database.stat().st_mode):
+            raise RuntimeError("Client access database is not a regular file")
+    except FileNotFoundError:
+        return
+    # macOS SQLite may need to recreate WAL sidecars after a clean shutdown.
+    # Open only the existing DB and prohibit SQL writes before querying it.
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True)) as conn:
+        conn.execute("PRAGMA query_only = ON")
+        tables = set(conn.execute("SELECT name FROM sqlite_master WHERE type='table' "
+                                  "AND name IN ('client_auth_mode','client_connections')"))
+        version, = conn.execute("PRAGMA user_version").fetchone()
+        if not tables and version == 0:
+            return
+        if len(tables) != 2 or version not in range(5):
+            raise RuntimeError("Cannot verify saved client access mode")
+        row = conn.execute("SELECT mode FROM client_auth_mode WHERE singleton=1").fetchone()
+    if row not in (("compat",), ("registered",)):
+        raise RuntimeError("Cannot verify saved client access mode")
+    requirements = []
+    if row == ("registered",):
+        requirements.append(("client_auth_contract", "registered client access"))
+    if version == 4:
+        requirements.append(("client_cost_contract", "per-application cost policy"))
+    if not requirements:
+        return
+    metadata = Path(app) / "Contents/Resources/aubridge-build.json"
+    info = json.loads(metadata.read_text()) if metadata.is_file() and not metadata.is_symlink() else {}
+    for key, description in requirements:
+        contract = Path(__file__).resolve().parent.parent / "crates/ledger" / key.replace("_", "-")
+        if info.get(key) != contract.read_text().strip():
+            raise IncompatibleClientAuth(f"Package cannot enforce {description}; a compatible package is required")
 
 
 @contextmanager
@@ -116,7 +161,7 @@ def verify_runtime(app, data_dir, *, pid, timeout=30, contract=(), identity=None
 
 
 class Installer:
-    TERMINAL = {"installed", "rolled-back", "rolled-back-empty", "aborted"}
+    TERMINAL = {"installed", "rolled-back", "rolled-back-empty", "aborted", "rollback-incompatible"}
 
     def __init__(self, app, *, home=None, data_dir=None, timeout=30):
         # Do not resolve the final path: that would hide a symlink replacement.
@@ -148,6 +193,7 @@ class Installer:
         return value
 
     def _start(self, journal, *, rollback=False):
+        check_client_auth_contract(self.app, self.data_dir)
         log = Path(journal["transaction"]) / ("rollback-launch.log" if rollback else "launch.log")
         with log.open("ab") as output:
             os.chmod(log, 0o600)
@@ -204,6 +250,7 @@ class Installer:
                 raise RuntimeError("Pin the trusted Developer ID Team using --team-id")
             check_app(source, receipt["files"], distribution=distribution, team_id=team_id,
                       revision=receipt.get("git_revision"))
+            check_client_auth_contract(source, self.data_dir)
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
             transaction = self.app.parent / f".aubridge-upgrade-{stamp}-{os.getpid()}"
             transaction.mkdir(mode=0o700)
@@ -251,15 +298,23 @@ class Installer:
         current = manifest(self.app) if self.app.exists() else None
         if current not in (None, journal["candidate_files"], journal["previous_files"]):
             raise RuntimeError("Installed files changed outside this transaction; backup preserved")
+        if current == journal["candidate_files"]:
+            self._stop(journal)
         if previous.exists():
             check_app(previous, journal["previous_files"])
+            try:
+                check_client_auth_contract(previous, self.data_dir)
+            except IncompatibleClientAuth:
+                if current == journal["candidate_files"]:
+                    check_client_auth_contract(self.app, self.data_dir)
+                    self._save(journal, "rollback-incompatible")
+                raise
         if current == journal["previous_files"] and current is not None and not previous.exists():
             # Before the first rename, or after rollback's rename but before its checkpoint.
             if journal.get("phase") == "prepared":
                 self._save(journal, "aborted")
                 return journal
         elif current == journal["candidate_files"]:
-            self._stop(journal)
             failed = transaction / "failed.app"
             if failed.exists():
                 raise RuntimeError("Failed candidate already exists; preserve and inspect the transaction")
@@ -272,6 +327,7 @@ class Installer:
         if not self.app.exists() or manifest(self.app) != journal["previous_files"]:
             raise RuntimeError("Previous application is unavailable; transaction preserved")
         check_app(self.app, journal["previous_files"])
+        check_client_auth_contract(self.app, self.data_dir)
         pids = running_pids(self.app)
         if pids:
             if pids != [journal.get("pid")] or journal.get("phase") != "rollback-starting":

@@ -42,6 +42,11 @@ def build(output_dir, *, mode="development", profile="release"):
                       "signing_requested": "developer-id" if distribution else "local-ad-hoc",
                       "target": run(["rustc", "-vV"], cwd=source, env=env).split("host: ")[1].splitlines()[0],
                       "tauri_cli": run(["cargo", "tauri", "--version"], cwd=source, env=env)}
+        # The checked-out source determines the contract, including when packaging an older commit.
+        for name in ("client_auth_contract", "client_cost_contract"):
+            contract = source / "crates/ledger" / name.replace("_", "-")
+            if contract.is_file():
+                build_info[name] = contract.read_text().strip()
         write_json(stage / "aubridge-build.json", build_info)
         (stage / "Info.plist").write_bytes(plistlib.dumps({"AubridgeGitRevision": revision}))
         override = {"bundle": {"resources": {str(stage / "aubridge-build.json"): "aubridge-build.json"},

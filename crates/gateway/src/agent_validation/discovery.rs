@@ -37,6 +37,11 @@ pub(super) fn identity(state: &GatewayState, agent: &str) -> Result<String, Stri
             .hash(&mut h);
     }
     state.port().hash(&mut h);
+    state
+        .managed_connection_for(agent)
+        .map(|c| (c.id, c.revision, c.disabled_at))
+        .hash(&mut h);
+    state.registered_only().hash(&mut h);
     state.validation_routing_identity().hash(&mut h);
     serde_json::to_string(&crate::build_info::current())
         .unwrap_or_default()
@@ -126,7 +131,8 @@ pub(crate) async fn discover(state: &GatewayState, agent: &str) -> Result<Discov
     .await;
     result.version = output
         .ok()
-        .and_then(|out| readiness::version_from_output(&String::from_utf8_lossy(&out)));
+        .and_then(|out| readiness::version_from_output(&String::from_utf8_lossy(&out)))
+        .filter(|version| !version.contains("abk1_"));
     result.status = match result.version.as_deref() {
         None => "version_unknown",
         Some(v) if readiness::version_supported(agent, v) => "ready",

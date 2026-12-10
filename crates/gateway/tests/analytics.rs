@@ -79,6 +79,112 @@ async fn analytics_auth_strict_query_and_empty_are_distinct() {
 }
 
 #[tokio::test]
+async fn client_history_pairs_verified_client_and_request_with_all_usage() {
+    let ledger = ledger::Ledger::open(":memory:").unwrap();
+    let decision = |id: &str, request_id: &str| ledger::DecisionRecord {
+        agent: "same-name".into(),
+        client_id: Some(id.into()),
+        request_id: Some(request_id.into()),
+        provider: "final".into(),
+        attempts: "[]".into(),
+        ..Default::default()
+    };
+    let usage = |provider: &str, input, accounting| ledger::UsageRecord {
+        request_id: Some("r1".into()),
+        provider: provider.into(),
+        input_tokens: input,
+        accounting,
+        ..Default::default()
+    };
+    ledger
+        .record_requests(&[
+            ledger::CompletedRequest {
+                decision: decision("A", "r1"),
+                usage: vec![
+                    usage("first", None, ledger::Accounting::Partial),
+                    usage("final", Some(0), ledger::Accounting::Reported),
+                ],
+            },
+            ledger::CompletedRequest {
+                decision: decision("B", "r2"),
+                usage: Vec::new(),
+            },
+            ledger::CompletedRequest {
+                decision: decision("X", "ambiguous"),
+                usage: Vec::new(),
+            },
+            ledger::CompletedRequest {
+                decision: decision("Y", "ambiguous"),
+                usage: Vec::new(),
+            },
+        ])
+        .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = |base: &str, query: &str| {
+        let request = client
+            .get(format!("{base}/admin/gateway?{query}"))
+            .bearer_auth("analytics-test-admin");
+        async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let (base, task) = server(Some(ledger)).await;
+    let list = get(&base, "client_id=A").await;
+    assert_eq!(list["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(list["requests"][0]["client_id"], "A");
+    assert_eq!(list["requests"][0]["request_id"], "r1");
+    assert!(list.get("usage").is_none());
+    assert!(list.get("admin_token").is_none());
+
+    let exact = get(&base, "client_id=A&request_id=r1").await;
+    assert_eq!(exact["history_status"], "available");
+    assert!(exact.get("admin_token").is_none());
+    let usage = exact["usage"].as_array().unwrap();
+    assert_eq!(usage.len(), 2);
+    assert_eq!(usage[0]["provider"], "first");
+    assert_eq!(usage[0]["accounting"], "partial");
+    assert!(usage[0]["input_tokens"].is_null());
+    assert_eq!(usage[1]["provider"], "final");
+    assert_eq!(usage[1]["accounting"], "reported");
+    assert_eq!(usage[1]["input_tokens"], 0);
+
+    let wrong = get(&base, "client_id=B&request_id=r1").await;
+    assert_eq!(wrong["requests"], serde_json::json!([]));
+    assert_eq!(wrong["usage"], serde_json::json!([]));
+    let unreported = get(&base, "client_id=B&request_id=r2").await;
+    assert_eq!(unreported["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(unreported["usage"], serde_json::json!([]));
+    let ambiguous = get(&base, "client_id=X&request_id=ambiguous").await;
+    assert_eq!(ambiguous["history_status"], "unavailable");
+    assert!(ambiguous["usage"].is_null());
+    client
+        .delete(format!("{base}/admin/gateway/history"))
+        .bearer_auth("analytics-test-admin")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let cleared = get(&base, "client_id=A&request_id=r1").await;
+    assert_eq!(cleared["requests"], serde_json::json!([]));
+    assert_eq!(cleared["usage"], serde_json::json!([]));
+    task.abort();
+    let (base, task) = server(None).await;
+    let unavailable = get(&base, "client_id=A&request_id=r1").await;
+    assert_eq!(unavailable["history_status"], "unavailable");
+    assert!(unavailable["requests"].is_null() && unavailable["usage"].is_null());
+    task.abort();
+}
+
+#[tokio::test]
 async fn dated_history_filters_before_limit_and_preserves_cursor_and_legacy_query() {
     let ledger = ledger::Ledger::open(":memory:").unwrap();
     let window = ledger

@@ -370,14 +370,13 @@ pub(crate) async fn limit(
         path,
         "/v1/chat/completions" | "/v1/responses" | "/v1/responses/compact"
     );
-    if !state.is_valid_key(crate::security::caller_key(request.headers()).as_deref()) {
+    if crate::diagnostics::agent(request.headers()).is_none() {
         return Issue::Authentication.response(openai, google);
     }
     if !state.is_serving() {
         return Issue::Paused.response(openai, google);
     }
-    let Ok(mut diagnostic) = crate::diagnostics::Diagnostic::new(&state, path, request.headers())
-    else {
+    let Ok(mut diagnostic) = crate::diagnostics::Diagnostic::new(path, request.headers()) else {
         return crate::error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "request diagnostic unavailable",

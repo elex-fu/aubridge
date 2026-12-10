@@ -78,26 +78,45 @@ pub(crate) async fn run(state: &GatewayState, id: &str) -> Result<AgentTestResul
         "gemini" => ("gemini", &[][..], &[][..]),
         _ => return Err(format!("Agent {id} 暂不支持测试")),
     };
-    if !wired(id, paths, state.port())? {
-        return Err(format!("{name} 尚未接线；测试只验证已指向 aubridge 的配置"));
-    }
+    let credential = state.cli_credential(id).map_err(|reason| {
+        if reason == "not_wired" {
+            format!("{name} 尚未接线；测试只验证已指向 aubridge 的配置")
+        } else {
+            reason.to_owned()
+        }
+    })?;
     let program = resolve_program(id, name)?;
     let _guard = TEST_LOCK
         .try_lock()
         .map_err(|_| "已有 Agent 测试正在运行，请稍后重试".to_string())?;
-    let secrets = secret_values(id, paths);
+    let mut secrets = secret_values(id, paths);
+    secrets.push(credential.clone());
     let dir = temp_dir();
     let mut work = dir.clone();
-    let _cleanup = TempCleanup(dir.clone());
     let mut command = Command::new(&program);
-    std::fs::create_dir_all(&dir).map_err(|error| format!("创建测试目录失败: {error}"))?;
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&dir)
+        .map_err(|error| format!("创建测试目录失败: {error}"))?;
+    let _cleanup = TempCleanup(dir.clone());
+    if id == "codex" {
+        command.env(
+            "CODEX_HOME",
+            paths.codex_config.parent().ok_or("wiring_unavailable")?,
+        );
+    }
+    if id == "claude-code" {
+        command.env(
+            "CLAUDE_CONFIG_DIR",
+            paths.claude_settings.parent().ok_or("wiring_unavailable")?,
+        );
+    }
     if id == "gemini" {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                .map_err(|error| format!("保护测试目录失败: {error}"))?;
-        }
         let mut child_path = Vec::new();
         if let Some(parent) = program.parent() {
             child_path.push(parent.to_path_buf());
@@ -117,7 +136,6 @@ pub(crate) async fn run(state: &GatewayState, id: &str) -> Result<AgentTestResul
             .map_err(|error| format!("创建隔离 Gemini 目录失败: {error}"))?;
         let home = layout.home;
         work = layout.work;
-        let config = home.join(".gemini");
         let model = agents::gemini::GeminiCli::new(
             paths.gemini_settings.clone(),
             paths.gemini_env.clone(),
@@ -126,22 +144,14 @@ pub(crate) async fn run(state: &GatewayState, id: &str) -> Result<AgentTestResul
         )
         .current_model()
         .ok_or("Gemini 受管模型缺失")?;
-        agents::gemini::GeminiCli::new(
-            config.join("settings.json"),
-            config.join(".env"),
-            dir.join("wiring"),
+        agents::probe_config::write_gemini_profile(
+            &home,
+            &dir.join("wiring"),
             state.port(),
+            &model,
+            &credential,
         )
-        .apply()
         .map_err(|error| format!("创建隔离 Gemini 配置失败: {error}"))?;
-        agents::gemini::GeminiCli::new(
-            config.join("settings.json"),
-            config.join(".env"),
-            dir.join("wiring"),
-            state.port(),
-        )
-        .set_model(&model)
-        .map_err(|error| format!("设置隔离 Gemini 模型失败: {error}"))?;
         for (key, _) in std::env::vars_os() {
             let upper = key.to_string_lossy().to_ascii_uppercase();
             if ["GEMINI", "GOOGLE", "VERTEX", "GCLOUD"]
@@ -168,12 +178,7 @@ pub(crate) async fn run(state: &GatewayState, id: &str) -> Result<AgentTestResul
             .env("XDG_CACHE_HOME", dir.join("cache"))
             .env("TMPDIR", &dir)
             .env("CI", "true")
-            .env("GEMINI_CLI_TRUST_WORKSPACE", "true")
-            .env(
-                "GOOGLE_GEMINI_BASE_URL",
-                format!("http://127.0.0.1:{}", state.port()),
-            )
-            .env("GEMINI_API_KEY", "aubridge-gemini");
+            .env("GEMINI_CLI_TRUST_WORKSPACE", "true");
     }
 
     if id == "opencode" {
@@ -235,7 +240,6 @@ pub(crate) async fn run(state: &GatewayState, id: &str) -> Result<AgentTestResul
             .env("XDG_STATE_HOME", dir.join("state"))
             .env("XDG_CACHE_HOME", dir.join("cache"));
     }
-    std::fs::create_dir_all(&dir).map_err(|error| format!("创建测试目录失败: {error}"))?;
     command
         .args(args)
         .current_dir(&work)
@@ -249,6 +253,9 @@ pub(crate) async fn run(state: &GatewayState, id: &str) -> Result<AgentTestResul
         command.env_remove(key);
     }
     let started = Instant::now();
+    if state.cli_credential(id)? != credential {
+        return Err("connection_changed".into());
+    }
     let output = crate::agent_validation::capture_for_probe(command, _activity, TIMEOUT).await;
     let _ = std::fs::remove_dir_all(&dir);
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -314,37 +321,6 @@ pub(crate) async fn run(state: &GatewayState, id: &str) -> Result<AgentTestResul
             stderr: String::new(),
             message: format!("测试超时（{} 秒），已终止", TIMEOUT.as_secs()),
         }),
-    }
-}
-
-fn wired(id: &str, paths: &agents::AgentsPaths, port: u16) -> Result<bool, String> {
-    match id {
-        "claude-code" => Ok(agents::ClaudeCode::new(
-            paths.claude_settings.clone(),
-            paths.state_dir.clone(),
-            port,
-        )
-        .wired()),
-        "codex" => Ok(agents::codex::Codex::new(
-            paths.codex_config.clone(),
-            paths.state_dir.clone(),
-            port,
-        )
-        .wired()),
-        "opencode" => Ok(agents::opencode::OpenCode::new(
-            paths.opencode_config.clone(),
-            paths.state_dir.clone(),
-            port,
-        )
-        .wired()),
-        "gemini" => Ok(agents::gemini::GeminiCli::new(
-            paths.gemini_settings.clone(),
-            paths.gemini_env.clone(),
-            paths.state_dir.clone(),
-            port,
-        )
-        .wired()),
-        _ => Err(format!("Agent {id} 暂不支持测试")),
     }
 }
 
@@ -457,14 +433,32 @@ fn is_secret_key(key: &str) -> bool {
         .any(|needle| key.contains(needle))
 }
 
+pub(crate) fn redact_registered(text: &str) -> String {
+    // A running CLI can read a rotated key or echo one from an earlier session.
+    let mut sanitized = String::with_capacity(text.len());
+    let mut remaining = text;
+    while let Some((before, after)) = remaining.split_once("abk1_") {
+        sanitized.push_str(before);
+        sanitized.push_str("[已隐藏]");
+        let digits = after
+            .bytes()
+            .take(64)
+            .take_while(u8::is_ascii_hexdigit)
+            .count();
+        remaining = &after[digits..];
+    }
+    sanitized.push_str(remaining);
+    sanitized
+}
+
 fn redact(text: &str, secrets: &[String]) -> String {
-    let mut text: String = text.chars().take(MAX_OUTPUT).collect();
+    let mut sanitized = redact_registered(text);
     for secret in secrets {
         if !secret.is_empty() {
-            text = text.replace(secret, "[已隐藏]");
+            sanitized = sanitized.replace(secret, "[已隐藏]");
         }
     }
-    text
+    sanitized.chars().take(MAX_OUTPUT).collect()
 }
 
 fn ansi_free(text: &str) -> String {
@@ -497,6 +491,13 @@ mod tests {
         assert_eq!(
             redact(&ansi_free(output), &["secret-value".into()]),
             "[已隐藏] done"
+        );
+        let boundary = format!("{}secret-value", ".".repeat(MAX_OUTPUT - 6));
+        assert!(!redact(&boundary, &["secret-value".into()]).contains("secret"));
+        let rotated = format!("abk1_{}", "a".repeat(64));
+        assert_eq!(
+            redact(&format!("{rotated} 和 abk1_0123"), &[]),
+            "[已隐藏] 和 [已隐藏]"
         );
     }
 

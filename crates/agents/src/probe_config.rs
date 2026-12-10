@@ -41,6 +41,30 @@ pub fn gemini_layout(root: &Path) -> io::Result<GeminiProbeLayout> {
     }
     Ok(GeminiProbeLayout { home, work })
 }
+
+/// Create the same managed Gemini profile as the desktop in a private probe HOME.
+pub fn write_gemini_profile(
+    home: &Path,
+    state_dir: &Path,
+    port: u16,
+    model: &str,
+    credential: &str,
+) -> io::Result<()> {
+    let config = home.join(".gemini");
+    let cli = crate::gemini::GeminiCli::new(
+        config.join("settings.json"),
+        config.join(".env"),
+        state_dir.to_owned(),
+        port,
+    );
+    cli.apply()?;
+    cli.set_model(model)?;
+    if credential != "aubridge-gemini" {
+        crate::AgentWiring::replace_managed_credential(&cli, "aubridge-gemini", credential)?;
+    }
+    Ok(())
+}
+
 pub fn opencode_provider(path: &Path, session: &str) -> io::Result<Value> {
     let text = std::fs::read_to_string(path)?;
     let document: Value = jsonc_parser::parse_to_serde_value::<serde_json::Value>(
@@ -96,6 +120,26 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+    #[test]
+    fn gemini_probe_uses_registered_key_from_managed_profile() {
+        let (_fixture, path) = boundary_fixture();
+        let root = path.parent().unwrap();
+        let home = gemini_layout(root).unwrap().home;
+        let key = format!("abk1_{}", "37".repeat(32));
+        write_gemini_profile(&home, &root.join("wiring"), 4321, "fixture-model", &key).unwrap();
+        let env = std::fs::read_to_string(home.join(".gemini/.env")).unwrap();
+        assert!(env
+            .lines()
+            .any(|line| line == format!("GEMINI_API_KEY={key}")));
+        assert!(!env.contains("aubridge-gemini"));
+        let config: Value =
+            serde_json::from_slice(&std::fs::read(home.join(".gemini/settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            config.pointer("/model/name").and_then(Value::as_str),
+            Some("fixture-model")
+        );
     }
     #[test]
     fn gemini_private_work_finds_managed_env_before_unrelated_ancestor() {

@@ -150,7 +150,7 @@ impl GatewayState {
                 let view = catalog.view(crate::upstream::unix_now());
                 return View {
                     fetched_at: view.fetched_at,
-                    checked_at: view.fetched_at,
+                    checked_at: view.checked_at,
                     stale: view.stale || view.fetched_at.is_none(),
                     issue: view.issue.map(|_| Issue::InvalidDirectory),
                     models: view

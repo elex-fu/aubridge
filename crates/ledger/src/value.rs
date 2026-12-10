@@ -257,7 +257,7 @@ impl UsageRecord {
         })
     }
 
-    pub(crate) fn cache_input(&self) -> Option<u64> {
+    pub fn cache_input(&self) -> Option<u64> {
         let input = self.input_tokens?;
         let read = self.cache_read_tokens?;
         let total = match self.input_includes_cache? {
@@ -325,15 +325,44 @@ impl Ledger {
     }
 
     pub fn value_summary(&self, start: u64, end: u64) -> rusqlite::Result<ValueSummary> {
-        let mut statement = self.conn.prepare(USAGE_SELECT)?;
+        let mut statement = self.conn.prepare(&usage_window_sql(""))?;
         let rows = statement.query_map(params![start, end], read_usage_record)?;
         summarize_values(rows)
     }
+
+    /// Caller has matched the decision to the registered client in the same read transaction.
+    pub(super) fn request_usage(&self, request_id: &str) -> rusqlite::Result<Vec<UsageRecord>> {
+        // Usage rows only carry the server-issued request ID. An ambiguous ID in a
+        // damaged or imported ledger cannot establish which decision owns them.
+        let ambiguous: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM decisions WHERE request_id=?1 LIMIT 1 OFFSET 1)",
+            [request_id],
+            |row| row.get(0),
+        )?;
+        if ambiguous {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let sql = format!(
+            "SELECT {USAGE_COLUMNS} FROM usage_details d JOIN usage u ON u.rowid=d.usage_rowid
+                           WHERE d.request_id=?1 ORDER BY d.usage_rowid"
+        );
+        let mut statement = self.conn.prepare(&sql)?;
+        let rows = statement.query_map([request_id], |row| {
+            let mut usage = read_usage_record(row)?;
+            usage.request_id = Some(request_id.to_owned());
+            Ok(usage)
+        })?;
+        rows.collect()
+    }
 }
 
-pub(super) const USAGE_SELECT: &str = "SELECT u.ts,u.agent,u.provider,u.model,u.input_tokens,u.output_tokens,u.accounting,
-            d.cache_read_tokens,d.cache_write_tokens,d.input_includes_cache,d.price_json,d.usage_rowid,d.benchmark_json
-            FROM usage u LEFT JOIN usage_details d ON d.usage_rowid=u.rowid WHERE u.ts>=?1 AND u.ts<?2";
+const USAGE_COLUMNS: &str = "u.ts,u.agent,u.provider,u.model,u.input_tokens,u.output_tokens,u.accounting,
+            d.cache_read_tokens,d.cache_write_tokens,d.input_includes_cache,d.price_json,d.usage_rowid,d.benchmark_json";
+
+pub(super) fn usage_window_sql(extra_columns: &str) -> String {
+    format!("SELECT {USAGE_COLUMNS}{extra_columns} FROM usage u LEFT JOIN usage_details d ON d.usage_rowid=u.rowid
+             WHERE u.ts>=?1 AND u.ts<?2")
+}
 
 pub(super) fn read_usage_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageRecord> {
     let model: String = row.get(3)?;

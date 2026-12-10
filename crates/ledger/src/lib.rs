@@ -11,6 +11,15 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 mod analytics;
 pub use analytics::{AnalyticsContext, AnalyticsError, AnalyticsReport, AnalyticsWindow};
 
+mod client_auth_contract;
+pub mod client_budget;
+mod client_connections;
+pub use client_auth_contract::{
+    client_auth_requirements, CLIENT_COST_CONTRACT, REGISTERED_AUTH_CONTRACT,
+};
+pub use client_connections::{
+    ClientConnection, ClientConnectionError, ClientConnectionRecord, PendingClientMigration,
+};
 mod quota;
 mod session;
 mod validation;
@@ -20,7 +29,8 @@ pub use validation::ValidationRequest;
 pub use value::{Estimate, PriceSnapshot, ProviderValue, ValueSummary};
 
 /// 记账状态(§8.3 状态机)。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Accounting {
     Reported,
     #[default]
@@ -59,6 +69,8 @@ pub struct UsageRecord {
 /// 一条请求完成记录。旧账本的实际模型、用量和耗时可为空。
 #[derive(Debug, Clone, Default)]
 pub struct DecisionRecord {
+    /// Only assigned after the gateway authenticates a registered application.
+    pub client_id: Option<String>,
     pub session_id: Option<String>,
     pub parent_session_id: Option<String>,
     pub purpose: Option<String>,
@@ -91,6 +103,7 @@ pub struct DecisionRecord {
 
 #[derive(Default)]
 pub struct DecisionFilter<'a> {
+    pub client_id: Option<&'a str>,
     pub session_id: Option<&'a str>,
     pub request_id: Option<&'a str>,
     pub agent: Option<&'a str>,
@@ -107,6 +120,8 @@ pub struct DecisionFilter<'a> {
 pub struct DecisionPage {
     pub rows: Vec<DecisionRecord>,
     pub next: Option<(u64, i64)>,
+    /// Loaded only for an exact registered-client/request lookup.
+    pub usage: Vec<UsageRecord>,
 }
 
 pub struct CompletedRequest {
@@ -239,7 +254,16 @@ impl Ledger {
     /// 打开(或建库)。父目录缺失时自建——首次运行 `~/.aubridge/`
     /// 不存在,启动不该因此挂掉(engineering-constraints B-7 数据目录)。
     pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
-        let path = path.as_ref();
+        Self::open_with_client_mode(path.as_ref(), "compat")
+    }
+
+    /// The desktop and gateway start fresh installations with registered callers only.
+    /// A pre-existing installation keeps its previously selected admission mode.
+    pub fn open_personal(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
+        Self::open_with_client_mode(path.as_ref(), "registered")
+    }
+
+    fn open_with_client_mode(path: &Path, fresh_mode: &str) -> rusqlite::Result<Self> {
         if path != Path::new(":memory:") {
             if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir)
@@ -254,6 +278,7 @@ impl Ledger {
             conn.pragma_update(None, "journal_mode", "WAL")?;
         }
         let migration = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        client_connections::migrate(&migration, fresh_mode)?;
         migration.execute_batch(
             "CREATE TABLE IF NOT EXISTS usage (
                 ts INTEGER, agent TEXT, provider TEXT, model TEXT,
@@ -289,6 +314,7 @@ impl Ledger {
             )?;
         }
         for (column, ty) in [
+            ("client_id", "TEXT"),
             ("session_id", "TEXT"),
             ("parent_session_id", "TEXT"),
             ("purpose", "TEXT"),
@@ -321,6 +347,10 @@ impl Ledger {
         }
         migration.execute(
             "CREATE INDEX IF NOT EXISTS idx_decisions_request_id ON decisions(request_id)",
+            [],
+        )?;
+        migration.execute(
+            "CREATE INDEX IF NOT EXISTS idx_decisions_client_ts ON decisions(client_id,ts)",
             [],
         )?;
         migration.execute(
@@ -513,8 +543,8 @@ impl Ledger {
                 "INSERT INTO decisions
                  (ts, model, agent, provider, attempts, outcome, served_model, input_tokens,
                   output_tokens, skipped, first_content_ms, duration_ms, request_id,request_path,request_bytes,
-                  cache_read_tokens,cache_write_tokens,input_includes_cache,price_snapshot,benchmark_snapshot,session_id,parent_session_id,purpose)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
+                  cache_read_tokens,cache_write_tokens,input_includes_cache,price_snapshot,benchmark_snapshot,session_id,parent_session_id,purpose,client_id)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
                 rusqlite::params![
                     r.ts,
                     r.model,
@@ -531,7 +561,7 @@ impl Ledger {
                     r.request_id,r.request_path,r.request_bytes,r.cache_read_tokens,r.cache_write_tokens,r.input_includes_cache,
                     r.price_snapshot.as_ref().map(serde_json::to_string).transpose().map_err(|_|rusqlite::Error::InvalidQuery)?,
                     r.benchmark_snapshot.as_ref().map(serde_json::to_string).transpose().map_err(|_|rusqlite::Error::InvalidQuery)?,
-                    r.session_id,r.parent_session_id,r.purpose
+                    r.session_id,r.parent_session_id,r.purpose,r.client_id
                 ],
             )?;
             for usage in &row.usage {
@@ -596,18 +626,42 @@ impl Ledger {
         };
         // The timestamp bound uses the existing index for older pages. Rowid
         // breaks ties because multiple requests can start in the same second.
-        let mut stmt = self.conn.prepare(
+        // Keep the decision and its usage in one read snapshot across concurrent clears.
+        let exact = filter.client_id.is_some() && filter.request_id.is_some();
+        let snapshot = if exact {
+            Some(self.conn.unchecked_transaction()?)
+        } else {
+            None
+        };
+        // A direct equality lets SQLite seek the client/ts or request_id index.
+        let client_predicate = if filter.client_id.is_some() {
+            "client_id=?14"
+        } else {
+            "?14 IS NULL"
+        };
+        // With ORDER BY ts SQLite can otherwise choose the client/time index and walk
+        // an application's entire history to find one old (or missing) request.
+        let (source, request_predicate) = if filter.request_id.is_some() {
+            (
+                "decisions INDEXED BY idx_decisions_request_id",
+                "request_id=?10",
+            )
+        } else {
+            ("decisions", "?10 IS NULL")
+        };
+        let sql = format!(
             "SELECT rowid, ts, model, agent, provider, attempts, outcome, served_model,
                     input_tokens, output_tokens, skipped, first_content_ms, duration_ms,
-                    request_id,request_path,request_bytes,cache_read_tokens,cache_write_tokens,input_includes_cache,price_snapshot,benchmark_snapshot,session_id,parent_session_id,purpose FROM decisions
+                    request_id,request_path,request_bytes,cache_read_tokens,cache_write_tokens,input_includes_cache,price_snapshot,benchmark_snapshot,session_id,parent_session_id,purpose,client_id FROM {source}
              WHERE (?12 IS NULL OR ts>=?12) AND (?13 IS NULL OR ts<?13)
+               AND {client_predicate}
                AND (?1 IS NULL OR agent = ?1)
                AND (?2 IS NULL OR provider = ?2)
                AND (?3 IS NULL OR outcome = ?3
                     OR (?3 = 'failed' AND outcome NOT IN ('ok', 'cancelled')))
                AND ts <= ?4 AND (?5 IS NULL OR (ts, rowid) < (?4, ?5))
                AND (?8 IS NULL OR model = ?8 OR served_model = ?8)
-               AND (?10 IS NULL OR request_id = ?10)
+               AND {request_predicate}
                AND (?11 IS NULL OR session_id = ?11)
                AND (?9 IS NULL OR provider = ?9 OR EXISTS (
                     SELECT 1 FROM json_each(CASE WHEN json_valid(attempts) THEN
@@ -626,8 +680,9 @@ impl Ledger {
                         AND json_extract(attempt.value, '$.kind') = ?7
                         AND json_extract(attempt.value, '$.id') = decisions.provider END
                ))
-             ORDER BY ts DESC, rowid DESC LIMIT ?6",
-        )?;
+             ORDER BY ts DESC, rowid DESC LIMIT ?6"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(
             rusqlite::params![
                 filter.agent,
@@ -643,6 +698,7 @@ impl Ledger {
                 filter.session_id,
                 bounds.map(|range| range.0),
                 bounds.map(|range| range.1),
+                filter.client_id,
             ],
             |row| {
                 Ok((
@@ -671,6 +727,7 @@ impl Ledger {
                         session_id: row.get(21)?,
                         parent_session_id: row.get(22)?,
                         purpose: row.get(23)?,
+                        client_id: row.get(24)?,
                     },
                 ))
             },
@@ -682,9 +739,21 @@ impl Ledger {
         } else {
             None
         };
+        let usage = if let (Some(snapshot), Some(request_id)) = (snapshot, filter.request_id) {
+            let usage = if rows.is_empty() {
+                Vec::new()
+            } else {
+                self.request_usage(request_id)?
+            };
+            snapshot.commit()?;
+            usage
+        } else {
+            Vec::new()
+        };
         Ok(DecisionPage {
             rows: rows.into_iter().map(|(_, record)| record).collect(),
             next,
+            usage,
         })
     }
 
@@ -1269,6 +1338,20 @@ mod tests {
             let rows = ledger.recent_decisions(20).unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].provider, "a");
+            assert!(rows[0].client_id.is_none());
+            let client_page = ledger
+                .decision_page(
+                    DecisionFilter {
+                        client_id: Some("claude-code"),
+                        ..Default::default()
+                    },
+                    20,
+                )
+                .unwrap();
+            assert!(
+                client_page.rows.is_empty(),
+                "legacy labels do not imply ownership"
+            );
             assert!(rows[0].served_model.is_none());
             assert!(rows[0].input_tokens.is_none());
             assert!(rows[0].output_tokens.is_none());

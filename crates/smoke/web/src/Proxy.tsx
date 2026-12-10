@@ -112,6 +112,10 @@ function invalidTrace(raw: unknown, entries: unknown[] | null): boolean {
   return entries == null || (Array.isArray(raw) && raw.length > 0 && entries.length === 0);
 }
 
+export function RequestTrace({ decision }: { decision: DecisionRow }) {
+  return <DecisionTrace trace={projectTrace(decision)} />;
+}
+
 function requestSources(d: DecisionRow, trace: ReturnType<typeof projectTrace>) {
   const entries = new Map<string, "chosen" | "attempted" | "record">();
   const chosen = (trace.attempts || []).filter(attempt => attempt.chosen === true && attempt.id);
@@ -384,7 +388,7 @@ export function Proxy({
 
 
       <nav className="task-workspace-nav" aria-label="代理任务">
-        {([ ["history", "请求记录"], ["analytics", "使用统计"], ["sessions", "会话与恢复"], ["filter", "筛选请求"], ["test", "测试模型"], ["access", "手动接入"] ] as const).map(([key, label]) => <button key={key} aria-pressed={task === key} disabled={Boolean(historyDialog) || testRunning || (!data && (key === "test" || key === "access"))} onClick={event => openTask(key, event.currentTarget)}>{label}</button>)}
+        {([ ["history", "请求记录"], ["analytics", "使用统计"], ["sessions", "会话与恢复"], ["filter", "筛选请求"], ["test", "测试模型"], ["access", "网关管理凭据"] ] as const).map(([key, label]) => <button key={key} aria-pressed={task === key} disabled={Boolean(historyDialog) || testRunning || (!data && (key === "test" || key === "access"))} onClick={event => openTask(key, event.currentTarget)}>{label}</button>)}
       </nav>
       <div className="task-workspace-pane" hidden={task !== "history"}>
       {(fromLocalAnalytics || initialHistoryRange && onBackToAnalytics) && <button className="ghost" onClick={backToAnalytics}>返回使用统计</button>}
@@ -493,13 +497,8 @@ export function Proxy({
 </TaskView></div>}
       {visited.analytics && <div className="task-workspace-pane" hidden={task !== "analytics"}><Analytics onBack={back} onOpenRequests={openRangeRequests} /></div>}
       {visited.test && data && <div className="task-workspace-pane" hidden={task !== "test"}><TaskView title="测试模型" onBack={back} busy={testRunning}><ProxyModelTest onBusyChange={setTestRunning} serving={data.serving} onCheckSources={() => go("providers")} /></TaskView></div>}
-      {visited.access && data && <div className="task-workspace-pane" hidden={task !== "access"}><TaskView title="手动接入与管理令牌" onBack={back}>          <div className="gateway-access">
+      {visited.access && data && <div className="task-workspace-pane" hidden={task !== "access"}><TaskView title="网关管理凭据" onBack={back}>          <div className="gateway-access">
             <div className="panel-body access-grid">
-              <div className="row">
-                <span className="section-label">接入地址</span>
-                <code>{data.endpoint}/v1</code>
-                <CopyBtn text={`${data.endpoint}/v1`} id="endpoint" />
-              </div>
               <div className="row">
                 <span className="section-label">管理令牌</span>
                 <code>{adminTokenVisible ? data.admin_token : "••••••••"}</code>
@@ -508,7 +507,8 @@ export function Proxy({
                 </button>
                 <CopyBtn text={data.admin_token} id="admin-token" />
               </div>
-              <p className="muted">网关只监听本机回环地址。暂停时新推理返回 503，管理页仍可使用。Agent 的接入令牌请在 Agents 页编辑中复制。</p>
+              <p className="muted">管理令牌可更改网关设置。给聊天应用配置地址和专属访问凭据，请前往「应用」页。</p>
+              <button className="ghost" onClick={() => go("agents")}>前往应用连接</button>
             </div>
           </div></TaskView></div>}
       {visited.sessions && <div className="task-workspace-pane" hidden={task !== "sessions"}><SessionDiagnostics onBack={back} filters={appliedFilters} refreshKey={data} select={(agent, session) => {

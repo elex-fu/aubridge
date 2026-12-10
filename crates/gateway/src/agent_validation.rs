@@ -129,6 +129,7 @@ fn start_inner(
     if agents::readiness::program_name(&agent).is_none() {
         return Err("unknown_agent".into());
     }
+    state.cli_credential(&agent)?;
     let activity = state.begin_update_activity().map_err(str::to_owned)?;
     let project_alias = match project_handle.as_deref() {
         Some(handle) => Some(crate::agent_project::resolve(&state, &agent, handle)?.1),
@@ -225,7 +226,7 @@ fn start_inner(
                             _ => "failed",
                         }
                         .into();
-                        e.job.reason = Some(reason);
+                        e.job.reason = Some(crate::agent_test::redact_registered(&reason));
                     }
                 }
                 e.job.finished_at = Some(now());

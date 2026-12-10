@@ -30,6 +30,25 @@ use serde::{Deserialize, Serialize};
 
 use serde_json::{json, Value};
 
+/// An owned value is for the local gateway's credential comparison only.
+/// Intentionally not serializable or printable.
+pub enum ManagedCredential {
+    Unwired,
+    Drifted,
+    Owned(String),
+}
+
+pub(crate) fn is_registered_credential(value: &str) -> bool {
+    value.strip_prefix("abk1_").is_some_and(|encoded| {
+        encoded.len() == 64 && encoded.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+pub(crate) fn credential_digest(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(value.as_bytes()))
+}
+
 /// Agent 接线行为合同(变更记录 30 评审修正):抽象契约,
 /// **不抽象改写算法骨架**——各 agent 文件形态差异太大(codex 是
 /// 整文件字节 stash),硬抽模板方法 = 伪抽象。真共享的原子写/JSON
@@ -46,6 +65,10 @@ pub trait AgentWiring {
     fn disconnect(&self) -> std::io::Result<()>;
     /// 是否在位(接线值匹配)。
     fn wired(&self) -> bool;
+    /// Inspect the adapter's ownership record and actual user configuration together.
+    fn managed_credential(&self) -> io::Result<ManagedCredential>;
+    /// Recheck ownership and update only the credential of an existing wiring.
+    fn replace_managed_credential(&self, expected: &str, replacement: &str) -> io::Result<()>;
     /// 安装检测:只看配置文件存在,不探 PATH(变更记录 30)。
     fn detected(&self) -> bool;
     /// drift:接线字段被第三方改写。仅 Claude Code 有此语义。
@@ -153,21 +176,44 @@ const AUTH_FIELD: &str = "ANTHROPIC_AUTH_TOKEN";
 const AUBRIDGE_TOKEN: &str = "aubridge-claude-code";
 const MANAGED_FIELDS: [&str; 2] = [BASE_URL_FIELD, AUTH_FIELD];
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Default, PartialEq, Deserialize, Serialize)]
 struct WiringMarker {
     port: u16,
     // Either port is ours if an interrupted rewire left the old settings in place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credential_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_credential_hash: Option<String>,
 }
 
 impl WiringMarker {
-    fn port_for_base(self, settings: &Value) -> Option<u16> {
+    fn port_for_base(&self, settings: &Value) -> Option<u16> {
         let base = env_field(settings, BASE_URL_FIELD)?.as_str()?;
         [Some(self.port), self.previous_port]
             .into_iter()
             .flatten()
             .find(|&port| base == base_url(port))
+    }
+
+    fn owns_token(&self, settings: &Value) -> bool {
+        let Some(token) = env_field(settings, AUTH_FIELD).and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(hash) = &self.credential_hash else {
+            return token == AUBRIDGE_TOKEN;
+        };
+        let actual = credential_digest(token);
+        if let (Some(previous_port), Some(previous_hash), Some(port)) = (
+            self.previous_port,
+            &self.previous_credential_hash,
+            self.port_for_base(settings),
+        ) {
+            return port == self.port && actual == *hash
+                || port == previous_port && actual == *previous_hash;
+        }
+        actual == *hash || self.previous_credential_hash.as_ref() == Some(&actual)
     }
 }
 
@@ -199,10 +245,6 @@ fn env_field<'a>(value: &'a Value, field: &str) -> Option<&'a Value> {
     value.get("env")?.get(field)
 }
 
-fn managed_token(settings: &Value) -> bool {
-    env_field(settings, AUTH_FIELD).and_then(Value::as_str) == Some(AUBRIDGE_TOKEN)
-}
-
 fn remove_if_present(path: &Path) -> io::Result<()> {
     match std::fs::remove_file(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -222,16 +264,17 @@ impl ClaudeCode {
     /// 首次接线先保存原值。修复端口时沿用首次备份。
     pub fn apply(&self) -> io::Result<Applied> {
         let original = self.read_settings()?;
-        if self.matches_port(&original, self.port) {
+        let marker = self.marker()?;
+        if self.matches_port(&original, marker.as_ref()) {
             return Ok(Applied {
                 fields: Vec::new(),
                 stashed: json!({}),
             });
         }
-        let marker = self.marker()?;
         let previous_port = marker
-            .and_then(|marker| marker.port_for_base(&original))
-            .filter(|_| managed_token(&original));
+            .as_ref()
+            .filter(|marker| marker.owns_token(&original))
+            .and_then(|marker| marker.port_for_base(&original));
         let stashed = match self.backup()? {
             Some(backup) => {
                 let still_original = MANAGED_FIELDS
@@ -273,6 +316,11 @@ impl ClaudeCode {
         let mut marker = WiringMarker {
             port: self.port,
             previous_port,
+            ..if previous_port.is_some() {
+                marker.unwrap_or_default()
+            } else {
+                WiringMarker::default()
+            }
         };
         // Record the pending port before changing the client so a restart
         // can recognize either exact value if one of the writes fails.
@@ -300,7 +348,7 @@ impl ClaudeCode {
             return Ok(());
         };
         let settings = self.read_settings()?;
-        if managed_token(&settings)
+        if marker.owns_token(&settings)
             && marker
                 .port_for_base(&settings)
                 .is_some_and(|port| port != self.port)
@@ -355,9 +403,10 @@ impl ClaudeCode {
             return Ok((preview, next));
         };
         let base_owned = marker
+            .as_ref()
             .and_then(|marker| marker.port_for_base(current))
             .is_some();
-        let auth_owned = marker.is_some() && managed_token(current);
+        let auth_owned = marker.is_some_and(|marker| marker.owns_token(current));
         // Do not pair a credential with a different endpoint after an outside
         // edit. If the other field is already restored, completing the pair is safe.
         preview.blocked = (base_owned
@@ -399,13 +448,23 @@ impl ClaudeCode {
 
     /// 匹配完整回环地址和 token，避免把第三方同端口地址识别为本机接线。
     pub fn wired(&self) -> bool {
-        self.read_settings()
-            .is_ok_and(|settings| self.matches_port(&settings, self.port))
+        self.read_settings().is_ok_and(|settings| {
+            self.marker()
+                .is_ok_and(|marker| self.matches_port(&settings, marker.as_ref()))
+        })
     }
 
-    fn matches_port(&self, settings: &Value, port: u16) -> bool {
-        env_field(settings, BASE_URL_FIELD).and_then(Value::as_str) == Some(base_url(port).as_str())
-            && managed_token(settings)
+    fn matches_port(&self, settings: &Value, marker: Option<&WiringMarker>) -> bool {
+        env_field(settings, BASE_URL_FIELD).and_then(Value::as_str)
+            == Some(base_url(self.port).as_str())
+            && match marker {
+                Some(marker) => {
+                    marker.port_for_base(settings).is_some() && marker.owns_token(settings)
+                }
+                None => {
+                    env_field(settings, AUTH_FIELD).and_then(Value::as_str) == Some(AUBRIDGE_TOKEN)
+                }
+            }
     }
 
     pub fn drift(&self) -> Drift {
@@ -417,7 +476,7 @@ impl ClaudeCode {
         let Ok(settings) = self.read_settings() else {
             return Drift::Replaced;
         };
-        if !managed_token(&settings) {
+        if !marker.owns_token(&settings) {
             return Drift::Replaced;
         }
         match marker.port_for_base(&settings) {
@@ -503,6 +562,81 @@ impl AgentWiring for ClaudeCode {
     }
     fn wired(&self) -> bool {
         ClaudeCode::wired(self)
+    }
+    fn managed_credential(&self) -> io::Result<ManagedCredential> {
+        match (self.marker()?, self.backup()?) {
+            (None, None) => {
+                let settings = self.read_settings()?;
+                let token = env_field(&settings, AUTH_FIELD).and_then(Value::as_str);
+                let base = env_field(&settings, BASE_URL_FIELD).and_then(Value::as_str);
+                if token
+                    .is_some_and(|value| value == AUBRIDGE_TOKEN || is_registered_credential(value))
+                    && base
+                        .and_then(|value| value.strip_prefix("http://127.0.0.1:"))
+                        .is_some_and(|port| port.parse::<u16>().is_ok_and(|port| port > 0))
+                {
+                    Ok(ManagedCredential::Drifted)
+                } else {
+                    Ok(ManagedCredential::Unwired)
+                }
+            }
+            (Some(marker), Some(_)) => {
+                let settings = self.read_settings()?;
+                if marker.port_for_base(&settings).is_some() && marker.owns_token(&settings) {
+                    let token = settings["env"][AUTH_FIELD].as_str().expect("checked token");
+                    Ok(ManagedCredential::Owned(token.to_owned()))
+                } else {
+                    Ok(ManagedCredential::Drifted)
+                }
+            }
+            _ => Ok(ManagedCredential::Drifted),
+        }
+    }
+    fn replace_managed_credential(&self, expected: &str, replacement: &str) -> io::Result<()> {
+        let conflict = || io::Error::other("Claude Code 接线凭据或地址已变化，请重新预览");
+        if replacement != AUBRIDGE_TOKEN && !is_registered_credential(replacement) {
+            return Err(io::Error::other("无效的应用凭据"));
+        }
+        let mut marker = self.marker()?.ok_or_else(conflict)?;
+        let original = self.read_settings()?;
+        let port = marker.port_for_base(&original).ok_or_else(conflict)?;
+        if self.backup()?.is_none() || !marker.owns_token(&original) {
+            return Err(conflict());
+        }
+        let current = original["env"][AUTH_FIELD].as_str().ok_or_else(conflict)?;
+        if current != replacement && current != expected {
+            return Err(conflict());
+        }
+        if current != replacement || port != self.port {
+            // A restart may see the pre-write or post-write settings. Both must
+            // remain recognizable without keeping a second copy of the grant.
+            marker.previous_port = (port != self.port).then_some(port);
+            marker.port = self.port;
+            marker.credential_hash = Some(credential_digest(replacement));
+            marker.previous_credential_hash = Some(credential_digest(current));
+            atomic_write_json(&self.applied_path(), &json!(marker))?;
+            if self.read_settings()? != original {
+                return Err(conflict());
+            }
+            let mut next = original;
+            next["env"][BASE_URL_FIELD] = json!(base_url(self.port));
+            next["env"][AUTH_FIELD] = json!(replacement);
+            atomic_write_json(&self.settings, &next)?;
+        }
+        if marker.previous_credential_hash.is_some() || marker.previous_port.is_some() {
+            let after = self.read_settings()?;
+            if marker.port_for_base(&after) != Some(self.port)
+                || after["env"][AUTH_FIELD].as_str() != Some(replacement)
+            {
+                return Err(conflict());
+            }
+            marker.previous_port = None;
+            marker.previous_credential_hash = None;
+            marker.credential_hash =
+                (replacement != AUBRIDGE_TOKEN).then(|| credential_digest(replacement));
+            atomic_write_json(&self.applied_path(), &json!(marker))?;
+        }
+        Ok(())
     }
     fn detected(&self) -> bool {
         self.settings.exists()
@@ -869,6 +1003,73 @@ mod tests {
         assert_eq!(restored["env"][AUTH_FIELD], "original-test-token");
         assert_eq!(restored["env"]["CUSTOM"], "edited");
         assert_eq!(restored["model"], "user-choice");
+    }
+
+    #[test]
+    fn migrated_claude_grant_survives_repair_and_restores_the_first_stash() {
+        let (settings, state) = tmp("migrate-grant");
+        let before = json!({"env":{BASE_URL_FIELD:"https://previous.example", AUTH_FIELD:"old-user-key"}, "theme":"day"});
+        atomic_write_json(&settings, &before).unwrap();
+        let cc = ClaudeCode::new(settings.clone(), state.clone(), 3427);
+        cc.apply().unwrap();
+        let backup = std::fs::read(cc.stash_path()).unwrap();
+        let grant = format!("abk1_{}", "12".repeat(32));
+        let cc = ClaudeCode::new(settings.clone(), state.clone(), 3999);
+        cc.replace_managed_credential(AUBRIDGE_TOKEN, &grant)
+            .unwrap();
+        assert_eq!(
+            read_json(&settings).unwrap()["env"][BASE_URL_FIELD],
+            base_url(3999)
+        );
+        cc.replace_managed_credential(AUBRIDGE_TOKEN, &grant)
+            .unwrap();
+        assert_eq!(cc.drift(), Drift::Clean);
+        assert_eq!(std::fs::read(cc.stash_path()).unwrap(), backup);
+        assert!(!std::fs::read_to_string(cc.applied_path())
+            .unwrap()
+            .contains(&grant));
+        let cc = ClaudeCode::new(settings.clone(), state, 4123);
+        assert!(
+            matches!(cc.managed_credential().unwrap(), ManagedCredential::Owned(key) if key==grant)
+        );
+        cc.repair_port().unwrap();
+        assert_eq!(read_json(&settings).unwrap()["env"][AUTH_FIELD], grant);
+        let mut changed = read_json(&settings).unwrap();
+        changed["theme"] = json!("night");
+        changed["env"][AUTH_FIELD] = json!(format!("abk1_{}", "34".repeat(32)));
+        atomic_write_json(&settings, &changed).unwrap();
+        assert!(matches!(
+            cc.managed_credential().unwrap(),
+            ManagedCredential::Drifted
+        ));
+        assert!(cc
+            .replace_managed_credential(&grant, AUBRIDGE_TOKEN)
+            .is_err());
+        assert!(cc.disconnect_preview().unwrap().blocked);
+        assert_eq!(read_json(&settings).unwrap(), changed);
+        changed["env"][AUTH_FIELD] = json!(grant);
+        atomic_write_json(&settings, &changed).unwrap();
+        cc.disconnect().unwrap();
+        assert_eq!(
+            read_json(&settings).unwrap(),
+            json!({"env":before["env"], "theme":"night"})
+        );
+        assert!(matches!(
+            cc.managed_credential().unwrap(),
+            ManagedCredential::Unwired
+        ));
+        atomic_write_json(
+            &settings,
+            &json!({"env":{BASE_URL_FIELD:base_url(3427), AUTH_FIELD:AUBRIDGE_TOKEN}}),
+        )
+        .unwrap();
+        assert!(matches!(
+            cc.managed_credential().unwrap(),
+            ManagedCredential::Drifted
+        ));
+        assert!(cc
+            .replace_managed_credential(AUBRIDGE_TOKEN, &grant)
+            .is_err());
     }
 
     #[test]

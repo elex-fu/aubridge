@@ -356,7 +356,7 @@ export function AgentConfigModal({
         {tab === "form" && (
           <>
             {!isClaude && !data.wired && (
-              <p className="alert">Codex 使用独立的受管 profile。请先在 Agents 行打开接线开关，再回来配置。</p>
+              <p className="alert">Codex 使用独立的受管 profile。请先在「应用」页的工具卡打开接线开关，再回来配置。</p>
             )}
             <section className="agent-config-section">
               <div className="section-head">

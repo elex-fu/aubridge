@@ -203,7 +203,12 @@ async fn providers_sample_zero_also_skips_openrouter_budget_http() {
             "/budget",
             get(move || {
                 seen.fetch_add(1, Ordering::SeqCst);
-                async { Json(json!({"data":{"limit":10,"limit_remaining":4}})) }
+                async {
+                    Json(json!({"data":{
+                        "limit":10,"limit_remaining":4,"expires_at":"2026-09-30T05:24:18Z",
+                        "free_model_daily_requests":{"limit":50,"remaining":38}
+                    }}))
+                }
             }),
         );
         axum::serve(upstream_listener, app).await.unwrap();
@@ -233,8 +238,41 @@ async fn providers_sample_zero_also_skips_openrouter_budget_http() {
             .unwrap();
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    // The application's periodic dashboard sample should populate the cached-only
+    // provider view without making a second metadata request.
+    client()
+        .get(format!("{base}/admin/dashboard"))
+        .bearer_auth("aubridge-admin")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let cached: Value = client()
+        .get(format!("{base}/admin/providers?sample=0"))
+        .bearer_auth("aubridge-admin")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cached["openrouter_key_budget"].is_null());
+    assert_eq!(
+        cached["openrouter_key_status"]["budget"]["free_model_daily_requests"]["remaining"],
+        38
+    );
+    assert_eq!(cached["openrouter_key_status"]["stale"], false);
+    assert!(
+        cached["openrouter_key_status"]["observed_at"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
     let reply: Value = client()
-        .get(format!("{base}/admin/providers"))
+        .get(format!("{base}/admin/providers?sample=openrouter"))
         .bearer_auth("aubridge-admin")
         .send()
         .await
@@ -245,6 +283,7 @@ async fn providers_sample_zero_also_skips_openrouter_budget_http() {
         .await
         .unwrap();
     assert_eq!(reply["openrouter_key_budget"]["limit_remaining"], 4.0);
+    assert_eq!(reply["openrouter_key_budget"]["expires_at"], 1_790_745_858);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     server.abort();
     upstream.abort();

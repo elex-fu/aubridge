@@ -2891,7 +2891,7 @@ async fn keys_admin_routes_set_clear_and_reject_oauth_channel() {
     // 回执只有布尔,绝不回显 key 值(红线)。
     assert_eq!(v["set"], true);
     assert!(v.get("key").is_none());
-    assert_eq!(store.get("prov-key").as_deref(), Some("sk-live"));
+    assert_eq!(store.get("prov-key").unwrap().as_deref(), Some("sk-live"));
     assert_eq!(state.api_key_opt("prov-key").as_deref(), Some("sk-live"));
 
     // OAuth 通道源(store_key=false)拒绝写 key。
@@ -2909,7 +2909,7 @@ async fn keys_admin_routes_set_clear_and_reject_oauth_channel() {
     assert_eq!(resp.status(), 200);
     assert_eq!(state.api_key_opt("prov-key"), None);
     assert_eq!(
-        store.get("prov-pre").as_deref(),
+        store.get("prov-pre").unwrap().as_deref(),
         Some("preloaded-key"),
         "清除不误伤别的条目"
     );
@@ -2956,7 +2956,7 @@ async fn custom_provider_add_reload_and_remove() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     // key 与源同步保存(自定义源 store_key 恒 true)。
-    assert_eq!(store.get("my-glm").as_deref(), Some("sk-custom"));
+    assert_eq!(store.get("my-glm").unwrap().as_deref(), Some("sk-custom"));
     // 并入候选:manifests/models 即时可见。
     assert!(state.manifest("my-glm").is_some());
     assert!(state.models().contains(&"glm-4.5-flash".to_string()));
@@ -3031,7 +3031,7 @@ async fn custom_provider_add_reload_and_remove() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     assert!(state.manifest("my-glm").is_none());
-    assert_eq!(store.get("my-glm"), None, "keyring 残留清理");
+    assert_eq!(store.get("my-glm"), Ok(None), "keyring 残留清理");
     let saved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
     assert!(saved["providers"].as_array().unwrap().is_empty());

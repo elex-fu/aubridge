@@ -10,6 +10,17 @@ pub(crate) const REQUEST_ID: &str = "x-aubridge-request-id";
 pub(crate) const REQUEST_PATH: &str = "x-aubridge-request-path";
 pub(crate) const REQUEST_BYTES: &str = "x-aubridge-request-bytes";
 pub(crate) const RECORDED: &str = "x-aubridge-recorded";
+pub(crate) const AGENT: &str = "x-aubridge-internal-agent";
+pub(crate) const CLIENT_ID: &str = "x-aubridge-internal-client-id";
+
+// The outer security middleware removes caller-supplied values before authenticating.
+pub(crate) fn agent(headers: &HeaderMap) -> Option<&str> {
+    headers.get(AGENT)?.to_str().ok()
+}
+
+pub(crate) fn client_id(headers: &HeaderMap) -> Option<&str> {
+    headers.get(CLIENT_ID)?.to_str().ok()
+}
 
 pub(crate) fn recorded(mut response: Response<Body>) -> Response<Body> {
     response
@@ -23,6 +34,7 @@ pub(crate) struct Diagnostic {
     header: HeaderValue,
     path: String,
     agent: String,
+    client_id: Option<String>,
     identity: crate::session_identity::Identity,
     ts: u64,
     started: Instant,
@@ -31,7 +43,6 @@ pub(crate) struct Diagnostic {
 
 impl Diagnostic {
     pub(crate) fn new(
-        state: &GatewayState,
         path: &str,
         headers: &HeaderMap,
     ) -> Result<Self, axum::http::header::InvalidHeaderValue> {
@@ -46,15 +57,12 @@ impl Diagnostic {
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
         let header = HeaderValue::from_str(&id)?;
-        let prefix = format!("{}-", state.token_key());
-        let agent = crate::security::caller_key(headers)
-            .and_then(|key| key.strip_prefix(&prefix).map(str::to_owned))
-            .unwrap_or_else(|| "-".into());
         Ok(Self {
             id,
             header,
             path: path.into(),
-            agent,
+            agent: agent(headers).unwrap_or("-").to_owned(),
+            client_id: client_id(headers).map(str::to_owned),
             identity: crate::session_identity::extract(headers, None),
             ts: now.as_secs(),
             started: Instant::now(),
@@ -97,6 +105,7 @@ impl Diagnostic {
                 purpose: self.identity.purpose.clone(),
                 ts: self.ts,
                 agent: self.agent.clone(),
+                client_id: self.client_id.clone(),
                 request_id: Some(self.id.clone()),
                 request_path: Some(self.path.clone()),
                 request_bytes: self.bytes,

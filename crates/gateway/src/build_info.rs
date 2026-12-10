@@ -38,6 +38,9 @@ pub fn current() -> BuildInfo {
             "media-preflight",
             "benchmark-snapshots",
             "gemini-native-ingress",
+            "client-connections-v1",
+            ledger::REGISTERED_AUTH_CONTRACT,
+            ledger::CLIENT_COST_CONTRACT,
         ],
     }
 }

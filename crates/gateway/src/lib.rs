@@ -18,12 +18,22 @@ pub mod app_update;
 pub mod app_update_helper;
 #[cfg(target_os = "macos")]
 pub mod app_update_package;
+
+pub(crate) fn strict_cutover_allowed() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        app_update_helper::cutover_idle().is_ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    true
+}
 pub mod build_info;
 mod catalog;
 mod chat;
 pub mod chatgpt;
 mod claude_cli;
 pub mod cli;
+mod client_connections;
 mod compaction;
 mod diagnostics;
 mod gemini;
@@ -41,6 +51,7 @@ pub(crate) use state::usage_policy;
 mod stream;
 pub mod upstream;
 mod validation_routes;
+mod zhipu_price;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -72,6 +83,7 @@ pub const AUTO_MODEL: &str = "aubridge";
 /// 组装网关 Router。状态由调用方持有(Arc 共享)。
 pub fn app(state: Arc<GatewayState>) -> Router {
     Router::new()
+        .merge(client_connections::routes(state.clone()))
         .route("/admin/pricing", {
             let read = state.clone(); let write = state.clone();
             get(move |headers: HeaderMap| pricing::read(read, headers))
@@ -523,6 +535,15 @@ pub fn app(state: Arc<GatewayState>) -> Router {
             },
         )
         .route(
+            "/admin/keys/reload",
+            {
+                let state = state.clone();
+                post(move |headers: HeaderMap, body: String| async move {
+                    key_reload_route(state.clone(), headers, body).await
+                })
+            },
+        )
+        .route(
             "/admin/model-groups",
             {
                 let state = state.clone();
@@ -601,7 +622,7 @@ pub fn app(state: Arc<GatewayState>) -> Router {
 }
 
 async fn models_route(state: Arc<GatewayState>, headers: HeaderMap) -> Response<Body> {
-    if !state.is_valid_key(security::caller_key(&headers).as_deref()) {
+    if diagnostics::agent(&headers).is_none() {
         return unauthorized();
     }
     let models: Vec<String> = state.models();
@@ -621,7 +642,7 @@ async fn messages_route(
     body: String,
     count: bool,
 ) -> Response<Body> {
-    if !state.is_valid_key(security::caller_key(&headers).as_deref()) {
+    if diagnostics::agent(&headers).is_none() {
         return unauthorized();
     }
     // 软开关 off(变更记录 32-④):503 显式拒绝,进程不退——admin
@@ -645,7 +666,7 @@ async fn chat_completions_route(
     headers: HeaderMap,
     body: String,
 ) -> Response<Body> {
-    if !state.is_valid_key(security::caller_key(&headers).as_deref()) {
+    if diagnostics::agent(&headers).is_none() {
         return chat::error_response(
             StatusCode::UNAUTHORIZED,
             "Missing or invalid gateway key",
@@ -680,7 +701,7 @@ async fn responses_route(
     headers: HeaderMap,
     body: String,
 ) -> Response<Body> {
-    if !state.is_valid_key(security::caller_key(&headers).as_deref()) {
+    if diagnostics::agent(&headers).is_none() {
         return chat::error_response(
             StatusCode::UNAUTHORIZED,
             "Missing or invalid gateway key",
@@ -732,9 +753,17 @@ async fn dashboard_route(state: Arc<GatewayState>, headers: HeaderMap) -> Respon
         value.priced_records,value.records,value.cache_read_tokens,value.cache_unknown_records)));
     // codex wham 主动查询(§8.2 第二数据源):查得到就并入快照
     // (缓存 3min,频繁刷新不放大外呼)。
-    state.sample_wham_usage().await;
-    // key plan 配额查询(quota-plan-design §3.3;同款触发语义)。
-    state.sample_plan_quotas().await;
+    tokio::join!(
+        async {
+            state.sample_wham_usage().await;
+            state.sample_plan_quotas().await;
+        },
+        async {
+            if !state.provider_paused("openrouter") {
+                state.sample_openrouter_key().await;
+            }
+        }
+    );
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -927,6 +956,7 @@ async fn settings_route(state: Arc<GatewayState>, headers: HeaderMap) -> Respons
         "cost_intent": cost_policy.cost_intent,
         "cost_policy_issue": cost_policy.configuration_issue,
         "subscription_authorizations": cost_policy.subscription_authorizations,
+        "active_client_connections": state.active_client_count(),
         "chatgpt_login_source": login.source,
         "chatgpt_login_status": login.status,
         "chatgpt_login_path": login.path,
@@ -1037,6 +1067,7 @@ async fn agents_route(state: Arc<GatewayState>, headers: HeaderMap) -> Response<
     let agents = state.agents_overview().unwrap_or_default();
     Json(serde_json::json!({
         "configured": state.agents_configured(),
+        "registered_only": state.registered_only(),
         "agents": agents,
         // 模型下拉数据源(编辑弹层):自动别名置首 + 网关聚合模型。
         "models": state.models(),
@@ -1251,8 +1282,16 @@ async fn model_group_delete_route(
 }
 
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PreviewAccess {
+    Registered,
+}
+
+#[derive(serde::Deserialize)]
 struct RoutingPreviewQuery {
     model: String,
+    client_access: Option<PreviewAccess>,
+    client_id: Option<String>,
     #[serde(default)]
     images: bool,
     #[serde(default)]
@@ -1270,6 +1309,8 @@ fn routing_preview_route(
     }
     let Ok(Query(RoutingPreviewQuery {
         model,
+        client_access,
+        client_id,
         tools,
         images,
     })) = query
@@ -1300,12 +1341,22 @@ fn routing_preview_route(
         output_config: None,
     };
     // Ignore session headers and leave the current round-robin turn available.
-    let plan = route_plan::plan(
+    let purpose = match (client_access, client_id.as_deref()) {
+        (_, Some(id)) if state.client_free_only(id, true).is_some() => {
+            route_plan::PlanPurpose::ApplicationPreview(id)
+        }
+        (_, Some(_)) => {
+            return error_response(StatusCode::NOT_FOUND, "active application not found")
+        }
+        (Some(PreviewAccess::Registered), None) => route_plan::PlanPurpose::RegisteredPreview,
+        (None, None) => route_plan::PlanPurpose::ReadOnly,
+    };
+    let plan = route_plan::plan_for(
         state,
         &request,
         &HeaderMap::new(),
         upstream::unix_now(),
-        false,
+        purpose,
         tools,
         |manifest, model| {
             let wire = match manifest.provider.protocol {
@@ -1322,7 +1373,7 @@ fn routing_preview_route(
                 .then(|| route_plan::Block::new(openrouter::RESTRICTED, None))
         },
     );
-    if !plan.saved_group {
+    if request.model != AUTO_MODEL && !plan.saved_group {
         return error_response(StatusCode::NOT_FOUND, "saved model group not found");
     }
     let candidates: Vec<_> = plan
@@ -1341,6 +1392,7 @@ fn routing_preview_route(
         Json(serde_json::json!({
             "model": request.model,
             "serving": state.is_serving(),
+            "cost_policy_issue": plan.cost_policy_issue,
             "candidates": candidates,
             "skipped": plan.skipped,
         })),
@@ -1348,8 +1400,57 @@ fn routing_preview_route(
         .into_response()
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn registered_application_preview_accepts_auto_and_uses_registered_cost_policy() {
+    use credentials::usage_policy::{
+        connection_identity, CostIntent, SubscriptionAuthorization, SubscriptionBasis,
+    };
+    let manifest = registry::kimi_code();
+    let authorization = SubscriptionAuthorization {
+        provider: manifest.id.clone(),
+        connection_identity: connection_identity(&manifest),
+        basis: SubscriptionBasis::UserDeclared,
+    };
+    let state = GatewayState::with_keys(
+        [(manifest.id.clone(), manifest.clone())].into(),
+        "fixture",
+        [(manifest.id.clone(), "fixture-key".into())].into(),
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", "Bearer fixture-admin".parse().unwrap());
+    let preview = |model: &str| {
+        let uri = format!("/admin/routing/preview?model={model}&client_access=registered")
+            .parse()
+            .unwrap();
+        routing_preview_route(&state, &headers, Query::try_from_uri(&uri))
+    };
+    assert_eq!(preview("missing-group").status(), StatusCode::NOT_FOUND);
+    let blocked = preview(AUTO_MODEL);
+    assert_eq!(blocked.status(), StatusCode::OK);
+    let read = |response: Response<Body>| async move {
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+    let blocked = read(blocked).await;
+    assert_eq!(blocked["candidates"], serde_json::json!([]));
+    assert_eq!(blocked["cost_policy_issue"], "cost-intent-required");
+    assert_eq!(blocked["skipped"][0]["reason"], "cost-intent-required");
+    *state.usage_policy.write().unwrap() = usage_policy::UsagePolicy {
+        cost_intent: Some(CostIntent::FreeThenSubscription),
+        subscription_authorizations: vec![authorization],
+        ..Default::default()
+    };
+    let allowed = read(preview(AUTO_MODEL)).await;
+    assert!(allowed["cost_policy_issue"].is_null());
+    assert_eq!(allowed["candidates"][0]["id"], manifest.id);
+}
+
 #[derive(serde::Deserialize)]
 struct GatewayHistoryQuery {
+    client_id: Option<String>,
     start: Option<String>,
     end: Option<String>,
     session_id: Option<String>,
@@ -1434,10 +1535,13 @@ async fn gateway_route(
         }
     };
     let page_state = state.clone();
+    let client_scoped = query.client_id.is_some();
+    let exact = client_scoped && query.request_id.is_some();
     let read_page = move || {
         let outcome = query.outcome.as_deref();
         let kind = query.kind.as_deref();
         let filter = ledger::DecisionFilter {
+            client_id: query.client_id.as_deref(),
             request_id: query.request_id.as_deref(),
             session_id: query.session_id.as_deref(),
             agent: query
@@ -1485,24 +1589,29 @@ async fn gateway_route(
     } else {
         read_page().ok()
     };
-    let (history_status, requests, next) = match page {
+    let (history_status, requests, next, usage) = match page {
         Some(page) => (
             "available",
             Some(page.rows.iter().map(decision_row).collect::<Vec<_>>()),
             page.next.map(|(ts, rowid)| format!("{ts}:{rowid}")),
+            exact.then(|| page.usage.iter().map(usage_row).collect::<Vec<_>>()),
         ),
-        None => ("unavailable", None, None),
+        None => ("unavailable", None, None, None),
     };
-    Json(serde_json::json!({
-        "serving": state.is_serving(),
-        "endpoint": format!("http://127.0.0.1:{}", state.port()),
-        "admin_token": state.admin_token(),
+    let mut history = serde_json::json!({
         "history_status": history_status,
-        "request_limits": state.request_limits(),
         "requests": requests,
         "next": next,
-    }))
-    .into_response()
+    });
+    if exact {
+        history["usage"] = serde_json::json!(usage);
+    } else if !client_scoped {
+        history["serving"] = serde_json::json!(state.is_serving());
+        history["endpoint"] = serde_json::json!(format!("http://127.0.0.1:{}", state.port()));
+        history["admin_token"] = serde_json::json!(state.admin_token());
+        history["request_limits"] = serde_json::json!(state.request_limits());
+    }
+    Json(history).into_response()
 }
 
 async fn gateway_history_clear_route(
@@ -1566,6 +1675,7 @@ fn decision_row(d: &ledger::DecisionRecord) -> serde_json::Value {
         "ts": d.ts,
         "model": d.model,
         "agent": d.agent,
+        "client_id": d.client_id,
         "provider": d.provider,
         "served_model": d.served_model,
         "input_tokens": d.input_tokens,
@@ -1585,6 +1695,25 @@ fn decision_row(d: &ledger::DecisionRecord) -> serde_json::Value {
     })
 }
 
+fn usage_row(usage: &ledger::UsageRecord) -> serde_json::Value {
+    serde_json::json!({
+        "ts": usage.ts,
+        "provider": usage.provider,
+        "model": usage.model,
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "cache_read_tokens": usage.cache_read_tokens,
+        "cache_write_tokens": usage.cache_write_tokens,
+        "input_includes_cache": usage.input_includes_cache,
+        "cache_input_tokens": usage.cache_input(),
+        "accounting": usage.accounting,
+        "price_snapshot": usage.price_snapshot,
+        "estimate": usage.estimate(),
+        "benchmark_snapshot": usage.benchmark_snapshot,
+        "benchmark_estimate": usage.benchmark_estimate(),
+    })
+}
+
 /// Provider 页数据(变更记录 32-①):源行清单(只回 key 状态和来源)。
 async fn providers_route(
     state: Arc<GatewayState>,
@@ -1600,19 +1729,29 @@ async fn providers_route(
     let sample = !query
         .as_deref()
         .is_some_and(|query| query.split('&').any(|field| field == "sample=0"));
-    let budget = if sample {
-        state.sample_plan_quotas().await;
-        state.openrouter_key_budget().await
-    } else {
-        // No cached-only key-budget accessor exists; absence stays unknown, never triggers HTTP.
-        None
-    };
-    Json(serde_json::json!({
-        "providers": state.providers_overview(),
-        "openrouter_key_budget": budget,
-        "openrouter_catalog": state.openrouter_catalog(),
-    }))
-    .into_response()
+    let key_only = query
+        .as_deref()
+        .is_some_and(|query| query.split('&').any(|field| field == "sample=openrouter"));
+    if sample && key_only {
+        state.sample_openrouter_key().await;
+    } else if sample {
+        tokio::join!(state.sample_plan_quotas(), state.sample_openrouter_key());
+    }
+    let key_status = state.openrouter_key_status();
+    let budget = key_status
+        .as_ref()
+        .filter(|status| sample && !status.stale)
+        .and_then(|status| status.budget.as_ref());
+    (
+        [("cache-control", "no-store")],
+        Json(serde_json::json!({
+            "providers": state.providers_overview(),
+            "openrouter_key_budget": budget,
+            "openrouter_key_status": key_status,
+            "openrouter_catalog": state.openrouter_catalog(),
+        })),
+    )
+        .into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -2000,16 +2139,64 @@ async fn key_set_route(
     struct Set {
         id: String,
         key: String,
+        #[serde(default)]
+        verify_replacement: bool,
     }
     let req: Set = match serde_json::from_str(&body) {
         Ok(r) => r,
         Err(e) => return error_response(StatusCode::BAD_REQUEST, &format!("bad request: {e}")),
     };
+    if req.verify_replacement {
+        return match state.verify_and_replace(&req.id, req.key.trim()).await {
+            Ok(()) => {
+                Json(serde_json::json!({"id":req.id,"set":true,"verified":true})).into_response()
+            }
+            Err(message) => error_response(StatusCode::BAD_REQUEST, message),
+        };
+    }
     match state.set_provider_key(&req.id, &req.key) {
         Ok(()) => Json(serde_json::json!({"id": req.id, "set": true})).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": e})),
+        )
+            .into_response(),
+    }
+}
+
+/// Retry a keychain read without making an upstream request.
+async fn key_reload_route(
+    state: Arc<GatewayState>,
+    headers: HeaderMap,
+    body: String,
+) -> Response<Body> {
+    if !state.is_valid_admin_key(security::caller_key(&headers).as_deref()) {
+        return error_response(StatusCode::UNAUTHORIZED, "admin key required");
+    }
+    #[derive(serde::Deserialize)]
+    struct Reload {
+        id: String,
+    }
+    let Ok(request) = serde_json::from_str::<Reload>(&body) else {
+        return error_response(StatusCode::BAD_REQUEST, "请选择要重新读取的来源");
+    };
+    let id = request.id;
+    let outcome = tokio::task::spawn_blocking(move || {
+        state.reload_provider_key(&id).map(|source| {
+            serde_json::json!({"id": id, "key_set": source != "none", "key_source": source})
+        })
+    })
+    .await;
+    match outcome {
+        Ok(Ok(receipt)) => Json(receipt).into_response(),
+        Ok(Err(error)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": error})),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "读取钥匙串失败"})),
         )
             .into_response(),
     }

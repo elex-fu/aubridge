@@ -1561,7 +1561,7 @@ async fn custom_provider_protects_last_declared_supply_for_wired_agents() {
         fn set(&self, provider: &str, key: &str) -> Result<(), String> {
             self.keys.set(provider, key)
         }
-        fn get(&self, provider: &str) -> Option<String> {
+        fn get(&self, provider: &str) -> credentials::KeyRead {
             self.keys.get(provider)
         }
         fn delete(&self, provider: &str) -> Result<(), String> {
@@ -1684,7 +1684,10 @@ async fn custom_provider_protects_last_declared_supply_for_wired_agents() {
     assert_eq!(state.providers_overview(), providers);
     assert_eq!(state.models(), models);
     assert_eq!(store.deletes.load(Ordering::Relaxed), 0);
-    assert_eq!(store.get("primary-source").as_deref(), Some("fixture-key"));
+    assert_eq!(
+        store.get("primary-source").unwrap().as_deref(),
+        Some("fixture-key")
+    );
 
     add("alternate-source", MODEL)
         .await
@@ -1696,7 +1699,7 @@ async fn custom_provider_protects_last_declared_supply_for_wired_agents() {
         .unwrap()
         .error_for_status()
         .unwrap();
-    assert!(store.get("alternate-source").is_none());
+    assert!(store.get("alternate-source").unwrap().is_none());
     assert_eq!(store.deletes.load(Ordering::Relaxed), 1);
     select("claude-code", "aubridge")
         .await
@@ -1728,7 +1731,10 @@ async fn custom_provider_protects_last_declared_supply_for_wired_agents() {
     assert_eq!(snapshot(), before);
     assert_eq!(state.providers_overview(), providers);
     assert_eq!(store.deletes.load(Ordering::Relaxed), 1);
-    assert_eq!(store.get("primary-source").as_deref(), Some("fixture-key"));
+    assert_eq!(
+        store.get("primary-source").unwrap().as_deref(),
+        Some("fixture-key")
+    );
 
     group("sequential")
         .await
@@ -1745,7 +1751,7 @@ async fn custom_provider_protects_last_declared_supply_for_wired_agents() {
         .unwrap()
         .error_for_status()
         .unwrap();
-    assert!(store.get("primary-source").is_none());
+    assert!(store.get("primary-source").unwrap().is_none());
     assert!(state.manifest("primary-source").is_none());
     assert!(!state.models().iter().any(|model| model == MODEL));
     assert!(state.group_of("daily").is_some());
@@ -1815,11 +1821,14 @@ async fn custom_provider_protects_last_declared_supply_for_wired_agents() {
     assert_ne!(selection.is_ok(), removal.is_ok());
     if let Err(error) = removal {
         assert!(error.contains("Claude Code") && error.contains("race-model"));
-        assert_eq!(store.get("race-source").as_deref(), Some("fixture-key"));
+        assert_eq!(
+            store.get("race-source").unwrap().as_deref(),
+            Some("fixture-key")
+        );
         assert!(state.manifest("race-source").is_some());
     } else {
         assert!(selection.unwrap_err().contains("未知模型"));
-        assert!(store.get("race-source").is_none());
+        assert!(store.get("race-source").unwrap().is_none());
         assert!(state.manifest("race-source").is_none());
         let claude: Value = serde_json::from_slice(&std::fs::read(&claude).unwrap()).unwrap();
         assert_eq!(claude["model"], "stale-model");
@@ -1842,7 +1851,7 @@ async fn custom_provider_delete_requires_credential_cleanup() {
         fn set(&self, provider: &str, key: &str) -> Result<(), String> {
             self.keys.set(provider, key)
         }
-        fn get(&self, provider: &str) -> Option<String> {
+        fn get(&self, provider: &str) -> credentials::KeyRead {
             self.keys.get(provider)
         }
         fn delete(&self, provider: &str) -> Result<(), String> {
@@ -1901,7 +1910,7 @@ async fn custom_provider_delete_requires_credential_cleanup() {
     assert!(!body.contains("fixture-key"));
     assert_eq!(std::fs::read(&config).unwrap(), original);
     assert_eq!(overview().await["providers"][0]["key_set"], true);
-    assert_eq!(store.get(id).as_deref(), Some("fixture-key"));
+    assert_eq!(store.get(id).unwrap().as_deref(), Some("fixture-key"));
 
     store.reject_delete.store(false, Ordering::SeqCst);
     let blocked = config.with_extension("json.tmp");
@@ -1911,7 +1920,7 @@ async fn custom_provider_delete_requires_credential_cleanup() {
     assert!(failure.text().await.unwrap().contains("钥匙串已清理"));
     assert_eq!(std::fs::read(&config).unwrap(), original);
     assert_eq!(overview().await["providers"][0]["key_set"], false);
-    assert!(store.get(id).is_none());
+    assert!(store.get(id).unwrap().is_none());
     std::fs::remove_dir(&blocked).unwrap();
 
     delete().await.unwrap().error_for_status().unwrap();
@@ -1924,7 +1933,7 @@ async fn custom_provider_delete_requires_credential_cleanup() {
         .error_for_status()
         .unwrap();
     assert_eq!(overview().await["providers"][0]["key_set"], false);
-    assert!(store.get(id).is_none());
+    assert!(store.get(id).unwrap().is_none());
     server.abort();
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -2774,7 +2783,7 @@ async fn group_preview_reports_current_candidates_without_advancing_or_sending()
             .status(),
         StatusCode::BAD_REQUEST
     );
-    for name in ["unknown", "free-model", "group/free-model", "aubridge"] {
+    for name in ["unknown", "free-model", "group/free-model"] {
         assert_eq!(
             request(name)
                 .bearer_auth("aubridge-admin")
@@ -2788,6 +2797,8 @@ async fn group_preview_reports_current_candidates_without_advancing_or_sending()
 
     let free_candidate = json!({"id":"preview-free","model":"free-model","kind":"free_tier"});
     let paid_candidate = json!({"id":"preview-paid","model":"plan-model","kind":"subscription"});
+    let auto = preview("aubridge").await;
+    assert_eq!(auto["candidates"], json!([free_candidate, paid_candidate]));
     let ready = preview(group).await;
     assert_eq!(ready["model"], group);
     assert_eq!(ready["candidates"], json!([free_candidate, paid_candidate]));

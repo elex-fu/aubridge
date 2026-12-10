@@ -245,7 +245,6 @@ pub(super) async fn start(
             delivered: false,
         }),
     });
-    register(&run)?;
     let mut reservation = Reservation(Some(run.clone()));
     let tools = req.tools.as_ref().map(|tools| tools.iter().filter(|t| match &req.tool_choice {
         Some(proto::protocol::ToolChoice::None) => false,
@@ -299,6 +298,8 @@ pub(super) async fn start(
     if req.max_tokens > 0 {
         command.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", req.max_tokens.to_string());
     }
+    // MCP startup can await. Check the current admission and login at launch.
+    register(&run)?;
     if run.finished() {
         return Err("claude-login-changed");
     }

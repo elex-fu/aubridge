@@ -107,7 +107,7 @@ impl Channel {
         headers: &HeaderMap,
         slot: Arc<Semaphore>,
         generation: u64,
-        admitted: impl Fn() -> bool,
+        admitted: impl FnOnce() -> Result<(), &'static str>,
     ) -> Result<reqwest::Response, &'static str> {
         let login = self
             .login
@@ -119,13 +119,14 @@ impl Channel {
         let results = results(req);
         if !results.is_empty() {
             let runs = self.runs.lock().expect("claude runs");
-            if self.generation() != generation || !admitted() {
+            if self.generation() != generation {
                 return Err("claude-login-changed");
             }
             let run = runs
                 .values()
                 .find(|r| r.contains(&results[0].0))
                 .ok_or("claude-continuation-expired")?;
+            admitted()?;
             return run.claim(&owner, &login.subject, results);
         }
         let activity = crate::state::UpdateActivityLease::acquire(self.update_gate.clone())?;
@@ -134,12 +135,13 @@ impl Channel {
         let (_, response) = run::start(program, login, owner, req, permit, activity, |run| {
             let mut runs = self.runs.lock().expect("claude runs");
             runs.retain(|_, r| !r.finished());
-            if self.generation() != generation || !admitted() {
+            if self.generation() != generation {
                 return Err("claude-login-changed");
             }
             if runs.len() >= 2 {
                 return Err("provider-busy");
             }
+            admitted()?;
             runs.insert(run.id.clone(), run.clone());
             Ok(())
         })
@@ -154,11 +156,17 @@ impl Drop for Channel {
 }
 
 fn owner(req: &MessagesRequest, headers: &HeaderMap) -> String {
-    let caller = crate::security::caller_key(headers).unwrap_or_default();
     let session = crate::session_identity::extract(headers, Some(req))
         .session
         .or_else(|| crate::route_plan::session_key(req, headers))
         .unwrap_or_default();
+    if let Some(id) = crate::diagnostics::client_id(headers) {
+        return credentials::quota::subject_tag(
+            "claude-cli-client-owner",
+            &format!("{id}|{session}"),
+        );
+    }
+    let caller = crate::security::caller_key(headers).unwrap_or_default();
     credentials::quota::subject_tag("claude-cli-owner", &format!("{caller}|{session}"))
 }
 pub(crate) fn results(req: &MessagesRequest) -> Vec<(String, Value)> {
@@ -388,6 +396,23 @@ printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","ac
         assert_ne!(parent, owner(&req, &headers));
     }
 
+    #[test]
+    fn registered_cli_owner_survives_rotation_and_isolates_connections() {
+        let req: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model":"sonnet", "max_tokens":8, "messages":[]
+        }))
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("thread-id", "same-thread".parse().unwrap());
+        headers.insert(crate::diagnostics::CLIENT_ID, "client-a".parse().unwrap());
+        headers.insert("authorization", "Bearer before".parse().unwrap());
+        let owner_a = owner(&req, &headers);
+        headers.insert("authorization", "Bearer after".parse().unwrap());
+        assert_eq!(owner_a, owner(&req, &headers));
+        headers.insert(crate::diagnostics::CLIENT_ID, "client-b".parse().unwrap());
+        assert_ne!(owner_a, owner(&req, &headers));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn enabled_cli_media_never_spawns_and_count_remains_a_local_estimate() {
@@ -419,6 +444,7 @@ printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","ac
         let state = Arc::new(state);
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Bearer test-claude-code".parse().unwrap());
+        headers.insert(crate::diagnostics::AGENT, "claude-code".parse().unwrap());
         for block in [
             serde_json::json!({"type":"image","source":{"type":"url","url":"https://example.invalid/probe.png"}}),
             serde_json::json!({"type":"document","source":{"type":"text","media_type":"text/plain","data":"file bytes"}}),

@@ -40,18 +40,31 @@ npm --prefix crates/smoke/web run build
 cargo run -p smoke
 ```
 
-桌面壳启动同进程的回环网关。先在 Provider 页保存 key，再到 Agents 页接线 Claude Code、OpenCode、Codex CLI 或 Gemini CLI。
-Provider 页可按需发送短请求检测连接。OpenRouter 的 key 预算与免费请求状态分开展示。
-可在 Provider 页刷新 OpenRouter 免费模型，再到 Agents 页同步 OpenCode 模型列表。
+桌面壳启动同进程的回环网关。只接入本机聊天软件时，无需先安装命令行工具。
+
+1. 在「应用」点「选择账号或厂商 Key」，按厂商名搜索。内置来源已填好地址、协议和模型。将厂商 Key 保存到系统钥匙串，或按说明使用本机已有的订阅登录。只有自己提供兼容地址时才需要手动添加来源。
+2. 返回「应用」，点「连接其他应用」，保存全局费用范围。「发消息前检查」会显示当前能尝试的模型，或提示缺少凭据、免费定价依据、订阅授权等原因。OpenRouter 可在来源页刷新免费模型目录。智谱国内标准接口可在同页核对 [官方价目](https://docs.bigmodel.cn/cn/guide/start/pricing)，当前只对 GLM-4.7-Flash 的基础文本对话采信该价格。预览不会消耗模型额度。
+3. 给每个聊天应用单独命名、领取凭据。选择 OpenAI 兼容服务，将本机地址、模型 ID 和**应用专属凭据**填进客户端。厂商 Key 留在 Aubridge。刚签发的凭据默认遮挡，离开后不能再次查看，但可随时换发。「检查本机凭据」只验证本机鉴权与模型列表。
+4. 从目标应用发一条消息。回「应用」刷新连接状态，打开最近回执即可核对实际来源、模型及报告用量。换发会使旧凭据失效，停用只影响对应的授权。若多处共用同一份凭据，这些副本会一起失效。
+
+在应用卡片打开「此应用的用量保护」，即可查看今日和本月已报告的 token、已发送的请求数、尚在结算的请求和 API 等值估算。日/月按 UTC 划分，页面用本机时区显示恢复时间。可设置 token 提醒、每月 API 等值提醒或请求次数上限。达到提醒值的 80% 会在应用卡上提示。金额仅包括可定价的已知用量。
+
+启用「达到 token 提醒值后暂停新请求」后，同一应用一次只放行一条。单条回复可能跨过阈值，下一条会收到 429。厂商漏报或进程意外退出时，会保留相应周期的保护。若需要严格限制请求次数，可设置每日或每月请求次数上限。换发访问凭据、清除回执和重启均保留该连接的计数。
+
+替换已有厂商 Key 前可以查看可能受影响的已授权应用。OpenRouter 会用新 Key 查询[官方凭据信息](https://openrouter.ai/docs/api/api-reference/api-keys/get-current-api-key)。当厂商返回有效期，来源页会显示到期时间，并在到期前 7 天提示。智谱在价格依据有效时会发送一条极短的基础文本请求。通过验证后才保存替换值。其他来源须明确确认手动替换。
+
+模型源页也可按需发送短请求检测连接。OpenRouter 的 Key 预算与免费请求状态分开展示。
+可在模型源页刷新 OpenRouter 免费模型，再到「应用」页同步已受管的 OpenCode 模型列表。
 Provider 的“厂商目录与能力”显示上下文、输出、工具、推理与免费依据；订阅可选择目录内模型。
 新鲜目录确认模型可用性，读取失败保留上次结果，未知能力保持未知。
 代理页显示实际监听地址。首次使用 `3427`，被占用时由系统分配端口。
 重启时优先复用上次端口。换端口时会更新仍指向原受管地址的接线配置。
 关窗后网关继续运行，可从系统托盘重新打开窗口或退出。断开前可预览恢复操作。
-手动接线时，使用实际地址作为 `ANTHROPIC_BASE_URL`，推理 token 为 `aubridge-claude-code`。
+全新数据目录只接受已登记的应用凭据以及桌面内置短测凭据。已有账本升级后先保留兼容模式。在「应用」页选择「预览旧安装迁移」，逐个给已接线的 Claude Code、Codex、OpenCode 和 Gemini CLI 换成独立凭据。若预览提示配置已被修改，请先核对该工具的接线。手工填过旧凭据的其他应用需要分别创建连接并更新配置。
+确认后切换到严格模式，所有旧凭据都会失效，包括未列出的手工应用持有的旧值。重新打开 CLI 会话即可使用新配置。此后停用某个连接只撤销这一份凭据，重启网关后仍然生效。兼容期间，停用只影响该卡签发的新凭据。
 OpenCode 接线后通过 `opencode models aubridge` 查看可用模型和分组。
 Codex CLI 接线后用 `codex --profile aubridge` 启动。该 profile 使用本机 HTTP Responses，
-可在 Agents 页选择模型或分组。最近真实验收版本为 `0.169.0-alpha.11.1`。
+已受管的工具可在「应用」页选择模型或分组。最近真实验收版本为 `0.169.0-alpha.11.1`。
 
 命令行启动可用 `cargo run -p gateway --bin aubridged`。命令行读取当前目录的
 `.env`，实际地址和本次管理 token 写入 `~/.aubridge/gateway-session.json`。
@@ -61,7 +74,7 @@ Unix 下会话文件权限为 `0600`，正常退出时自动清理。
 设置页和 `aubridged status` 从当前网关读取相同的构建身份：版本、commit/tree、
 构建模式、profile 与已实现能力。源码运行显示 `source_verified=false`，不代表
 已通过干净发行门禁；安装器将新包的运行身份与发行回执逐项核对。
-Agents 页支持 OpenCode 固定 CLI 测试；V2 使用 standalone 和临时数据目录，
+「应用」页支持 OpenCode 固定 CLI 测试；V2 使用 standalone 和临时数据目录，
 在受管模型上收到预期文本且无 JSON 错误才通过。完整真实免费工具任务与
 受控限流回放的验收范围见 [0104](docs/iterations/0104.md)。
 
@@ -97,6 +110,19 @@ Gemini CLI 保留官方环境文件优先级：项目 `.env` 可能遮蔽 HOME �
 
 ```sh
 zsh scripts/check.zsh
+```
+
+macOS 上可用本机 Chrome 跑首次接入回归。先执行前面的前端构建，再运行以下命令。测试使用临时 HOME、独立测试钥匙串和示例密钥，验证费用保护、回执归属、换发、单独停用与重启。回归还在隔离目录使用一个输出固定流事件的测试程序，验证并发拦截、跨过 token 阈值、厂商漏报和重启后的用量保护，全程不访问真实厂商账户。构建产物在自定义位置时可设置 `AUBRIDGE_DESKTOP_BIN`。
+
+```sh
+cargo build --locked -p smoke
+npm --prefix crates/smoke/web run test:onboarding:macos
+```
+
+另外可对已安装或只读挂载的 Cherry Studio 运行独立桌面验收。脚本从全新配置完成添加服务商、验证模型、选默认助手、聊天、超限和单独停用。它使用隔离的本机上游，不接触日常聊天记录或厂商 Key。测试过的 macOS ARM64 客户端版本为 2.2.7。
+
+```sh
+CHERRY_STUDIO_APP="/Applications/Cherry Studio.app" npm --prefix crates/smoke/web run test:cherry:macos
 ```
 
 提交源码后，固定 commit 的干净检出和打包可独立执行。打包先执行相同

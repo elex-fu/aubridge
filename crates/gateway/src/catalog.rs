@@ -47,6 +47,8 @@ pub(crate) enum RefreshError {
 #[derive(Serialize)]
 pub(crate) struct View {
     pub fetched_at: Option<u64>,
+    pub checked_at: Option<u64>,
+    pub expires_at: Option<u64>,
     pub stale: bool,
     pub issue: Option<Issue>,
     pub models: Vec<Model>,
@@ -55,6 +57,7 @@ pub(crate) struct View {
 #[derive(Default)]
 struct Cache {
     snapshot: Option<Snapshot>,
+    checked_at: Option<u64>,
     issue: Option<Issue>,
 }
 
@@ -82,8 +85,9 @@ impl OpenRouterCatalog {
         let fetched_at = cache.snapshot.as_ref().map(|snapshot| snapshot.fetched_at);
         View {
             fetched_at,
-            stale: fetched_at
-                .is_some_and(|at| cache.issue.is_some() || now.saturating_sub(at) >= STALE_AFTER),
+            checked_at: cache.checked_at,
+            expires_at: fetched_at.map(|at| at.saturating_add(STALE_AFTER)),
+            stale: fetched_at.is_some() && fresh_snapshot(&cache, now).is_none(),
             issue: cache.issue,
             models: cache
                 .snapshot
@@ -92,14 +96,28 @@ impl OpenRouterCatalog {
         }
     }
 
+    pub(crate) fn confirms_price(&self, model: &str, now: u64) -> bool {
+        let cache = self.cache.read().expect("catalog lock");
+        fresh_snapshot(&cache, now).is_some_and(|snapshot| {
+            snapshot
+                .models
+                .iter()
+                .any(|row| row.id == model && row.pricing_verified)
+        })
+    }
+
     pub(crate) fn complete(&self, snapshot: Result<Snapshot, Issue>) {
         let mut cache = self.cache.write().expect("catalog lock");
         match snapshot {
             Ok(snapshot) => {
+                cache.checked_at = Some(snapshot.fetched_at);
                 cache.snapshot = Some(snapshot);
                 cache.issue = None;
             }
-            Err(issue) => cache.issue = Some(issue),
+            Err(issue) => {
+                cache.checked_at = Some(crate::upstream::unix_now());
+                cache.issue = Some(issue);
+            }
         }
     }
 
@@ -150,6 +168,14 @@ impl OpenRouterCatalog {
             models: models.into_values().collect(),
         })
     }
+}
+
+fn fresh_snapshot(cache: &Cache, now: u64) -> Option<&Snapshot> {
+    cache.snapshot.as_ref().filter(|snapshot| {
+        cache.issue.is_none()
+            && snapshot.fetched_at <= now
+            && now - snapshot.fetched_at < STALE_AFTER
+    })
 }
 
 impl Snapshot {

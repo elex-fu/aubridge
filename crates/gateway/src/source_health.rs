@@ -74,13 +74,16 @@ impl GatewayState {
     }
 
     pub(crate) fn source_health(&self, manifest: &Manifest, now: u64) -> Value {
-        let present = if crate::claude_cli::owns(manifest) {
-            self.claude_cli.ready()
+        let (present, read_issue) = if crate::claude_cli::owns(manifest) {
+            (self.claude_cli.ready(), None)
         } else if self.is_chatgpt(manifest) {
-            self.has_chatgpt_login()
+            (self.has_chatgpt_login(), None)
         } else {
-            self.api_key_opt(&manifest.id)
-                .is_some_and(|key| !key.trim().is_empty())
+            let (key, source) = self.resolve_api_key_for(&manifest.id, Some(manifest));
+            (
+                key.is_some_and(|key| !key.trim().is_empty()),
+                (source == "keychain_unavailable").then_some(source),
+            )
         };
         let local = matches!(
             crate::route_plan::credential(self, manifest),
@@ -96,10 +99,11 @@ impl GatewayState {
             (present || local) && source.key_retry_at.is_none_or(|at| at <= now)
         });
         let directory = serde_json::to_value(self.directory_view(manifest)).unwrap_or(Value::Null);
-        let confirmed = manifest
+        let confirmed: Vec<_> = manifest
             .free_models
             .iter()
-            .any(|model| self.confirmed_free(manifest, model, now));
+            .filter(|model| self.confirmed_free(manifest, model, now))
+            .collect();
         let policy = self.cost_policy();
         let identity = credentials::usage_policy::connection_identity(manifest);
         let authorized = self.subscription_transport(manifest)
@@ -129,7 +133,7 @@ impl GatewayState {
                 && subject.as_deref() == Some(entry.subject.as_str())
         });
         json!({
-            "credential":{"present":present,"usable":usable,"required":!local},
+            "credential":{"present":present,"usable":usable,"required":!local,"read_issue":read_issue},
             "paused":self.provider_paused(&manifest.id),
             "last_check":observation.and_then(|entry|entry.last_check.as_ref()),
             "last_real_success_at":observation.and_then(|entry|entry.last_real_success_at),
@@ -139,7 +143,9 @@ impl GatewayState {
             },
             "quota":source.map(|source|source.quota.view(now)),
             "cost":{
-                "basis":if confirmed {"confirmed_free"} else if authorized {"authorized_subscription"} else {"unconfirmed"},
+                "basis":if !confirmed.is_empty() {"confirmed_free"} else if authorized {"authorized_subscription"} else {"unconfirmed"},
+                "confirmed_free_models":confirmed,
+                "price_evidence":crate::zhipu_price::applies(manifest).then(|| self.zhipu_price.view(now)),
                 "connection_identity":identity,
                 "subscription_eligible":self.subscription_transport(manifest),
                 "subscription_billing_notice": (self.subscription_transport(manifest)
@@ -154,6 +160,49 @@ impl GatewayState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_models_match_the_effective_price_proof() {
+        use crate::catalog::{Model, OpenRouterCatalog, Snapshot, OPENROUTER_MODELS};
+        let mut manifest = registry::openrouter();
+        manifest.free_models = vec!["vendor/ready:free".into(), "vendor/unproven:free".into()];
+        let mut state = GatewayState::from_manifests(
+            BTreeMap::from([(manifest.id.clone(), manifest.clone())]),
+            "test",
+        );
+        let catalog = OpenRouterCatalog::new(OPENROUTER_MODELS.into());
+        catalog.complete(Ok(Snapshot {
+            fetched_at: 100,
+            models: manifest
+                .free_models
+                .iter()
+                .enumerate()
+                .map(|(index, id)| Model {
+                    id: id.clone(),
+                    tools: false,
+                    context: None,
+                    facts: Default::default(),
+                    pricing_verified: index == 0,
+                })
+                .collect(),
+        }));
+        state.openrouter_catalog = Some(catalog);
+        let health = state.source_health(&manifest, 100);
+        assert_eq!(
+            health["cost"]["confirmed_free_models"],
+            json!(["vendor/ready:free"])
+        );
+        let expired = state.source_health(&manifest, 100 + 86400);
+        assert_eq!(expired["cost"]["confirmed_free_models"], json!([]));
+        state
+            .openrouter_catalog
+            .as_ref()
+            .unwrap()
+            .complete(Err(crate::catalog::Issue::Network));
+        let failed = state.source_health(&manifest, 101);
+        assert_eq!(failed["cost"]["confirmed_free_models"], json!([]));
+        assert_eq!(failed["directory"]["fetched_at"], 100);
+    }
 
     #[test]
     fn source_facts_keep_checks_real_tasks_and_credential_identity_separate() {

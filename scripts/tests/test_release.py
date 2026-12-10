@@ -1,11 +1,13 @@
 """Failure-oriented package/recovery tests; Apple service success is not mocked acceptance."""
 
+from contextlib import closing
 import json
 import http.server
 import os
 from pathlib import Path
 import plistlib
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -205,6 +207,55 @@ class RecoveryTests(unittest.TestCase):
             self.installer.install(self.source, self.receipt, allow_development=True)
         self.assertEqual(common.manifest(self.app), self.previous_files)
         self.assertFalse(self.installer.journal_path.exists())
+
+    def test_strict_data_blocks_legacy_candidate_and_preserves_verified_rollback_files(self):
+        database = self.installer.data_dir / "ledger.sqlite"
+        with closing(sqlite3.connect(database)) as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.executescript("CREATE TABLE client_auth_mode(singleton INTEGER, mode TEXT);"
+                               "CREATE TABLE client_connections(id TEXT);"
+                               "INSERT INTO client_auth_mode VALUES(1,'registered');")
+            self.assertEqual(conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone(), (0, 0, 0))
+        # SQLite shipped with macOS can keep both sidecars after closing a clean DB.
+        # Exercise the gateway's common stopped state, with the checkpointed DB alone.
+        for sidecar in ("-wal", "-shm"):
+            database.with_name(database.name + sidecar).unlink(missing_ok=True)
+        with patch.object(self.installer, "_start") as launch:
+            with self.assertRaisesRegex(RuntimeError, "registered client access"):
+                self.installer.install(self.source, self.receipt, allow_development=True)
+            launch.assert_not_called()
+        self.assertEqual(common.manifest(self.app), self.previous_files)
+        metadata = self.source / "Contents/Resources/aubridge-build.json"
+        metadata.parent.mkdir()
+        common.write_json(metadata, {"client_auth_contract": "managed-client-connections-v1"})
+        self.receipt["files"] = common.manifest(self.source)
+        with patch.object(self.installer, "_start", side_effect=RuntimeError("failed candidate")) as launch:
+            with self.assertRaisesRegex(RuntimeError, "registered client access"):
+                self.installer.install(self.source, self.receipt, allow_development=True)
+            self.assertEqual(launch.call_count, 1)
+        saved = json.loads(self.installer.journal_path.read_text())
+        self.assertEqual(saved["phase"], "rollback-incompatible")
+        self.assertEqual(common.manifest(self.app), self.receipt["files"])
+        self.assertEqual(common.manifest(Path(saved["transaction"]) / "previous.app"), self.previous_files)
+        with patch.object(self.installer, "_start", return_value={"pid": 42}):
+            retry = self.installer.install(self.source, self.receipt, allow_development=True)
+        self.assertEqual(retry["phase"], "installed")
+
+    def test_cost_scope_schema_requires_compatible_package_even_in_compat_mode(self):
+        database = self.installer.data_dir / "ledger.sqlite"
+        with closing(sqlite3.connect(database)) as conn:
+            conn.executescript(
+                "CREATE TABLE client_auth_mode(singleton INTEGER, mode TEXT);"
+                "CREATE TABLE client_connections(id TEXT);"
+                "INSERT INTO client_auth_mode VALUES(1,'compat');"
+                "PRAGMA user_version=4;"
+            )
+        with self.assertRaisesRegex(RuntimeError, "per-application cost policy"):
+            install.check_client_auth_contract(self.source, self.installer.data_dir)
+        metadata = self.source / "Contents/Resources/aubridge-build.json"
+        metadata.parent.mkdir(exist_ok=True)
+        common.write_json(metadata, {"client_cost_contract": "per-app-free-only-v1"})
+        install.check_client_auth_contract(self.source, self.installer.data_dir)
 
     def journal(self, phase):
         transaction = self.root / ".aubridge-upgrade-fixture"

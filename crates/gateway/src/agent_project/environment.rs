@@ -51,6 +51,10 @@ pub(crate) fn env_preview(
     if !matches!(operation, "add" | "undo") {
         return Err("project_env_invalid_operation".into());
     }
+    let _agents = state.agents_io.lock().map_err(|_| "project_env_io")?;
+    if operation == "add" {
+        state.require_legacy_wiring_locked("gemini")?;
+    }
     let _guard = state
         .agent_projects
         .io
@@ -139,6 +143,7 @@ pub(crate) fn env_apply(
         return Err("project_env_confirmation_required".into());
     }
     let _activity = state.begin_update_activity().map_err(str::to_owned)?;
+    let _agents = state.agents_io.lock().map_err(|_| "project_env_io")?;
     let _guard = state
         .agent_projects
         .io
@@ -153,6 +158,9 @@ pub(crate) fn env_apply(
         .ok_or("project_env_preview_unknown")?;
     if entry.expires <= now() {
         return Err("project_env_preview_expired".into());
+    }
+    if entry.operation == "add" {
+        state.require_legacy_wiring_locked("gemini")?;
     }
     let binding = super::binding(
         state,

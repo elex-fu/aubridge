@@ -17,12 +17,14 @@ use router::UpstreamSignal;
 use crate::catalog::{self, OpenRouterCatalog};
 use crate::chatgpt::{ChatGptChannel, LoginMetadata, LoginSnapshot, LoginSource};
 
+mod cli_access;
 #[path = "opencode_keys.rs"]
 mod opencode_keys;
 
 #[path = "directory.rs"]
 pub(crate) mod directory;
 pub(crate) mod pricing;
+mod provider_key;
 #[path = "quota.rs"]
 pub(crate) mod quota;
 #[path = "request_body.rs"]
@@ -51,12 +53,14 @@ pub struct GatewayState {
     pub(crate) compaction: Mutex<crate::compaction::State>,
     token: String,
     admin_token: String,
+    desktop_test_token: String,
+    pub(crate) client_connections: RwLock<crate::client_connections::Registry>,
     desktop_access: bool,
     pub(crate) ledger: Option<std::sync::Mutex<ledger::Ledger>>,
     /// 每源 API key 缓存(keyring 预载 + set/clear 双写,变更记录
     /// 32-①):启动时全量 keyring 读一次进缓存,运行期取 key 零钥匙
     /// 串 IO;set/clear 同步刷缓存(保存即生效,免重启)。
-    keys: RwLock<BTreeMap<String, String>>,
+    keys: RwLock<BTreeMap<String, Result<String, credentials::KeyReadError>>>,
     /// Restored custom connections never acquire an unconfirmed environment credential.
     restored_keychain_only: RwLock<BTreeSet<String>>,
     opencode_api_auth: Option<PathBuf>,
@@ -65,6 +69,7 @@ pub struct GatewayState {
     /// key 存储抽象(§7):None = 未接线(测试默认态,key 路由回
     /// "未配置"),生产由组装层注入 OsKeyring。
     key_store: Option<std::sync::Arc<dyn credentials::KeyStore>>,
+    key_writes: Mutex<()>,
     manifests: RwLock<BTreeMap<String, Manifest>>,
     // Connection changes acquire manifests, then versions, before changing keys or provider state.
     connection_versions: RwLock<BTreeMap<String, ConnectionVersion>>,
@@ -95,6 +100,7 @@ pub struct GatewayState {
     plan_fetchers: RwLock<BTreeMap<String, std::sync::Arc<credentials::planquota::PlanFetcher>>>,
     openrouter: Option<credentials::usage::OpenRouterKeyFetcher>,
     openrouter_catalog: Option<OpenRouterCatalog>,
+    pub(crate) zhipu_price: crate::zhipu_price::Evidence,
     directories: directory::Directories,
     admission: request_body::Admission,
     /// chatgpt 订阅凭据通道(§7:OAuth,不走 keys/keyring 注入)。
@@ -115,7 +121,8 @@ pub struct GatewayState {
     /// 回"未配置"。接线器按需现建(`agents::wirings`)——端口
     /// serve() 绑定后才权威,不能启动时焊死。
     agents: Option<agents::AgentsPaths>,
-    agents_io: Mutex<()>,
+    user_config_roots: Option<(PathBuf, PathBuf)>,
+    pub(crate) agents_io: Mutex<()>,
     /// 自定义源 id 集(变更记录 32-①):config.json 装载/运行时
     /// 添加的源;删除路由只对这批放行(preset/插件不可经 UI 删)。
     custom_ids: RwLock<BTreeSet<String>>,
@@ -131,6 +138,7 @@ pub struct GatewayState {
     /// 实际监听端口(§4):默认 3427,serve() 绑定后回写实际值;
     /// 端口回退时接线 base_url 写实际端口(变更记录 30 ②)。
     port: RwLock<u16>,
+    pub(crate) previous_port: Option<u16>,
     /// 网关软开关(ui-design §6.4,变更记录 32-④):off 时推理路径
     /// 新请求 503,进程不退(admin 面照常,可再开)。不持久化——
     /// 重启回到默认开(开关是会话级操作,不是安装状态)。
@@ -336,20 +344,30 @@ impl GatewayState {
         }
     }
 
-    pub(crate) async fn openrouter_key_budget(
-        &self,
-    ) -> Option<credentials::usage::OpenRouterKeyBudget> {
-        let fetcher = self.openrouter.as_ref()?;
+    fn openrouter_status_key(&self) -> Option<String> {
         let manifest = self.manifest("openrouter")?;
-        if !matches!(manifest.quota.source, manifest::schema::QuotaSource::Queryable(ref path)
-            if path == "/api/v1/key")
+        if manifest.provider.base != "https://openrouter.ai/api/v1"
+            || manifest.provider.auth != manifest::schema::AuthKind::Bearer
+            || manifest.provider.protocol != manifest::schema::WireProtocol::Chat
+            || !matches!(manifest.quota.source, manifest::schema::QuotaSource::Queryable(ref path)
+                if path == "/api/v1/key")
         {
             return None;
         }
-        let key = self
-            .api_key_opt("openrouter")
-            .filter(|key| !key.trim().is_empty())?;
-        fetcher.fetch(self.http(), &key).await
+        self.api_key_opt("openrouter")
+            .filter(|key| !key.trim().is_empty())
+    }
+
+    pub(crate) async fn sample_openrouter_key(&self) {
+        if let (Some(fetcher), Some(key)) = (&self.openrouter, self.openrouter_status_key()) {
+            fetcher.sample(self.http(), &key).await;
+        }
+    }
+
+    pub(crate) fn openrouter_key_status(&self) -> Option<credentials::usage::OpenRouterKeyStatus> {
+        self.openrouter
+            .as_ref()?
+            .status(&self.openrouter_status_key()?, crate::upstream::unix_now())
     }
 
     /// 挂设置存储(§7 写回 opt-in):载入 config.json 并把开关状态
@@ -439,8 +457,8 @@ impl GatewayState {
                 .collect()
         };
         for id in ids {
-            if let Some(k) = store.get(&id) {
-                self.keys.write().expect("keys lock").insert(id, k);
+            if let Some(cached) = store.get(&id).transpose() {
+                self.keys.write().expect("keys lock").insert(id, cached);
             }
         }
         self.key_store = Some(store);
@@ -517,23 +535,24 @@ impl GatewayState {
             .into_iter()
             .map(|m| (m.clone(), m))
             .collect::<Vec<_>>();
-        let token_key = self.token_key();
         Some(
             agents::wirings(paths, self.port(), models)
                 .iter()
                 .map(|w| {
+                    let access = self.cli_access_locked(w.as_ref());
                     serde_json::json!({
                         "id": w.id(),
+                        "access": access,
                         "name": w.name(),
                         "wired": w.wired(),
                         "detected": w.detected(),
                         "discovery": crate::agent_validation::cached_discovery(self, w.id()),
                         "validation": crate::agent_validation::summary(self, w.id()),
                         "drift": w.drift().as_ref().map(drift_str),
-                        "hint": w.hint(),
-                        "launch_command": self.validation_launch_command(w.id()),
+                        "hint": (access != "unavailable").then(|| w.hint()).flatten(),
+                        "launch_command": (access != "unavailable").then(|| self.validation_launch_command(w.id())).flatten(),
                         "model": w.current_model(),
-                        "token": format!("{}-{}", token_key, w.id()),
+                        "token": (access == "legacy").then(|| format!("{}-{}", self.token, w.id())),
                     })
                 })
                 .collect(),
@@ -553,6 +572,12 @@ impl GatewayState {
             return Err("agent 接线未配置".to_string());
         };
         let _guard = self.agents_io.lock().expect("agent config lock");
+        if on && self.require_legacy_wiring_locked(id).is_err() {
+            return self
+                .cli_credential_locked(id)
+                .map(|_| ())
+                .map_err(str::to_owned);
+        }
         if !on && id == "claude-code" {
             return self
                 .claude_wiring()
@@ -630,7 +655,10 @@ impl GatewayState {
 
     pub(crate) fn repair_gemini_port(&self) -> std::io::Result<()> {
         let _guard = self.agents_io.lock().expect("agent config lock");
-        if let Some(wiring) = self.gemini_wiring() {
+        if let Some(wiring) = self
+            .gemini_wiring()
+            .filter(|w| self.cli_access_locked(w) != "unavailable")
+        {
             wiring.repair_port()?;
         }
         Ok(())
@@ -715,7 +743,10 @@ impl GatewayState {
 
     pub(crate) fn repair_claude_port(&self) -> std::io::Result<()> {
         let _guard = self.agents_io.lock().expect("agent config lock");
-        if let Some(wiring) = self.claude_wiring() {
+        if let Some(wiring) = self
+            .claude_wiring()
+            .filter(|w| self.cli_access_locked(w) != "unavailable")
+        {
             wiring.repair_port()?;
         }
         Ok(())
@@ -723,7 +754,10 @@ impl GatewayState {
 
     pub(crate) fn repair_opencode(&self) -> std::io::Result<()> {
         let _guard = self.agents_io.lock().expect("agent config lock");
-        if let Some(wiring) = self.opencode_wiring() {
+        if let Some(wiring) = self
+            .opencode_wiring()
+            .filter(|w| self.cli_access_locked(w) != "unavailable")
+        {
             wiring.repair()?;
         }
         Ok(())
@@ -731,7 +765,10 @@ impl GatewayState {
 
     pub(crate) fn repair_codex_port(&self) -> std::io::Result<()> {
         let _guard = self.agents_io.lock().expect("agent config lock");
-        if let Some(wiring) = self.codex_wiring() {
+        if let Some(wiring) = self
+            .codex_wiring()
+            .filter(|w| self.cli_access_locked(w) != "unavailable")
+        {
             wiring.repair_port()?;
         }
         Ok(())
@@ -745,6 +782,7 @@ impl GatewayState {
             return Err("agent 接线未配置".to_string());
         };
         let _guard = self.agents_io.lock().expect("agent config lock");
+        self.require_cli_editable_locked(id)?;
         let known = model == crate::AUTO_MODEL || self.models().iter().any(|m| m == model);
         if !known {
             return Err(format!("未知模型: {model}"));
@@ -790,6 +828,7 @@ impl GatewayState {
             return Err("agent 接线未配置".to_string());
         };
         let _guard = self.agents_io.lock().expect("agent config lock");
+        self.require_cli_editable_locked(id)?;
         let view = agents::write_config(paths, self.port(), id, body)?;
         serde_json::to_value(view).map_err(|error| error.to_string())
     }
@@ -1518,24 +1557,27 @@ impl GatewayState {
     /// 标脏以覆盖库里的旧状态行——否则重启载入会把并回的源恢复成
     /// 下架前的 stale rest/sink。
     fn merge_plugins(&self, plugins: Vec<Manifest>) -> usize {
-        let mut manifests = self.manifests.write().expect("manifests lock");
-        let mut versions = self
-            .connection_versions
-            .write()
-            .expect("connection versions lock");
-        let mut providers = self.providers.write().expect("providers lock");
         let mut added = 0;
         for m in plugins {
             let id = m.id.clone();
-            if manifests.contains_key(&id) {
+            if self.manifest(&id).is_some() {
                 continue;
             }
-            if let Some(key) = self
+            let saved = self
                 .key_store
                 .as_ref()
                 .filter(|_| m.permissions.store_key)
-                .and_then(|store| store.get(&id))
-            {
+                .and_then(|store| store.get(&id).transpose());
+            let mut manifests = self.manifests.write().expect("manifests lock");
+            if manifests.contains_key(&id) {
+                continue;
+            }
+            let mut versions = self
+                .connection_versions
+                .write()
+                .expect("connection versions lock");
+            let mut providers = self.providers.write().expect("providers lock");
+            if let Some(key) = saved {
                 self.keys
                     .write()
                     .expect("keys lock")
@@ -1661,13 +1703,18 @@ impl GatewayState {
             compaction: Mutex::new(crate::compaction::State::default()),
             token: token.to_string(),
             admin_token: format!("{token}-admin"),
+            desktop_test_token: crate::runtime::random_token()
+                .map(|token| format!("abt1_{token}"))
+                .expect("initialize desktop inference credential"),
+            client_connections: Default::default(),
             desktop_access: false,
             ledger: None,
-            keys: RwLock::new(keys),
+            keys: RwLock::new(keys.into_iter().map(|(id, key)| (id, Ok(key))).collect()),
             restored_keychain_only: Default::default(),
             opencode_api_auth: None,
             opencode_api_observed: Mutex::new(None),
             key_store: None,
+            key_writes: Mutex::new(()),
             manifests: RwLock::new(manifests),
             connection_versions: RwLock::new(connection_versions),
             providers: RwLock::new(providers),
@@ -1681,6 +1728,7 @@ impl GatewayState {
             plan_fetchers: RwLock::new(BTreeMap::new()),
             openrouter: None,
             openrouter_catalog: None,
+            zhipu_price: Default::default(),
             directories: directory::Directories::default(),
             admission,
             chatgpt,
@@ -1691,12 +1739,14 @@ impl GatewayState {
             paused_providers: RwLock::new(BTreeSet::new()),
             claude_cli_enabled: AtomicBool::new(false),
             agents: None,
+            user_config_roots: None,
             agents_io: Mutex::new(()),
             custom_ids: RwLock::new(BTreeSet::new()),
             model_groups: RwLock::new(Vec::new()),
             group_rotation: RwLock::new(BTreeMap::new()),
             plugin_ids: RwLock::new(BTreeSet::new()),
             port: RwLock::new(DEFAULT_PORT),
+            previous_port: None,
             serving: tokio::sync::watch::channel(true).0,
             http,
         }
@@ -1708,17 +1758,23 @@ impl GatewayState {
     }
 
     pub fn is_valid_key(&self, key: Option<&str>) -> bool {
-        !self.is_valid_admin_key(key)
-            && key.is_some_and(|k| {
-                k == self.token
-                    || k.strip_prefix(&format!("{}-", self.token))
-                        .is_some_and(|suffix| !suffix.is_empty() && suffix != "admin")
-            })
+        self.inference_caller(key).is_some()
+    }
+
+    pub fn desktop_test_token(&self) -> &str {
+        &self.desktop_test_token
+    }
+
+    pub fn registered_only(&self) -> bool {
+        self.client_connections
+            .read()
+            .map_or(true, |r| !r.allows_legacy())
     }
 
     /// 挂账本(仪表盘数据源 + router 运行态持久化宿主):挂载即
     /// 载入上次落盘的 rest/sink/亲和(§8.1/§8.4,重启不丢)。
     pub fn with_ledger(mut self, l: ledger::Ledger) -> Self {
+        self.client_connections = RwLock::new(crate::client_connections::Registry::load(&l));
         if let Some((config, _)) = &self.settings {
             if let Ok(settings) = credentials::settings::Settings::load_checked(config) {
                 self.load_model_selections(&settings.model_selections);
@@ -1984,8 +2040,11 @@ impl GatewayState {
         id: &str,
         manifest: Option<&Manifest>,
     ) -> (Option<String>, &'static str) {
-        if let Some(k) = self.keys.read().expect("keys lock").get(id) {
-            return (Some(k.clone()), "saved");
+        if let Some(cached) = self.keys.read().expect("keys lock").get(id) {
+            return match cached {
+                Ok(key) => (Some(key.clone()), "saved"),
+                Err(_) => (None, "keychain_unavailable"),
+            };
         }
         if self
             .restored_keychain_only
@@ -2166,6 +2225,10 @@ impl GatewayState {
     /// 保存源 key(变更记录 32-①):keyring + 缓存双写,保存即生效
     /// 免重启。仅 store_key 源可写(chatgpt 等走 OAuth 通道)。
     pub fn set_provider_key(&self, id: &str, key: &str) -> Result<(), String> {
+        let _write = self.key_writes.lock().map_err(|_| "凭据写入暂不可用")?;
+        self.store_key_locked(id, key)
+    }
+    fn store_key_locked(&self, id: &str, key: &str) -> Result<(), String> {
         if key.trim().is_empty() {
             return Err("key 不能为空".to_string());
         }
@@ -2193,7 +2256,7 @@ impl GatewayState {
             .write()
             .expect("connection versions lock");
         let mut keys = self.keys.write().expect("keys lock");
-        keys.insert(id.to_string(), key.to_string());
+        keys.insert(id.to_string(), Ok(key.to_string()));
         drop(keys);
         self.set_key_retry_at(id, None);
         versions.insert(id.to_string(), Arc::new(()));
@@ -2204,6 +2267,7 @@ impl GatewayState {
     /// 清除源 key:keyring 删条目(幂等)+ 缓存移除。env 来源的 key
     /// 清不掉(每请求重读 env),重载 Provider 行会如实回到"已设置"。
     pub fn clear_provider_key(&self, id: &str) -> Result<(), String> {
+        let _write = self.key_writes.lock().map_err(|_| "凭据写入暂不可用")?;
         // 同 set_provider_key:keyring IO 移出所有状态锁之外。
         let manifest = {
             let manifests = self.manifests.read().expect("manifests lock");
@@ -2677,8 +2741,8 @@ mod tests {
                 self.release.lock().unwrap().recv().unwrap();
                 Ok(())
             }
-            fn get(&self, _provider: &str) -> Option<String> {
-                None
+            fn get(&self, _provider: &str) -> credentials::KeyRead {
+                Ok(None)
             }
             fn delete(&self, _provider: &str) -> Result<(), String> {
                 Ok(())
@@ -2725,10 +2789,7 @@ mod tests {
         );
         release_tx.send(()).unwrap();
         writer.join().unwrap();
-        assert_eq!(
-            state.keys.read().unwrap().get("gated").map(String::as_str),
-            Some("fixture-key")
-        );
+        assert_eq!(state.api_key_opt("gated").as_deref(), Some("fixture-key"));
     }
 }
 

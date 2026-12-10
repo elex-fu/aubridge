@@ -55,21 +55,23 @@ impl Runtime {
             }
         }
         let config = data_dir.join("config.json");
-        let ledger =
-            ledger::Ledger::open(data_dir.join("ledger.sqlite")).map_err(io::Error::other)?;
+        let ledger = ledger::Ledger::open_personal(data_dir.join("ledger.sqlite"))
+            .map_err(io::Error::other)?;
         let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
             .map_or_else(|| home.join(".claude"), PathBuf::from);
         let codex_dir =
             std::env::var_os("CODEX_HOME").map_or_else(|| home.join(".codex"), PathBuf::from);
+        let gemini_dir = gemini_dir(
+            &home,
+            std::env::var_os("GEMINI_CLI_HOME").map(PathBuf::from),
+        );
+        let global_config_home = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| home.join(".config"));
         let opencode_config = std::env::var_os("OPENCODE_CONFIG")
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let config_home = std::env::var_os("XDG_CONFIG_HOME")
-                    .map(PathBuf::from)
-                    .filter(|path| path.is_absolute())
-                    .unwrap_or_else(|| home.join(".config"));
-                agents::opencode::config_path(&config_home.join("opencode"))
-            });
+            .unwrap_or_else(|| agents::opencode::config_path(&global_config_home.join("opencode")));
         let opencode_auth = std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
@@ -82,7 +84,7 @@ impl Runtime {
                 .collect(),
             "aubridge",
         )
-        .with_admin_token(new_admin_token()?)
+        .with_admin_token(random_token()?)
         .with_claude_cli()
         .with_opencode_api_auth(opencode_auth.clone())
         .with_codex_channel(
@@ -100,15 +102,20 @@ impl Runtime {
             claude_settings: claude_dir.join("settings.json"),
             codex_config: codex_dir.join("config.toml"),
             opencode_config,
-            gemini_settings: home.join(".gemini/settings.json"),
-            gemini_env: home.join(".gemini/.env"),
+            gemini_settings: gemini_dir.join("settings.json"),
+            gemini_env: gemini_dir.join(".env"),
             state_dir: agents_dir,
         })
+        .with_user_config_roots(home.clone(), global_config_home)
         .with_key_store(Arc::new(credentials::OsKeyring));
         if desktop {
             state = state.with_desktop_access();
         }
         state.refresh_claude_cli().await;
+        let saved_port = Settings::load_port(&config);
+        let listener =
+            crate::bind_listener(&state, saved_port.unwrap_or_else(|| state.port())).await?;
+        state.previous_port = saved_port.filter(|&port| port != state.port());
         let state = Arc::new(state);
         let weak = Arc::downgrade(&state);
         tokio::spawn(async move {
@@ -118,10 +125,14 @@ impl Runtime {
                     break;
                 };
                 state.refresh_claude_cli().await;
+                if state.key_set("zhipu")
+                    && !state.provider_paused("zhipu")
+                    && state.zhipu_price.due(crate::upstream::unix_now())
+                {
+                    let _ = crate::zhipu_price::refresh(&state).await;
+                }
             }
         });
-        let preferred_port = Settings::load_port(&config).unwrap_or_else(|| state.port());
-        let listener = crate::bind_listener(&state, preferred_port).await?;
         match Settings::save_port(&config, state.port()) {
             Ok(()) => {
                 if let Err(error) = state.repair_claude_port() {
@@ -220,6 +231,25 @@ impl Runtime {
     }
 }
 
+fn gemini_dir(home: &Path, override_home: Option<PathBuf>) -> PathBuf {
+    override_home
+        .filter(|p| !p.as_os_str().is_empty())
+        .as_deref()
+        .unwrap_or(home)
+        .join(".gemini")
+}
+
+#[test]
+fn gemini_cli_home_contains_the_dot_gemini_directory() {
+    let home = Path::new("/isolated/user");
+    let private = PathBuf::from("/isolated/gemini-cli");
+    assert_eq!(gemini_dir(home, None), home.join(".gemini"));
+    assert_eq!(
+        gemini_dir(home, Some(private.clone())),
+        private.join(".gemini")
+    );
+}
+
 pub struct SessionFile {
     path: PathBuf,
     _instance: Arc<File>,
@@ -237,7 +267,7 @@ impl Drop for SessionFile {
     }
 }
 
-fn new_admin_token() -> io::Result<String> {
+pub(crate) fn random_token() -> io::Result<String> {
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).map_err(|e| io::Error::other(e.to_string()))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())

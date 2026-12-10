@@ -111,6 +111,7 @@ fn configure(
     prompt: &str,
     session: &str,
 ) -> Result<tokio::process::Command, String> {
+    state.cli_credential(agent)?;
     let paths = state.agents_paths().ok_or("wiring_unavailable")?;
     let mut c = tokio::process::Command::new(program);
     c.current_dir(cwd)
@@ -239,18 +240,17 @@ pub(super) async fn run(
     let (cwd, _alias) = crate::agent_project::resolve(state, agent, handle)?;
     let paths = state.agents_paths().ok_or("wiring_unavailable")?;
     execution_context(agent, paths, &cwd)?;
-    if !agents::wirings(paths, state.port(), vec![])
-        .iter()
-        .any(|w| w.id() == agent && w.wired())
-    {
-        return Err("not_wired".into());
-    }
+    state.cli_credential(agent)?;
     let d = discover(state, agent).await?;
     if d.status != "ready" {
         return Err(d.status);
     }
     let initial = discovery::identity(state, agent)?;
-    let temporary = std::env::temp_dir();
+    let temporary = std::fs::canonicalize(std::env::temp_dir())
+        .map_err(|_| "project_probe_directory_failed")?;
+    if (!allow_temp || agent == "opencode") && temporary.starts_with(&cwd) {
+        return Err("project_probe_directory_failed".into());
+    }
     let private = scratch(if allow_temp { &cwd } else { &temporary }, id)?;
     let answer = random()?;
     let challenge = private.0.join("challenge.txt");
@@ -284,7 +284,23 @@ pub(super) async fn run(
         agents::readiness::program_name(agent).ok_or("unknown_agent")?,
     )?;
     crate::agent_project::resolve(state, agent, handle)?;
-    let command = configure(state, agent, &program, &cwd, &private.0, &prompt, &session)?;
+    // OpenCode's isolated provider includes the application key. Even with consent for
+    // a challenge in the project, its config and XDG state belong outside that tree.
+    let config_scratch = if allow_temp && agent == "opencode" {
+        Some(scratch(&temporary, &format!("{id}-config"))?)
+    } else {
+        None
+    };
+    let config_dir = config_scratch.as_ref().unwrap_or(&private);
+    let command = configure(
+        state,
+        agent,
+        &program,
+        &cwd,
+        &config_dir.0,
+        &prompt,
+        &session,
+    )?;
     let output = super::process::execute(command, cancel.clone(), deadline).await?;
     let parsed = parser::parse(agent, &String::from_utf8_lossy(&output), &answer);
     if !(parsed.successful

@@ -186,6 +186,87 @@ async fn wire_unwire_roundtrip_all_agents() {
     assert!(gem.contains("dark"));
 }
 
+#[tokio::test]
+async fn registered_mode_blocks_legacy_writes_and_probes_but_allows_disconnect() {
+    let paths = tmp_paths("registered-mode");
+    std::fs::create_dir_all(paths.claude_settings.parent().unwrap()).unwrap();
+    std::fs::write(&paths.claude_settings, r#"{"model":"sonnet"}"#).unwrap();
+    let state = std::sync::Arc::into_inner(state_with_agents(&paths)).unwrap();
+    state.set_agent_wired("claude-code", true, None).unwrap();
+    let before = std::fs::read(&paths.claude_settings).unwrap();
+
+    let state = state.with_ledger(ledger::Ledger::open_personal(":memory:").unwrap());
+    let gw = spawn(std::sync::Arc::new(state)).await;
+    let client = reqwest::Client::new();
+    let overview: serde_json::Value = get_json(&client, &gw, "/admin/agents")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(overview["registered_only"], true);
+    for agent in overview["agents"].as_array().unwrap() {
+        let id = agent["id"].as_str().unwrap();
+        assert!(agent["token"].is_null());
+        assert_eq!(toggle(&client, &gw, id, true).await.status(), 400);
+    }
+    for (path, body, status) in [
+        (
+            "/admin/agents/claude-code/model",
+            r#"{"model":"aubridge"}"#,
+            400,
+        ),
+        ("/admin/agents/claude-code/config", "{}", 400),
+        ("/admin/agents/gemini/test", "{}", 400),
+        ("/admin/agents/gemini/validation-jobs", "{}", 400),
+        (
+            "/admin/agents/gemini/project-env/preview",
+            r#"{"project_handle":"unused","operation":"add"}"#,
+            409,
+        ),
+        (
+            "/admin/native-sessions/resume",
+            r#"{"handle":"unused"}"#,
+            409,
+        ),
+    ] {
+        let response = client
+            .post(format!("{gw}{path}"))
+            .header("authorization", ADMIN)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status, "{path}");
+        let reason = if path == "/admin/native-sessions/resume" {
+            "invalid_handle"
+        } else {
+            "registered_cli_unavailable"
+        };
+        assert!(response.text().await.unwrap().contains(reason), "{path}");
+    }
+    assert_eq!(std::fs::read(&paths.claude_settings).unwrap(), before);
+    assert!(!paths.codex_config.exists() && !paths.opencode_config.exists());
+    assert!(!paths.gemini_env.exists() && !paths.gemini_settings.exists());
+    let preview: serde_json::Value =
+        get_json(&client, &gw, "/admin/agents/claude-code/disconnect-preview")
+            .await
+            .json()
+            .await
+            .unwrap();
+    let response = client
+        .post(format!("{gw}/admin/agents/claude-code/enable"))
+        .header("authorization", ADMIN)
+        .json(&serde_json::json!({"on":false, "preview":preview}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let restored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&paths.claude_settings).unwrap()).unwrap();
+    assert_eq!(restored["model"], "sonnet");
+    assert!(restored.pointer("/env/ANTHROPIC_AUTH_TOKEN").is_none());
+}
+
 /// drift:第三方改写接线字段 → 状态回 replaced。
 #[tokio::test]
 async fn drift_reports_replaced_after_third_party_edit() {

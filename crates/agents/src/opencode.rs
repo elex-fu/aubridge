@@ -64,8 +64,20 @@ impl ModelWiring {
 
 impl Wiring {
     fn owns(&self, block: Option<&str>) -> bool {
-        block.is_some_and(|block| self.managed == block || self.previous.as_deref() == Some(block))
+        block.is_some_and(|block| {
+            let digest = block_digest(block);
+            [Some(self.managed.as_str()), self.previous.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|record| record == digest || record == block)
+        })
     }
+}
+
+// Old stashes contain the exact applied block. A digest supports the same
+// byte-for-byte ownership check without duplicating the new bearer on disk.
+fn block_digest(block: &str) -> String {
+    format!("sha256:{}", crate::credential_digest(block))
 }
 
 /// OpenCode loads these global files in reverse precedence.
@@ -121,15 +133,23 @@ impl OpenCode {
                 return Err(io::Error::other("OpenCode 的受管模型已被修改"));
             }
         }
-        let managed = self.provider();
-        if document.block_value()? == Some(managed.clone()) {
+        let current = document.block_value()?;
+        let mut managed = self.provider();
+        if let Some(key) = current
+            .as_ref()
+            .and_then(|block| block["options"]["apiKey"].as_str())
+            .filter(|key| crate::is_registered_credential(key))
+        {
+            if !saved.as_ref().is_some_and(|wiring| wiring.owns(old)) {
+                return Err(io::Error::other("OpenCode 的现有应用凭据不归此接线管理"));
+            }
+            managed["options"]["apiKey"] = json!(key);
+        }
+        if current.as_ref() == Some(&managed) {
             return Ok(());
         }
         let next = document.set(&managed)?;
         let next = Document::parse(Some(next))?;
-        let next_block = next
-            .block()
-            .ok_or_else(|| io::Error::other("OpenCode 接线校验失败"))?;
         let mut saved = saved.unwrap_or_else(|| Wiring {
             path,
             original: old.map(str::to_owned),
@@ -139,16 +159,46 @@ impl OpenCode {
             had_file: document.text.is_some(),
             model: None,
         });
-        // Record both values before writing the config so a retry can recover
-        // the original backup after interruption on either side of the write.
-        saved.previous = old.filter(|_| saved.owns(old)).map(str::to_owned);
-        saved.managed = next_block.into();
+        self.write_managed(&document, &next, &mut saved)
+    }
+
+    fn write_managed(
+        &self,
+        document: &Document,
+        next: &Document,
+        saved: &mut Wiring,
+    ) -> io::Result<()> {
+        saved.previous = if saved.owns(document.block()) {
+            Some(document.ownership_record()?)
+        } else {
+            None
+        };
+        saved.managed = next.ownership_record()?;
         atomic_write_json(&self.stash_path(), &serde_json::to_value(&saved)?)?;
         document.write_if_current(&saved.path, next.text.as_deref())?;
         if saved.previous.take().is_some() {
             atomic_write_json(&self.stash_path(), &serde_json::to_value(&saved)?)?;
         }
         Ok(())
+    }
+
+    fn owned_credential(&self, saved: &Wiring, document: &Document) -> io::Result<Option<String>> {
+        if saved.path != std::path::absolute(&self.config)?
+            || !saved.owns(document.block())
+            || saved
+                .model
+                .as_ref()
+                .is_some_and(|model| !model.accepts(document.model()))
+        {
+            return Ok(None);
+        }
+        let Some(block) = document.block_value()? else {
+            return Ok(None);
+        };
+        if bridge_port(&block).is_none() {
+            return Ok(None);
+        }
+        Ok(block["options"]["apiKey"].as_str().map(str::to_owned))
     }
 
     pub fn repair(&self) -> io::Result<()> {
@@ -307,13 +357,18 @@ impl OpenCode {
     }
 
     pub fn wired(&self) -> bool {
-        Document::read(&self.config)
-            .and_then(|document| document.block_value())
-            .ok()
-            .flatten()
-            .as_ref()
-            .and_then(bridge_port)
-            == Some(self.port)
+        let Ok(document) = Document::read(&self.config) else {
+            return false;
+        };
+        let Ok(Some(block)) = document.block_value() else {
+            return false;
+        };
+        bridge_port(&block) == Some(self.port)
+            && (block["options"]["apiKey"] == TOKEN
+                || self.wiring().ok().flatten().is_some_and(|saved| {
+                    std::path::absolute(&self.config).ok().as_ref() == Some(&saved.path)
+                        && saved.owns(document.block())
+                }))
     }
 
     fn drift(&self) -> Drift {
@@ -427,6 +482,51 @@ impl AgentWiring for OpenCode {
     fn name(&self) -> &'static str {
         "OpenCode"
     }
+    fn managed_credential(&self) -> io::Result<crate::ManagedCredential> {
+        let Some(saved) = self.wiring()? else {
+            let block = Document::read(&self.config)?.block_value()?;
+            return Ok(
+                if block.is_some_and(|block| {
+                    block["options"]["apiKey"] == TOKEN || bridge_port(&block).is_some()
+                }) {
+                    crate::ManagedCredential::Drifted
+                } else {
+                    crate::ManagedCredential::Unwired
+                },
+            );
+        };
+        let document = Document::read(&self.config)?;
+        match self.owned_credential(&saved, &document)? {
+            Some(key) => Ok(crate::ManagedCredential::Owned(key)),
+            None => Ok(crate::ManagedCredential::Drifted),
+        }
+    }
+
+    fn replace_managed_credential(&self, expected: &str, replacement: &str) -> io::Result<()> {
+        let changed = || io::Error::other("OpenCode 接线已变化，请重新预览");
+        if replacement != TOKEN && !crate::is_registered_credential(replacement) {
+            return Err(io::Error::other("OpenCode 应用凭据格式无效"));
+        }
+        let mut saved = self.wiring()?.ok_or_else(changed)?;
+        let document = Document::read(&self.config)?;
+        let key = self
+            .owned_credential(&saved, &document)?
+            .ok_or_else(changed)?;
+        let current_port = document.block_value()?.as_ref().and_then(bridge_port);
+        if key == replacement && current_port == Some(self.port) {
+            if saved.previous.is_some() {
+                saved.managed = document.ownership_record()?;
+                saved.previous = None;
+                atomic_write_json(&self.stash_path(), &serde_json::to_value(&saved)?)?;
+            }
+            return Ok(());
+        }
+        if key != expected && key != replacement {
+            return Err(changed());
+        }
+        let next = document.set_connection(replacement, self.port)?;
+        self.write_managed(&document, &next, &mut saved)
+    }
     fn apply(&self) -> io::Result<()> {
         OpenCode::apply(self)
     }
@@ -451,7 +551,8 @@ impl AgentWiring for OpenCode {
 }
 
 fn bridge_port(value: &Value) -> Option<u16> {
-    if value["npm"] != SDK || value["options"]["apiKey"] != TOKEN {
+    let key = value["options"]["apiKey"].as_str()?;
+    if value["npm"] != SDK || (key != TOKEN && !crate::is_registered_credential(key)) {
         return None;
     }
     value["options"]["baseURL"]
@@ -464,6 +565,7 @@ fn bridge_port(value: &Value) -> Option<u16> {
 
 fn legacy_provider(value: &Value) -> bool {
     bridge_port(value).is_some()
+        && value["options"]["apiKey"] == TOKEN
         && value["name"] == "aubridge"
         && value.as_object().is_some_and(|object| object.len() == 4)
         && value["options"]
@@ -557,6 +659,58 @@ impl Document {
         self.block()
             .map(|raw| parse_to_serde_value(raw, &parse_options()).map_err(|_| invalid_config()))
             .transpose()
+    }
+
+    fn ownership_record(&self) -> io::Result<String> {
+        let raw = self.block().ok_or_else(invalid_config)?;
+        // Keeping the original format for the public legacy token also keeps
+        // pre-migration model and port repairs readable by older clients.
+        let value = self.block_value()?.ok_or_else(invalid_config)?;
+        Ok(if value["options"]["apiKey"] == TOKEN {
+            raw.to_owned()
+        } else {
+            block_digest(raw)
+        })
+    }
+
+    fn set_connection(&self, key: &str, port: u16) -> io::Result<Self> {
+        // Offsets belong to the original JSONC, so replace the later field first.
+        let range = self.managed.as_ref().ok_or_else(invalid_config)?;
+        let parsed = parse_to_ast(
+            self.block().ok_or_else(invalid_config)?,
+            &Default::default(),
+            &parse_options(),
+        )
+        .map_err(|_| invalid_config())?;
+        let block = parsed
+            .value
+            .as_ref()
+            .and_then(|value| value.as_object())
+            .ok_or_else(invalid_config)?;
+        let options = unique_property(block, "options")?
+            .and_then(|property| property.value.as_object())
+            .ok_or_else(invalid_config)?;
+        let mut edits = Vec::new();
+        let base = format!("http://127.0.0.1:{port}/v1");
+        for (name, value) in [("apiKey", key), ("baseURL", &base)] {
+            let field = &unique_property(options, name)?
+                .ok_or_else(invalid_config)?
+                .value;
+            if field.as_string_lit().ok_or_else(invalid_config)?.value == value {
+                continue;
+            }
+            let encoded = serde_json::to_string(value)?;
+            edits.push((
+                range.start + field.start()..range.start + field.end(),
+                encoded,
+            ));
+        }
+        edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+        let mut text = self.text.clone().ok_or_else(invalid_config)?;
+        for (range, encoded) in edits {
+            text.replace_range(range, &encoded);
+        }
+        Self::parse(Some(text))
     }
 
     fn set(&self, value: &Value) -> io::Result<String> {
@@ -716,10 +870,130 @@ mod tests {
     use super::*;
 
     fn tmp(tag: &str) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("aubridge-opencode-{tag}"));
+        let dir =
+            std::env::temp_dir().join(format!("aubridge-opencode-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         (dir.join("opencode.json"), dir.join("state"))
+    }
+
+    #[test]
+    fn migrates_owned_provider_and_repairs_it_without_backing_up_the_new_key() {
+        let (config, state) = tmp("migrate-credential");
+        let client = OpenCode::new(config.clone(), state.clone(), 3427);
+        let original = r#"{"theme":"user","provider":{"aubridge":{"name":"old"},"other":{}}}"#;
+        fs::write(&config, original).unwrap();
+        client.apply().unwrap();
+        client.set_model("selected-model").unwrap();
+        // A real upgraded stash retains the old applied block verbatim.
+        let doc = Document::read(&config).unwrap();
+        let mut saved = client.wiring().unwrap().unwrap();
+        saved.managed = doc.block().unwrap().to_owned();
+        atomic_write_json(&client.stash_path(), &serde_json::to_value(&saved).unwrap()).unwrap();
+        let key = format!("abk1_{}", "f".repeat(64));
+        let moved = OpenCode::new(config.clone(), state, 4802);
+        assert!(
+            matches!(moved.managed_credential().unwrap(), crate::ManagedCredential::Owned(current) if current == TOKEN)
+        );
+        moved.replace_managed_credential(TOKEN, &key).unwrap();
+        moved.replace_managed_credential(TOKEN, &key).unwrap();
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            doc.text
+                .unwrap()
+                .replace(TOKEN, &key)
+                .replace(":3427/v1", ":4802/v1")
+        );
+        assert!(!fs::read_to_string(client.stash_path())
+            .unwrap()
+            .contains(&key));
+        moved.repair().unwrap();
+        assert!(
+            matches!(moved.managed_credential().unwrap(), crate::ManagedCredential::Owned(current) if current == key)
+        );
+        assert_eq!(moved.current_model().as_deref(), Some("selected-model"));
+        moved.set_model("second").unwrap();
+        assert!(!fs::read_to_string(moved.stash_path())
+            .unwrap()
+            .contains(&key));
+        moved.disconnect().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(config).unwrap()).unwrap(),
+            serde_json::from_str::<Value>(original).unwrap()
+        );
+    }
+
+    #[test]
+    fn migration_retries_both_sides_of_the_write_and_preserves_external_edits() {
+        let (config, state) = tmp("migrate-retry");
+        let client = OpenCode::new(config.clone(), state, 3427);
+        client.apply().unwrap();
+        let original = Document::read(&config).unwrap();
+        let key = format!("abk1_{}", "a".repeat(64));
+        let alternate = OpenCode::new(
+            config.with_extension("jsonc"),
+            client.state_dir.clone(),
+            3427,
+        );
+        fs::write(&alternate.config, original.text.as_ref().unwrap()).unwrap();
+        assert!(matches!(
+            alternate.managed_credential().unwrap(),
+            crate::ManagedCredential::Drifted
+        ));
+        assert!(alternate.replace_managed_credential(TOKEN, &key).is_err());
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            *original.text.as_ref().unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(&alternate.config).unwrap(),
+            *original.text.as_ref().unwrap()
+        );
+        let next = original.set_connection(&key, 3427).unwrap();
+        let mut saved = client.wiring().unwrap().unwrap();
+        saved.managed = block_digest(next.block().unwrap());
+        saved.previous = Some(block_digest(original.block().unwrap()));
+        for installed in [&original, &next] {
+            atomic_write_json(&client.stash_path(), &serde_json::to_value(&saved).unwrap())
+                .unwrap();
+            fs::write(&config, installed.text.as_ref().unwrap()).unwrap();
+            client.replace_managed_credential(TOKEN, &key).unwrap();
+            assert!(client.wiring().unwrap().unwrap().previous.is_none());
+        }
+        let changed = next
+            .text
+            .as_ref()
+            .unwrap()
+            .replace(&key, "externally-edited");
+        fs::write(&config, &changed).unwrap();
+        assert!(matches!(
+            client.managed_credential().unwrap(),
+            crate::ManagedCredential::Drifted
+        ));
+        assert!(client.replace_managed_credential(TOKEN, &key).is_err());
+        assert_eq!(fs::read_to_string(config).unwrap(), changed);
+    }
+
+    #[test]
+    fn migration_distinguishes_missing_receipt_from_a_foreign_provider() {
+        let (config, state) = tmp("migrate-missing-receipt");
+        let client = OpenCode::new(config.clone(), state, 3427);
+        fs::write(&config, r#"{"provider":{"aubridge":{"name":"foreign"}}}"#).unwrap();
+        assert!(matches!(
+            client.managed_credential().unwrap(),
+            crate::ManagedCredential::Unwired
+        ));
+        client.apply().unwrap();
+        fs::remove_file(client.stash_path()).unwrap();
+        let before = fs::read(&config).unwrap();
+        assert!(matches!(
+            client.managed_credential().unwrap(),
+            crate::ManagedCredential::Drifted
+        ));
+        assert!(client
+            .replace_managed_credential(TOKEN, &format!("abk1_{}", "c".repeat(64)))
+            .is_err());
+        assert_eq!(fs::read(config).unwrap(), before);
     }
 
     #[test]

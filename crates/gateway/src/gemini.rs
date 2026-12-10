@@ -1,5 +1,5 @@
 //! Google ingress uses the existing production dispatcher, without local HTTP forwarding.
-use crate::{security, state::GatewayState, stream::ReportedUsage};
+use crate::{state::GatewayState, stream::ReportedUsage};
 use axum::body::Body;
 use axum::http::{HeaderMap, Response, StatusCode};
 use axum::response::IntoResponse;
@@ -76,7 +76,7 @@ pub(crate) fn completion(
     encoder.response()
 }
 pub(crate) fn models(state: Arc<GatewayState>, headers: HeaderMap) -> Response<Body> {
-    if !state.is_valid_key(security::caller_key(&headers).as_deref()) {
+    if crate::diagnostics::agent(&headers).is_none() {
         return error_response(StatusCode::UNAUTHORIZED, "Missing or invalid gateway key");
     }
     let models = state
@@ -95,7 +95,7 @@ pub(crate) async fn route(
     path: String,
     body: String,
 ) -> Response<Body> {
-    if !state.is_valid_key(security::caller_key(&headers).as_deref()) {
+    if crate::diagnostics::agent(&headers).is_none() {
         return error_response(StatusCode::UNAUTHORIZED, "Missing or invalid gateway key");
     }
     if !state.is_serving() {

@@ -47,7 +47,7 @@ function RestoredCostFacts({ cost, preview = false }: { cost: RestoredCost; prev
 function WiringIntentList({ intents }: { intents: WiringIntent[] }) {
   return <>
     {intents.map(intent => <p key={intent.agent}>{intent.agent} · {intent.enabled ? "希望连接" : "希望断开"}{intent.model ? ` · ${intent.model}` : ""}</p>)}
-    <p className="muted">这里只展示恢复意图。实际 CLI 文件及模型选择需要到 Agents 核对后单独应用；不会在恢复时自动改写。</p>
+    <p className="muted">这里只展示恢复意图。实际 CLI 文件及模型选择需要到「应用」页核对后单独应用；不会在恢复时自动改写。</p>
   </>;
 }
 
@@ -238,7 +238,7 @@ export function WorkConfigBackup({ onChanged, onOpenSources, onOpenAgents, onBus
     </TaskView></div>}
     {taskVisited.pending && <div className="task-workspace-pane" hidden={task !== "pending"}><TaskView title="核对恢复费用与客户端意图" onBack={closeTask} busy={taskLocked}>
       {view && <><RestoredCostFacts cost={view} /><button className="ghost" disabled={busy || loading} onClick={onOpenSources}>{view.needs_cost_confirmation ? "去模型源确认费用范围" : "查看模型源费用范围"}</button></>}
-      {view?.pending ? <PayloadPreview payload={view.pending.payload} /> : view?.restored_client_wiring_intents?.length ? <><WiringIntentList intents={view.restored_client_wiring_intents} /><button className="ghost" disabled={busy || loading} onClick={onOpenAgents}>去 Agents 核对连接设置</button></> : <p>当前没有待核对的暂存内容，请返回查看恢复状态。</p>}
+      {view?.pending ? <PayloadPreview payload={view.pending.payload} /> : view?.restored_client_wiring_intents?.length ? <><WiringIntentList intents={view.restored_client_wiring_intents} /><button className="ghost" disabled={busy || loading} onClick={onOpenAgents}>去「应用」页核对连接设置</button></> : <p>当前没有待核对的暂存内容，请返回查看恢复状态。</p>}
     </TaskView></div>}
     {taskVisited.dormant && <div className="task-workspace-pane" hidden={task !== "dormant"}><TaskView title="尚未启用的休眠来源" onBack={closeTask} busy={taskLocked}>
       <p className="muted">这些来源没有进入可用目录或后台探测。需要时到模型源页显式添加并确认凭据；不影响开始下一份归档恢复。</p>

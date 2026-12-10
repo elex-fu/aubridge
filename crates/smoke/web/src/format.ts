@@ -21,6 +21,13 @@ export function fmtUtil(p: { util_5h?: number | null; util_7d?: number | null })
 
 const ROUTE_REASONS: Record<string, string> = {
   "ok": "成功",
+  "client-token-limit": "本应用已达到 token 提醒值，已暂停新请求",
+  "client-call-limit": "本应用已达到请求次数上限",
+  "client-usage-pending": "本应用还有请求等待结算",
+  "client-usage-unknown": "厂商未完整报告用量，已暂停本应用的新请求",
+  "client-budget-unavailable": "本应用的用量暂不可读，请稍后重试",
+  "cost-client-free-only": "此应用仅使用确认免费的模型",
+  "zhipu-basic-text-only": "智谱免费依据仅覆盖基础文本对话",
   "eligible": "可尝试，剩余请求数未知",
   "missing-credential": "缺凭据",
   "credential-rejected": "凭据被拒绝",
@@ -56,6 +63,7 @@ const ROUTE_REASONS: Record<string, string> = {
   "provider-paused": "用户已暂停推理",
   "subscription-excluded": "仅免费档分组跳过订阅",
   "cost-unconfirmed-free": "缺少新鲜的可信免费价格依据，请核对目录与费用范围",
+  "cost-intent-required": "请先在应用连接中选择并保存全局费用范围，再发送消息",
   "cost-subscription-not-authorized": "尚未授权此专属订阅通道，请到模型源明确选择",
   "cost-policy-invalid": "费用配置读取异常，自动推理已停止，请核对原配置",
   "update-maintenance-active": "正在准备更新，请稍后再试",

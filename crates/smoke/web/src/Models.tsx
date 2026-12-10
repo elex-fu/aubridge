@@ -164,31 +164,57 @@ function GroupForm({
   );
 }
 
-function RoutePreviewResult({ name, tools }: { name: string; tools: boolean }) {
+export function RoutePreviewResult({ name, tools, clientAccess, clientId }: {
+  name: string; tools: boolean; clientAccess?: "registered"; clientId?: string;
+}) {
   const [result, setResult] = useState<ModelGroupPreview | { error: string } | null>(null);
+  const [revision, setRevision] = useState(0);
+  const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
     const request = new AbortController();
-    fetchJson<ModelGroupPreview>(`/admin/routing/preview?model=${encodeURIComponent(name)}${tools ? "&tools=true" : ""}`, {
+    setResult(null);
+    const query = new URLSearchParams({ model: name });
+    if (tools) query.set("tools", "true");
+    if (clientAccess) query.set("client_access", clientAccess);
+    if (clientId) query.set("client_id", clientId);
+    fetchJson<ModelGroupPreview>(`/admin/routing/preview?${query}`, {
       signal: request.signal,
       cache: "no-store",
     }).then(data => {
-      if (!request.signal.aborted) setResult(data);
+      if (!request.signal.aborted) setResult(data.model === name && Array.isArray(data.candidates) && Array.isArray(data.skipped)
+        ? data : { error: "预览数据不完整，请重新检查。" });
     }).catch(e => {
       if (!request.signal.aborted) setResult({ error: e instanceof Error ? e.message : String(e) });
     });
     return () => request.abort();
-  }, [name, tools]);
+  }, [name, tools, clientAccess, clientId, revision]);
 
   const candidateLabel = ({ id, model, kind }: ModelGroupPreview["candidates"][number]) =>
     `${id} / ${model} · ${kind === "subscription" ? "订阅" : kind === "free_tier" ? "免费档" : "类别未知"}`;
+  const plan = result && !("error" in result) ? result : null;
+  const reasons = new Set(plan?.skipped.map(entry => entry.reason));
 
   return (
     <>
       {result === null && <p role="status">正在读取候选…</p>}
-      {result && "error" in result && <p role="alert">读取路由预览失败 · {result.error}</p>}
-      {result && !("error" in result) && (
+      {result && "error" in result && <p role="alert">读取路由预览失败 · {result.error} <button className="ghost" onClick={() => setRevision(n => n + 1)}>重试预览</button></p>}
+      {clientAccess && plan && <div className="setup-route">
+        <p role="status"><strong>{plan.serving === false ? "网关已暂停接收消息" : plan.cost_policy_issue ? "费用范围需要确认" :
+          !plan.candidates.length ? "当前没有能接收消息的模型" : plan.serving === true ? "当前有可尝试的模型" : "网关运行状态尚未确认"}</strong></p>
+        <p>{plan.serving === false ? "到「代理」恢复接收后再发消息。应用凭据可以保留。" :
+          plan.cost_policy_issue ? fmtRouteReason(plan.cost_policy_issue) :
+          plan.candidates.length ? `普通文本请求将优先尝试 ${plan.candidates[0].id} / ${plan.candidates[0].model}。实际使用的来源请看调用回执。` :
+          reasons.has("cost-client-free-only") ? "此应用仅使用确认免费的模型。请在模型源核对免费依据，或查看上方的应用费用范围。" :
+          reasons.has("cost-unconfirmed-free") ? "当前缺少可信的免费价格依据。在模型源刷新 OpenRouter 免费目录，或核对智谱官方价格，再重新检查。" :
+          reasons.has("cost-subscription-not-authorized") ? "可在全局费用范围核对是否授权自己的订阅，也可以添加符合免费条件的来源。" :
+          "请在模型源核对凭据、暂停状态与额度。可以先领取应用凭据，来源就绪后再发消息。"}</p>
+        <button className="ghost" onClick={() => setRevision(n => n + 1)}>重新检查可用模型</button>{" "}
+        <button className="ghost" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? "收起候选明细" : "查看候选与跳过原因"}</button>
+      </div>}
+      {result && !("error" in result) && (!clientAccess || expanded) && (
         <>
+          {result.cost_policy_issue && <p className="badge warn" role="status">{fmtRouteReason(result.cost_policy_issue)}</p>}
           {result.serving === false && (
             <p className="badge warn" role="status">网关已停止，当前推理请求会被拒绝。以下为恢复后的候选快照。</p>
           )}

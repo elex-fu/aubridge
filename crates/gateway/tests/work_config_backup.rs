@@ -10,9 +10,9 @@ use std::sync::{
 
 struct Denied(AtomicUsize);
 impl credentials::KeyStore for Denied {
-    fn get(&self, _: &str) -> Option<String> {
+    fn get(&self, _: &str) -> credentials::KeyRead {
         self.0.fetch_add(1, Ordering::SeqCst);
-        None
+        Err(credentials::KeyReadError)
     }
     fn set(&self, _: &str, _: &str) -> Result<(), String> {
         Err("denied".into())
@@ -119,8 +119,9 @@ async fn staging_does_not_fetch_keys_or_expose_models_and_denied_rebind_stays_pe
         .unwrap();
     assert!(!listed.to_string().contains("fixture-model"));
     let response=post("rebind").json(&json!({"restore_id":staged["restore_id"],"source_id":"fixture-source","expected_identity":payload().sources[0].identity().unwrap(),"target_revision":staged["target_revision"],"confirm_endpoint":true})).send().await.unwrap();
-    assert!(!response.status().is_success());
-    assert!(response.text().await.unwrap().contains("未取得"));
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let denial: Value = response.json().await.unwrap();
+    assert_eq!(denial["error"], credentials::KeyReadError.to_string());
     assert_eq!(keys.0.load(Ordering::SeqCst), 1);
     let response = post("cancel")
         .json(&json!({"restore_id":staged["restore_id"]}))

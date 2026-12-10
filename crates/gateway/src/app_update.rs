@@ -102,7 +102,7 @@ impl UpdateService {
             status.state = match journal.phase.as_str() {
                 "installed" => "installed",
                 "rolled-back" => "rolled_back",
-                "failed" => "failed",
+                "failed" | "rollback-incompatible" => "failed",
                 "old-saved"
                 | "candidate-installed"
                 | "starting"
@@ -315,6 +315,7 @@ impl UpdateService {
         let pending = transaction.join("pending.app");
         fs::rename(extracted.join("aubridge.app"), &pending).map_err(err)?;
         package::check_app(&pending, &receipt, development, TEAM)?;
+        helper::check_client_auth_contract(&pending, data)?;
         let previous_files = package::manifest(app)?;
         if previous_files == receipt.files {
             return Err("update-no-change".into());
@@ -357,7 +358,7 @@ impl UpdateService {
             let existing = helper::load(app)?;
             if !matches!(
                 existing.phase.as_str(),
-                "installed" | "rolled-back" | "aborted" | "prepared"
+                "installed" | "rolled-back" | "aborted" | "prepared" | "rollback-incompatible"
             ) {
                 return Err("interrupted-update-needs-recovery".into());
             }

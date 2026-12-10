@@ -81,6 +81,95 @@ fn state(base: &str, protocol: &str) -> Arc<GatewayState> {
     )
 }
 
+#[tokio::test]
+async fn rejected_request_is_attributed_only_to_its_authenticated_connection() {
+    let (base, gateway) = serve(gateway::app(state("http://127.0.0.1:1", "chat"))).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut first_secret = String::new();
+    for id in ["client-a", "client-b"] {
+        let created = client
+            .post(format!("{base}/admin/client-connections"))
+            .bearer_auth("fixture-admin")
+            .json(&json!({ "id": id, "name": "Same name" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), 201);
+        if id == "client-a" {
+            let body: serde_json::Value = created.json().await.unwrap();
+            first_secret = body["secret"].as_str().unwrap().to_owned();
+        }
+    }
+
+    let send = || {
+        client
+            .post(format!("{base}/v1/chat/completions"))
+            .header("x-aubridge-internal-client-id", "client-b")
+            .header("x-aubridge-internal-agent", "forged")
+            .header("x-aubridge-request-id", "forged-request")
+            .header("content-encoding", "unsupported")
+    };
+    assert_eq!(send().send().await.unwrap().status(), 401);
+    let rejected = send().bearer_auth(&first_secret).send().await.unwrap();
+    assert_eq!(rejected.status(), 415);
+    let request_id = rejected.headers()["x-aubridge-request-id"]
+        .to_str()
+        .unwrap();
+    assert_ne!(request_id, "forged-request");
+    let denied_attachment = client
+        .post(format!("{base}/v1/messages"))
+        .bearer_auth(&first_secret)
+        .header("x-aubridge-internal-client-id", "client-b")
+        .json(
+            &json!({"model":"fixture-model","max_tokens":8,"messages":[{"role":"user","content":[
+                {"type":"image","source":{"type":"url","url":"file:///unsupported"}}
+            ]}]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_attachment.status(), 400);
+    let attachment_id = denied_attachment.headers()["x-aubridge-request-id"]
+        .to_str()
+        .unwrap();
+
+    for (id, wanted) in [
+        ("client-a", request_id),
+        ("client-a", attachment_id),
+        ("client-b", request_id),
+    ] {
+        let detail: serde_json::Value = client
+            .get(format!("{base}/admin/gateway"))
+            .bearer_auth("fixture-admin")
+            .query(&[("client_id", id), ("request_id", wanted)])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail["history_status"], "available");
+        assert!(detail.get("admin_token").is_none());
+        assert_eq!(detail["usage"], json!([]));
+        let rows = detail["requests"].as_array().unwrap();
+        if id == "client-a" {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["client_id"], id);
+            assert_eq!(rows[0]["agent"], "external-app");
+            assert_eq!(rows[0]["request_id"], wanted);
+            if wanted == attachment_id {
+                assert_eq!(rows[0]["outcome"], "invalid-attachment");
+            }
+            assert!(!detail.to_string().contains(&first_secret));
+        } else {
+            assert!(rows.is_empty());
+        }
+    }
+    gateway.abort();
+}
+
 fn compress(body: &[u8], encoding: &str) -> Vec<u8> {
     use std::io::Write;
     match encoding {
@@ -345,7 +434,7 @@ async fn compressed_streams_hold_leases_until_disconnect_and_allow_immediate_reu
 
 #[tokio::test]
 async fn unary_compaction_uses_authenticated_compressed_ingress() {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let app = gateway::app(state("http://127.0.0.1:1", "responses"));
     let (base, task) = serve(app).await;
     let compressed = compress(br#"{"model":"fixture-model","input":"hello"}"#, "gzip");

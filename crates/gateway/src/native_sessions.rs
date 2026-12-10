@@ -157,13 +157,6 @@ fn header_check(state: &GatewayState, record: &NativeRecord) -> Result<Option<u6
     .map(Some)
     .map_err(|_| agents::native_sessions::gemini_headers::CONFLICT.into())
 }
-fn wired(state: &GatewayState, agent: &str) -> bool {
-    state.agents_paths().is_some_and(|paths| {
-        agents::wirings(paths, state.port(), vec![])
-            .iter()
-            .any(|w| w.id() == agent && w.wired())
-    })
-}
 fn project_check(state: &GatewayState, record: &NativeRecord) -> Result<(), String> {
     let paths = state.agents_paths().ok_or("wiring_unavailable")?;
     let check =
@@ -278,8 +271,8 @@ fn collect(state: &GatewayState) -> Result<serde_json::Value, String> {
         let discovery = crate::agent_validation::cached_discovery(state, agent.id());
         let reason = if !cfg!(target_os = "macos") {
             Some("platform_unsupported")
-        } else if !wired(state, agent.id()) {
-            Some("not_wired")
+        } else if let Err(reason) = state.cli_credential(agent.id()) {
+            Some(reason)
         } else if discovery.status != "ready" {
             Some("cli_check_required")
         } else {
@@ -388,11 +381,11 @@ pub(crate) async fn resume(
     }
 }
 async fn launch(state: &GatewayState, handle: &str) -> Result<(String, String), String> {
-    if !cfg!(target_os = "macos") {
-        return Err("platform_unsupported".into());
-    }
     if handle.len() != 64 || !handle.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("invalid_handle".into());
+    }
+    if !cfg!(target_os = "macos") {
+        return Err("platform_unsupported".into());
     }
     let _activity = state.begin_update_activity().map_err(str::to_owned)?;
     let candidate = state
@@ -406,15 +399,13 @@ async fn launch(state: &GatewayState, handle: &str) -> Result<(String, String), 
         return Err("session_handle_expired".into());
     }
     let agent = candidate.record.metadata.agent.id();
+    state.cli_credential(agent)?;
     let discovery = crate::agent_validation::discover(state, agent).await?;
     if discovery.status != "ready" {
         return Err(discovery.status);
     }
     if identity(state, &candidate.record)? != candidate.identity {
         return Err("connection_changed".into());
-    }
-    if !wired(state, agent) {
-        return Err("not_wired".into());
     }
     candidate.record.recheck().map_err(|e| e.code())?;
     project_check(state, &candidate.record)?;
@@ -457,6 +448,7 @@ async fn launch(state: &GatewayState, handle: &str) -> Result<(String, String), 
     } else {
         None
     };
+    state.cli_credential(agent)?;
     launch_terminal(
         &program,
         &candidate.record.canonical_cwd,

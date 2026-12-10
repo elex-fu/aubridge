@@ -22,6 +22,7 @@ impl Ledger {
         &self,
         agent: &str,
         session: &str,
+        client_id: Option<&str>,
     ) -> rusqlite::Result<Vec<ValidationRequest>> {
         if agent.is_empty() || session.is_empty() {
             return Err(rusqlite::Error::InvalidQuery);
@@ -30,6 +31,7 @@ impl Ledger {
             DecisionFilter {
                 agent: Some(agent),
                 session_id: Some(session),
+                client_id,
                 ..Default::default()
             },
             64,
@@ -40,7 +42,7 @@ impl Ledger {
         let mut ids = BTreeSet::new();
         let mut evidence = Vec::new();
         for decision in page.rows.into_iter().rev() {
-            if decision.purpose.is_some() {
+            if decision.purpose.is_some() || decision.client_id.as_deref() != client_id {
                 continue;
             }
             if decision.outcome != "ok" {
@@ -159,7 +161,7 @@ mod tests {
             ])
             .unwrap();
         let rows = ledger
-            .validation_session_evidence("gemini", "session")
+            .validation_session_evidence("gemini", "session", None)
             .unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| row.input_tokens.is_none()));
@@ -167,9 +169,35 @@ mod tests {
             .iter()
             .all(|row| row.request_id == "one" || row.request_id == "two"));
         assert!(ledger
-            .validation_session_evidence("gemini", "missing")
+            .validation_session_evidence("gemini", "missing", None)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn validation_separates_registered_and_legacy_requests_in_the_same_session() {
+        let db = Ledger::open(":memory:").unwrap();
+        for (name, client) in [
+            ("legacy", None),
+            ("first", Some("one")),
+            ("second", Some("two")),
+        ] {
+            for i in 0..2 {
+                let mut entry = request(&format!("{name}-{i}"), "gemini", "shared");
+                entry.decision.client_id = client.map(str::to_owned);
+                db.record_requests(&[entry]).unwrap();
+            }
+            let rows = db
+                .validation_session_evidence("gemini", "shared", client)
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|row| row.request_id.starts_with(name)));
+        }
+        assert!(db
+            .validation_session_evidence("gemini", "shared", None)
+            .unwrap()
+            .iter()
+            .all(|row| row.request_id.starts_with("legacy")));
     }
 
     #[test]
@@ -185,7 +213,7 @@ mod tests {
             ledger
                 .record_requests(&[request("one", "gemini", "session"), bad])
                 .unwrap();
-            let result = ledger.validation_session_evidence("gemini", "session");
+            let result = ledger.validation_session_evidence("gemini", "session", None);
             assert!(result.is_err());
         }
     }

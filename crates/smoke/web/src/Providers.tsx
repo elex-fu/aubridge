@@ -20,11 +20,15 @@ import {
   supportsWiring,
 } from "./api";
 import { fmtRouteReason, fmtTime, fmtUtil } from "./format";
+import { ZhipuPrice } from "./ZhipuPrice";
 import { Dialog } from "./Dialog";
 import { TaskView } from "./TaskView";
 import { ModelDirectory, ModelFactsText } from "./ModelDirectory";
 import { CostIntentPanel } from "./CostIntent";
 import { SourceHealthFacts } from "./SourceHealthFacts";
+import { PresetHelp, SourcePicker, sourceName } from "./SourcePicker";
+import { OpenRouterFreeEvidence, OpenRouterKeyFacts } from "./OpenRouterFacts";
+import type { SourceDestination } from "./SourceAttention";
 
 const CATALOG_ISSUES = {
   network: "无法连接到目录",
@@ -174,21 +178,54 @@ function RoutingStatus({ provider }: { provider: ProviderSourceRow }) {
 function KeyForm({ p, onDone, setErr, onBusyChange }: { p: ProviderSourceRow; onDone: () => void; setErr: (s: string) => void; onBusyChange: (id: string, busy: boolean) => void }) {
   const [key, setKey] = useState("");
   const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const pending = useRef(false);
+  const [replace,setReplace]=useState(false);
+  const [replaceError,setReplaceError]=useState("");
+  const [impact,setImpact]=useState("正在读取可能受影响的应用…");
+  const replacing=["saved","environment","opencode"].includes(p.key_source??"");
+  const verify=p.source==="preset" && (p.id==="openrouter" || p.id==="zhipu");
+  async function previewReplace(){
+    setReplace(true);setReplaceError("");setImpact("正在读取可能受影响的应用…");
+    try{const r=await fetchJson<{mode:string;connections:{name:string;disabled_at:number|null}[]}>("/admin/client-connections",{cache:"no-store",signal:AbortSignal.timeout(6000)});
+      const names=r.connections.filter(c=>c.disabled_at==null).map(c=>c.name);
+      setImpact((names.length?"可能经此来源发消息的已授权应用："+names.join("、")+"。":"目前没有已登记且启用的应用。")+(r.mode==="compat"?"旧接入也可能使用此来源。":""));
+    }catch{setImpact("应用列表暂不可读。所有使用此来源的连接都可能受影响。");}
+  }
   const [confirmClear, setConfirmClear] = useState(false);
-  useEffect(()=>{onBusyChange(p.id,saving||confirmClear);},[p.id,saving,confirmClear,onBusyChange]);
+  useEffect(()=>{onBusyChange(p.id,saving||confirmClear||replace);},[p.id,saving,confirmClear,replace,onBusyChange]);
 
-  const save = async () => {
-    if (!key) return;
-    setSaving(true);
+  const save = async (verified = false) => {
+    if (!key.trim() || pending.current) return;
+    pending.current = true; setSaving(true); setSaved(false);
     try {
-      await postJson("/admin/keys", { id: p.id, key });
-      setKey("");
+      await postJson("/admin/keys", { id: p.id, key: key.trim(), verify_replacement:verified },AbortSignal.timeout(20000));
+      setReplace(false);
+      setKey(""); setSaved(true);
       onDone();
     } catch (e) {
-      setErr(`保存 ${p.id} key 失败:${e}`);
+      if (replace) setReplaceError(e instanceof Error && !e.message.includes(key.trim()) ? e.message : "无法确认替换，请重新读取来源状态。");
+      else setErr("保存失败，请重新读取来源状态。");
     }
-    setSaving(false);
+    pending.current = false; setSaving(false);
   };
+
+  if (p.key_source === "keychain_unavailable") {
+    return <>
+      <p>暂时无法读取这个来源的系统钥匙串。检查钥匙串是否已解锁，并允许 Aubridge 访问后重试。</p>
+      <button disabled={saving} onClick={async () => {
+        setSaving(true);
+        try {
+          await postJson("/admin/keys/reload", { id: p.id });
+        } catch (e) {
+          setErr(`重新读取 ${p.id} 失败：${e}`);
+        } finally {
+          setSaving(false);
+          onDone();
+        }
+      }}>{saving ? "读取中…" : "重新读取钥匙串"}</button>
+    </>;
+  }
 
   return (
     <>
@@ -196,12 +233,14 @@ function KeyForm({ p, onDone, setErr, onBusyChange }: { p: ProviderSourceRow; on
         <input
           aria-label={`${p.id} 的 API Key`}
           type="password"
+          autoComplete="off"
+          disabled={saving}
           placeholder="粘贴 api key"
           value={key}
-          onChange={e => setKey(e.target.value)}
+          onChange={e => { setKey(e.target.value); setSaved(false); }}
         />{" "}
-        <button className="button-primary" onClick={save} disabled={saving || !key}>
-          {saving ? "保存中…" : "保存"}
+        <button className="button-primary" onClick={()=>replacing?void previewReplace():void save()} disabled={saving || !key.trim()}>
+          {saving ? "保存中…" : replacing ? "检查并替换" : "保存"}
         </button>{" "}
         {p.key_source === "saved" && (
           <button className="ghost button-danger" disabled={saving} onClick={() => setConfirmClear(true)}>
@@ -209,6 +248,7 @@ function KeyForm({ p, onDone, setErr, onBusyChange }: { p: ProviderSourceRow; on
           </button>
         )}
       </span>
+      {saved && p.key_source === "saved" && <p role="status">厂商 Key 已保存在系统钥匙串。接下来确认费用范围，再给应用创建专属凭据。</p>}
       {p.key_source === "saved" && (
         <div className="muted">{p.id === "openrouter"
           ? "仅清除 aubridge 已保存的 Key；如已配置，之后按环境变量 Key、OpenCode Key 的顺序回退，不删除 OpenCode 登录文件。"
@@ -220,6 +260,12 @@ function KeyForm({ p, onDone, setErr, onBusyChange }: { p: ProviderSourceRow; on
       {p.key_source === "opencode" && (
         <div className="muted">来自 OpenCode（只读）。可在此保存 Key 优先使用；此页不会修改或删除 OpenCode 登录文件。</div>
       )}
+      {replace && <Dialog labelledBy="replace-provider-key" role="alertdialog" busy={saving} onClose={()=>{setReplace(false);setKey("")}}>
+        <div className="modal-header"><h2 id="replace-provider-key">替换厂商 Key</h2></div>
+        <div className="modal-body"><p>{impact}</p><p>{verify?(p.id==="openrouter"?"将用新 Key 向 OpenRouter 查询凭据信息，不发送聊天消息。":"将用新 Key 向智谱发送一条极短的基础文本消息。仅在官方免费依据有效时执行。")+"厂商验证通过后才保存。":"此来源尚无独立验证。继续将直接保存新 Key，请先在厂商处确认其有效。"} 本机应用凭据保持不变。</p>
+          {replaceError && <p role="alert" className="alert error">{replaceError}</p>}</div>
+        <div className="modal-actions"><button autoFocus disabled={saving} onClick={()=>{setReplace(false);setKey("")}}>保留原 Key</button>
+        <button className="button-primary" disabled={saving} onClick={()=>void save(verify)}>{saving?"处理中…":verify?"验证通过后替换":"确认手动替换"}</button></div></Dialog>}
       {confirmClear && <Dialog labelledBy="clear-provider-key-title" busy={saving} onClose={() => setConfirmClear(false)} role="alertdialog">
         <div className="modal-header"><h2 id="clear-provider-key-title">清除已保存的 Key？</h2></div>
         <div className="modal-body"><p>仅清除 aubridge 中 {p.id} 的已保存 Key。如有环境变量 Key，网关会继续使用它。{p.id === "openrouter" && "没有环境变量 Key 时，可能继续使用 OpenCode Key；不会删除 OpenCode 登录文件。"}</p></div>
@@ -602,18 +648,21 @@ function OpenRouterCachedModels({setErr,snapshot}:{setErr:(error:string)=>void;s
   </>}</>;
 }
 
-export function Providers({ setErr, onReturn, returnLabel, onBusyChange }: {
-  setErr: (s: string) => void; onReturn?: () => void; returnLabel?: string; onBusyChange?: (busy: boolean) => void;
+export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAdding = false, target }: {
+  setErr: (s: string) => void; onReturn?: () => void; returnLabel?: string; onBusyChange?: (busy: boolean) => void; startAdding?: boolean;
+  target?: SourceDestination;
 }) {
   const [data, setData] = useState<ProvidersPage | null>(null);
   const [agents, setAgents] = useState<AgentsPage | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [agentsFailed, setAgentsFailed] = useState(false);
-  const [adding, setAdding] = useState(false);
-  const [addVisited,setAddVisited]=useState(false);
+  const [adding, setAdding] = useState(startAdding);
+  const [addChoice, setAddChoice] = useState<string | null>(null);
   const [addBusy,setAddBusy]=useState(false);
+  const presetBusy = useCallback((_id: string, busy: boolean) => setAddBusy(busy), []);
   const [costBusy, setCostBusy] = useState(false);
   const returnTrigger = useRef<HTMLButtonElement>(null);
+  const addTrigger = useRef<HTMLButtonElement>(null);
   const taskTrigger=useRef<HTMLButtonElement|null>(null);
   const [checks, setChecks] = useState<Record<string, ProviderCheck | "checking">>({});
   const checkRequests = useRef(new Map<string, symbol>());
@@ -626,11 +675,11 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange }: {
   const [deleting, setDeleting] = useState(false);
   const [ccImporting, setCcImporting] = useState(false);
   // 首次进入额度任务才读取历史，返回保留同一组件。
-  const [quotaVisited, setQuotaVisited] = useState<Record<string, boolean>>({});
+  const [quotaVisited, setQuotaVisited] = useState<Record<string, boolean>>(target?.section === "quota" ? { [target.id]: true } : {});
   const [directoryVisited, setDirectoryVisited] = useState<Record<string, boolean>>({});
-  const [managed, setManaged] = useState<Record<string, boolean>>({});
-  const [activeProvider, setActiveProvider] = useState<string | null>(null);
-  const [purpose, setPurpose] = useState("manage");
+  const [managed, setManaged] = useState<Record<string, boolean>>(target ? { [target.id]: true } : {});
+  const [activeProvider, setActiveProvider] = useState<string | null>(target?.id ?? null);
+  const [purpose, setPurpose] = useState<string>(target?.section ?? "manage");
   const [catalogVisible, setCatalogVisible] = useState(false);
   const [catalogVisited, setCatalogVisited] = useState(false);
   const [providerBusy,setProviderBusy]=useState<Record<string,boolean>>({});
@@ -639,9 +688,9 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange }: {
   const directoryActivity=useCallback((id:string,busy:boolean)=>setDirectoryBusy(current=>current[id]===busy?current:{...current,[id]:busy}),[]);
 
   const providerRevision = useRef(0);
-  const loadProviders = () => {
+  const loadProviders = (keyOnly = false) => {
     const revision = ++providerRevision.current;
-    return fetchJson<ProvidersPage>(onReturn ? "/admin/providers?sample=0" : "/admin/providers").then(value => {
+    return fetchJson<ProvidersPage>(keyOnly ? "/admin/providers?sample=openrouter" : onReturn ? "/admin/providers?sample=0" : "/admin/providers").then(value => {
       if (revision !== providerRevision.current) return;
       const changed:string[]=[];
       for(const provider of value.providers??[]) {
@@ -686,15 +735,20 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange }: {
   const hasData = Boolean(data);
   useEffect(() => { if (hasReturn) returnTrigger.current?.focus(); }, [hasReturn, hasData]);
   const returnControl = onReturn && <div className="guide setup-guide">
-    <p>这里只处理模型来源与费用前提。返回后会重新读取原工具条件，不会自动保存或运行任务。</p>
+    <p>在这里准备来源和费用范围。返回后会重新读取设置，这一步不会调用模型。</p>
     <button ref={returnTrigger} disabled={navigationLocked} onClick={() => { if (!navigationLocked) onReturn(); }}>{returnLabel || "返回原工具任务"}</button>
   </div>;
   if (!data) return <>{returnControl}<p className="status-loading" role="status">{loadFailed ? "模型源暂不可读取。" : "正在读取模型源…"}{loadFailed && <button className="ghost" onClick={load}>重试</button>}</p></>;
 
   const rows = data.providers || [];
+  const preset = rows.find(p => p.source === "preset" && p.id === addChoice);
   const directory = data.openrouter_catalog;
   const detected = (agents?.agents || []).filter(a => supportsWiring(a.id) && a.detected);
   const wiredCount = detected.filter(a => a.wired).length;
+  const showQuota = (id: string) => {
+    setPurpose("quota");
+    setQuotaVisited(current => ({ ...current, [id]: true }));
+  };
 
   const invalidateCheck = (id: string) => {
     checkRequests.current.delete(id);
@@ -759,9 +813,9 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange }: {
     try {
       const result = await postJson<OpenRouterCatalog>("/admin/providers/openrouter/catalog", {});
       reportOpenCodeSync(result, setErr);
-      setData(current => current && { ...current, openrouter_catalog: result });
-      load();
+      await loadProviders();
     } catch (e) {
+      setData(current => current && { ...current, openrouter_catalog: null });
       setErr(`刷新 OpenRouter 目录失败 · ${e}`);
     } finally {
       setRefreshing(false);
@@ -779,7 +833,7 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange }: {
         </div>
         <span className="actions">
           <button className="ghost" onClick={() => setCcImporting(true)}>从 cc-switch 导入</button>
-          <button className="button-primary" onClick={event=>{taskTrigger.current=event.currentTarget;setAddVisited(true);setAdding(true);}}>
+          <button className="button-primary" ref={addTrigger} onClick={event=>{taskTrigger.current=event.currentTarget;setAddChoice(null);setAdding(true);}}>
             添加模型源
           </button>
         </span>
@@ -796,12 +850,17 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange }: {
                 <span className="row-main">
                   <span className="row-title">
                     <strong>{p.id}</strong>
-                    <span className={`badge ${p.kind === "subscription" ? "subscription" : "off"}`}>{p.kind === "subscription" ? p.source === "custom" ? "声明订阅" : "自有订阅" : p.kind === "free_tier" ? p.source === "custom" ? "声明免费档" : "免费档" : "类别未知"}</span>
+                    <span className={`badge ${p.source_health?.cost.subscription_eligible ? "subscription" : "off"}`}>{
+                      p.source_health?.cost.subscription_eligible ? "个人订阅通道" :
+                      p.source_health?.cost.basis === "confirmed_free" ? "有已确认的免费模型" :
+                      p.kind === "subscription" ? "订阅条件未确认" : "免费条件未确认"}</span>
                     {p.source === "custom" && <span className="badge off">自定义</span>}
                     {p.id === "claude-cli" && p.paused ? (
                       <span className="badge off">来源未启用</span>
                     ) : p.source_health?.credential.required === false ? (
                       <span className="badge off">无需凭据</span>
+                    ) : p.key_source === "keychain_unavailable" ? (
+                      <span className="badge off">钥匙串暂不可读</span>
                     ) : p.store_key && p.key_source === "saved" ? (
                       <span className="badge success">已保存 Key</span>
                     ) : p.store_key && p.key_source === "environment" ? (
@@ -848,16 +907,29 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange }: {
         </div>}
       </div>
       </div>
-      {addVisited && <div className="task-workspace-pane" hidden={!adding}><TaskView title="添加模型源" busy={addBusy} onBack={()=>{setAdding(false);window.requestAnimationFrame(()=>taskTrigger.current?.focus());}}>
-        <AddForm onBusyChange={setAddBusy}
-          onDone={() => { setAdding(false);setAddVisited(false);setAddBusy(false); load(); }}
+      {adding && <TaskView title={preset ? `连接 ${sourceName(preset.id)}` : addChoice === "custom" ? "手动添加自定义来源" : "添加模型源"} busy={addBusy || refreshing}
+        backLabel={addChoice ? "返回厂商列表" : "返回模型源"}
+        onBack={() => { if (addChoice) setAddChoice(null); else { setAdding(false); window.requestAnimationFrame(() => addTrigger.current?.focus()); } }}>
+        {addChoice === "custom" ? <AddForm onBusyChange={setAddBusy}
+          onDone={() => { setAdding(false);setAddChoice(null);setAddBusy(false); load(); }}
           onFailed={() => {
             // 读取失败时保留原新增错误。
             void loadProviders().catch(() => {});
           }}
           setErr={setErr}
-        />
-      </TaskView></div>}
+        /> : preset ? <section className="preset-connect">
+          <PresetHelp provider={preset} />
+          {preset.id === "openrouter" && <OpenRouterFreeEvidence provider={preset} catalog={directory} refreshing={refreshing} onRefresh={refreshDirectory} />}
+          {preset.id==="zhipu" && <ZhipuPrice provider={preset} onRefresh={load}/>}
+          {preset.store_key && <>
+            <h4>{preset.source_health?.cost.subscription_eligible ? "订阅专用 Key" : "厂商 API Key"}</h4>
+            <p className="muted">这个 Key 仅供 Aubridge 访问厂商。接入聊天应用时，请使用单独签发的应用凭据。</p>
+            <KeyForm key={preset.id} p={preset} onBusyChange={presetBusy} onDone={() => { invalidateCheck(preset.id); load(); }} setErr={setErr} />
+          </>}
+          {preset.id === "openrouter" && preset.key_set && <OpenRouterKeyFacts status={data.openrouter_key_status} onRead={() => loadProviders(true)} />}
+          <div className="actions"><button className="ghost" disabled={addBusy} onClick={() => { setAdding(false); setAddChoice(null); setManaged(current=>({...current,[preset.id]:true})); setPurpose("manage"); setActiveProvider(preset.id); }}>查看来源状态与检测</button></div>
+        </section> : <SourcePicker rows={rows} onPick={setAddChoice} onCustom={() => setAddChoice("custom")} />}
+      </TaskView>}
       {rows.map(p => {
         if(!managed[p.id])return null;
         const result=checks[p.id];
@@ -875,6 +947,7 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange }: {
           <div className="task-workspace-pane" hidden={purpose!=="manage"}>
               <div className="detail-panel provider-sections">
                 <SourceHealthFacts provider={p} />
+                {p.id==="zhipu" && <ZhipuPrice provider={p} onRefresh={load}/>}
                 <section>
                   <h3 className="section-label">凭据</h3>
                   {p.store_key ? <KeyForm p={p} onBusyChange={keyActivity} onDone={() => { invalidateCheck(p.id); load(); }} setErr={setErr} />
@@ -883,7 +956,9 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange }: {
                     {p.login_source === "opencode" ? "只读取 OpenCode 的当前登录，自动更新仅保存在本应用内。" : p.login_source === "codex" ? "跟随 Codex 的当前登录。" : "登录来源未知，请在设置中确认。"}
                     {" "}可在设置中更改登录来源，不会自动切换到其他来源。
                   </p>}
+                  {p.id === "openrouter" && p.key_set && <button className="ghost" onClick={() => showQuota(p.id)}>查看 Key 与额度</button>}
                 </section>
+                {p.id === "openrouter" && <OpenRouterFreeEvidence provider={p} catalog={directory} refreshing={refreshing} onRefresh={refreshDirectory} />}
                 <section>
                   <h3 className="section-label">连接检测</h3>
                   <div className="actions">
@@ -919,6 +994,7 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange }: {
               </div>
           </div>
           <div className="task-workspace-pane" hidden={purpose!=="quota"}>
+                  {p.id === "openrouter" && p.key_set && <OpenRouterKeyFacts status={data.openrouter_key_status} onRead={() => loadProviders(true)} />}
                   {(p.util_5h != null || p.util_7d != null) ? (
                     <p className="muted">
                       5 小时 / 7 天窗口已用:{fmtUtil(p)}
@@ -961,9 +1037,6 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange }: {
           </p>
           {!!directory.models.length && <button onClick={event=>{taskTrigger.current=event.currentTarget;setCatalogVisited(true);setCatalogVisible(true);}}>浏览 {directory.models.length} 个缓存模型</button>}
           </> : <p className="muted">目录状态未知。</p>}
-          {rows.some(p => p.id === "openrouter") && <p className="muted">Key 预算（USD） · {data.openrouter_key_budget
-            ? data.openrouter_key_budget.limit == null ? "未设上限" : `剩余 ${data.openrouter_key_budget.limit_remaining ?? "未知"} / ${data.openrouter_key_budget.limit}`
-            : "未知"}</p>}
         </div>
       </section>}
       {catalogVisited && <div className="task-workspace-pane" hidden={!catalogVisible}><TaskView title="OpenRouter 缓存目录" onBack={()=>{setCatalogVisible(false);window.requestAnimationFrame(()=>taskTrigger.current?.focus());}} busy={refreshing}>
@@ -991,7 +1064,7 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange }: {
       }} />}
 
       <section className="panel" hidden={activeProvider!==null || catalogVisible || adding}>
-      <div className="panel-header"><h3>已检测的 Agents</h3></div>
+      <div className="panel-header"><h3>已检测的命令行工具</h3></div>
       <p className="panel-body muted">
         {agentsFailed ? "Agent 配置暂不可读取。" : !agents ? "正在读取 Agent 配置…" : detected.length
           ? detected.map(a => a.name).join(" · ") + `（已接线 ${wiredCount} 个）`

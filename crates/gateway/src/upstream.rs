@@ -28,6 +28,7 @@ use crate::openrouter;
 use crate::route_plan::{self, Candidate, Credential};
 use crate::state::{ConnectionVersion, GatewayState};
 use crate::stream::{self, Frame, Reply, ReportedUsage, StartFailure};
+use crate::usage_policy::{CostAccess, CLIENT_FREE_ONLY, COST_BLOCKS};
 use credentials::quota::{observation_stamp, ObservationStamp};
 use manifest::quota::{ObservationSource, QuotaWindow};
 
@@ -228,6 +229,9 @@ async fn forward_input(
     client_headers: &HeaderMap,
     input: Input<'_>,
 ) -> Response<Body> {
+    let now = unix_now();
+    let started = Instant::now();
+    let mut log = RequestLog::new(state.clone(), req, client_headers, now, started);
     let valid_url = |url: &str| {
         reqwest::Url::parse(url).is_ok_and(|url| {
             matches!(url.scheme(), "http" | "https")
@@ -254,21 +258,18 @@ async fn forward_input(
         ),
         _ => Ok(()),
     };
-    if let Err(reason) = raw_urls {
+    let media = raw_urls
+        .and_then(|_| translate::media::validate_urls(req, valid_url))
+        .and_then(|_| translate::media::check(req, translate::media::Wire::Messages, true));
+    if let Err(reason) = media {
+        log.finish(reason);
         return ClientError::Attachment(reason).response(input);
     }
-    if let Err(reason) = translate::media::validate_urls(req, valid_url) {
-        return ClientError::Attachment(reason).response(input);
-    }
-    if let Err(reason) = translate::media::check(req, translate::media::Wire::Messages, true) {
-        return ClientError::Attachment(reason).response(input);
-    }
-    let now = unix_now();
-    let started = Instant::now();
     let response_deadline = started + RESPONSE_BUDGET;
     let streaming = req.stream != Some(false);
     let claude_continuation = crate::claude_cli::continuation(req);
-    let mut log = RequestLog::new(state.clone(), req, client_headers, now, started);
+    let cost_access = CostAccess::from_headers(client_headers);
+    let registered = matches!(cost_access, CostAccess::Application(_));
     let raw = match input {
         Input::Responses(r) => Some(r.original()),
         Input::Compact(c) => Some(&c.raw),
@@ -277,6 +278,12 @@ async fn forward_input(
     let compact = matches!(input, Input::Compact(_)) || raw.is_some_and(crate::compaction::trigger);
     if compact {
         log.decision.purpose = Some("compact".into());
+    }
+    if registered {
+        if let Some(reason) = state.effective_cost_policy(cost_access).issue {
+            log.finish(reason);
+            return ClientError::CostPolicy(reason).response(input);
+        }
     }
     let history_owner = match raw.map(|raw| state.history_owner(raw)).transpose() {
         Ok(owner) => owner.flatten(),
@@ -296,6 +303,32 @@ async fn forward_input(
         return loop_guard_answer(&req.model, streaming, input);
     }
 
+    if let Some(client) = log.decision.client_id.as_deref() {
+        let admission = log.decision.request_id.as_deref().and_then(|id| {
+            state
+                .ledger
+                .as_ref()?
+                .lock()
+                .ok()?
+                .begin_client_request(client, id, now)
+                .ok()
+        });
+        let refusal = match admission {
+            Some(None) => {
+                log.has_budget_hold = true;
+                None
+            }
+            Some(Some(block)) => Some(ClientError::Budget(
+                block.code,
+                block.retry_at.saturating_sub(now),
+            )),
+            None => Some(ClientError::Budget("client-budget-unavailable", 3)),
+        };
+        if let Some(error) = refusal {
+            log.finish(error.code());
+            return error.response(input);
+        }
+    }
     let request_media = translate::media::has_media(req)
         || match input {
             Input::Chat(chat) => {
@@ -410,6 +443,15 @@ async fn forward_input(
             {
                 return Some(route_plan::Block::new("native-protocol-required", None));
             }
+            if crate::zhipu_price::applies(manifest)
+                && model == crate::zhipu_price::MODEL
+                && (request_media
+                    || req.tools.as_ref().is_some_and(|t| !t.is_empty())
+                    || needs_tools
+                    || matches!(input,Input::Chat(c) if !crate::zhipu_price::basic_text(c.original())))
+            {
+                return Some(route_plan::Block::new(crate::zhipu_price::TEXT_ONLY, None));
+            }
             (openrouter::applies(manifest) && (hosted_request || !crate::catalog::free_id(model)))
                 .then(|| route_plan::Block::new(openrouter::RESTRICTED, None))
         },
@@ -420,6 +462,13 @@ async fn forward_input(
         return error.response(input);
     }
     if plan.ordered.is_empty() {
+        if registered {
+            if let Some(reason) = plan.cost_refusal() {
+                log.skipped = std::mem::take(&mut plan.skipped);
+                log.finish(reason);
+                return ClientError::CostPolicy(reason).response(input);
+            }
+        }
         if matches!(input, Input::Gemini(_)) && plan.has_block("native-protocol-required") {
             log.skipped = std::mem::take(&mut plan.skipped);
             log.finish("native-protocol-required");
@@ -436,6 +485,10 @@ async fn forward_input(
             return ClientError::Attachment(translate::media::UNSUPPORTED).response(input);
         }
         let error = [
+            (
+                crate::zhipu_price::TEXT_ONLY,
+                ClientError::Attachment(crate::zhipu_price::TEXT_ONLY),
+            ),
             ("model-not-listed", ClientError::ModelNotListed),
             ("output-limit-exceeded", ClientError::OutputLimit),
             ("reasoning-unsupported", ClientError::ReasoningUnsupported),
@@ -460,6 +513,7 @@ async fn forward_input(
     let deferred_context = plan.prefer_context(req);
     log.skipped = std::mem::take(&mut plan.skipped);
     let mut attempts = 0;
+    let mut dispatch_cost_block = None;
     let mut immediate = plan.ordered.iter();
     let mut deferred = VecDeque::new();
     while let Some((candidate, revisit)) = immediate
@@ -604,8 +658,9 @@ async fn forward_input(
         attempts += usize::from(log.active.is_some());
         let mut response = match response {
             Ok(sent) => sent,
-            Err(reason) if log.active.is_none() => {
+            Err(reason) if COST_BLOCKS.contains(&reason) => {
                 log.skip(candidate, route_plan::Block::new(reason, None));
+                dispatch_cost_block = Some(reason);
                 continue;
             }
             Err(reason)
@@ -615,6 +670,10 @@ async fn forward_input(
                 log.end_attempt(reason, false);
                 log.finish(reason);
                 return ClientError::InvalidRequest.response(input);
+            }
+            Err(reason) if log.active.is_none() => {
+                log.skip(candidate, route_plan::Block::new(reason, None));
+                continue;
             }
             Err("provider-busy") => {
                 log.end_attempt("provider-busy", false);
@@ -642,6 +701,14 @@ async fn forward_input(
         }
         let status = response.status();
         log.active_mut().status = status.as_u16();
+        if let Some(ReplayBlocked(reason)) = response.extensions_mut().remove::<ReplayBlocked>() {
+            log.active_mut().headers = Some(response.headers().clone());
+            log.end_attempt(reason, false);
+            if COST_BLOCKS.contains(&reason) {
+                dispatch_cost_block = Some(reason);
+            }
+            continue;
+        }
         if let Some(connection) = &mut log.active_mut().connection {
             connection.stamp = observation_stamp();
         }
@@ -815,6 +882,12 @@ async fn forward_input(
         }
     }
 
+    if registered {
+        if let Some(reason) = dispatch_cost_block {
+            log.finish(reason);
+            return ClientError::CostPolicy(reason).response(input);
+        }
+    }
     if history_owner.is_some() {
         log.finish("checkpoint-owner-unavailable");
         return crate::compaction::error(StatusCode::CONFLICT, "Checkpoint owner is unavailable or the selected account changed; restore the original source and login");
@@ -1168,10 +1241,18 @@ async fn native_count(
     {
         return None;
     }
-    state
-        .cost_block(&candidate.manifest, &candidate.model, unix_now())
-        .map_or(Some(()), |_| None)?;
     let (credential, _) = state.dispatch_credential(&candidate.manifest).ok()?;
+    if state
+        .cost_block(
+            &candidate.manifest,
+            &candidate.model,
+            unix_now(),
+            CostAccess::from_headers(headers),
+        )
+        .is_some()
+    {
+        return None;
+    }
     let response = build_post(
         state,
         candidate,
@@ -1190,9 +1271,31 @@ async fn native_count(
     count["input_tokens"].as_u64().map(|_| count)
 }
 
+#[derive(Clone, Copy)]
 enum DispatchIntent {
     Inference { pin_login: bool },
     SourceCheck,
+}
+
+impl DispatchIntent {
+    fn check_cost(
+        self,
+        state: &GatewayState,
+        candidate: &Candidate,
+        headers: &HeaderMap,
+    ) -> Result<(), &'static str> {
+        if let Self::Inference { .. } = self {
+            if let Some(reason) = state.cost_block(
+                &candidate.manifest,
+                &candidate.model,
+                unix_now(),
+                CostAccess::from_headers(headers),
+            ) {
+                return Err(reason);
+            }
+        }
+        Ok(())
+    }
 }
 
 async fn send(
@@ -1339,6 +1442,14 @@ async fn send(
     } else {
         body
     };
+    if crate::zhipu_price::applies(&candidate.manifest)
+        && candidate.model == crate::zhipu_price::MODEL
+        && !crate::zhipu_price::basic_text(
+            &serde_json::from_str(&body).map_err(|_| "encode-error")?,
+        )
+    {
+        return Err(crate::zhipu_price::TEXT_ONLY);
+    }
     let body = if openrouter::applies(&candidate.manifest) {
         openrouter::protect(&body, &candidate.model)?
     } else {
@@ -1367,13 +1478,8 @@ async fn send(
     if !Arc::ptr_eq(&version, &current_version) {
         return Err(route_plan::PROVIDER_CHANGED);
     }
-    if matches!(intent, DispatchIntent::Inference { .. }) {
-        if let Some(reason) = state.cost_block(&candidate.manifest, &candidate.model, unix_now()) {
-            return Err(reason);
-        }
-    }
-    on_dispatch(DispatchedConnection {
-        version,
+    let connection = DispatchedConnection {
+        version: version.clone(),
         uses_key: matches!(credential, Credential::Key(_)),
         quota_subject: match &credential {
             Credential::Key(key) => crate::state::quota::api_subject(&candidate.manifest, key),
@@ -1390,7 +1496,7 @@ async fn send(
         cli_epoch: cli_binding.map(|(_, epoch)| epoch),
         login: chatgpt.clone(),
         stamp: observation_stamp(),
-    })?;
+    };
     if matches!(credential, Credential::ClaudeCli) {
         let slot = state
             .subscription_slot(&candidate.manifest.id, candidate.manifest.kind)
@@ -1398,17 +1504,36 @@ async fn send(
         return state
             .claude_cli
             .send(&request, headers, slot, cli_generation, || {
-                state.is_serving() && !state.provider_paused(&candidate.manifest.id)
+                if !state.is_serving() || state.provider_paused(&candidate.manifest.id) {
+                    return Err("claude-login-changed");
+                }
+                intent.check_cost(state, candidate, headers)?;
+                on_dispatch(connection)
             })
             .await;
     }
+    intent.check_cost(state, candidate, headers)?;
+    on_dispatch(connection)?;
     if let Some(tokens) = chatgpt {
         send_chatgpt(
             state,
             &upstream_url(&candidate.manifest.provider.base, path),
             body,
             tokens,
-            matches!(intent, DispatchIntent::Inference { pin_login: true }),
+            matches!(
+                intent,
+                DispatchIntent::Inference {
+                    pin_login: true,
+                    ..
+                }
+            ),
+            || {
+                let (_, current) = state.dispatch_credential(&candidate.manifest)?;
+                if !Arc::ptr_eq(&version, &current) {
+                    return Err(route_plan::PROVIDER_CHANGED);
+                }
+                intent.check_cost(state, candidate, headers)
+            },
         )
         .await
     } else {
@@ -1589,14 +1714,18 @@ fn build_post(
     request
 }
 
+#[derive(Clone)]
+struct ReplayBlocked(&'static str);
+
 async fn send_chatgpt(
     state: &GatewayState,
     url: &str,
     body: String,
     tokens: crate::chatgpt::LoginSnapshot,
     pin_login: bool,
+    before_replay: impl FnOnce() -> Result<(), &'static str>,
 ) -> Result<reqwest::Response, &'static str> {
-    let response = crate::chatgpt::responses_builder(state.http(), url, &tokens)
+    let mut response = crate::chatgpt::responses_builder(state.http(), url, &tokens)
         .body(body.clone())
         .send()
         .await
@@ -1609,6 +1738,10 @@ async fn send_chatgpt(
         return Ok(response);
     };
     if pin_login && fresh.compaction_subject() != expected_subject {
+        return Ok(response);
+    }
+    if let Err(reason) = before_replay() {
+        response.extensions_mut().insert(ReplayBlocked(reason));
         return Ok(response);
     }
     let mut response = crate::chatgpt::responses_builder(state.http(), url, &fresh)
@@ -1881,6 +2014,8 @@ struct ContextFailure {
 }
 
 struct RequestLog {
+    has_budget_hold: bool,
+    budget_unknown: bool,
     started: Instant,
     state: Arc<GatewayState>,
     affinity: Option<String>,
@@ -1903,12 +2038,10 @@ impl RequestLog {
         now: u64,
         started: Instant,
     ) -> Self {
-        let prefix = format!("{}-", state.token_key());
-        let agent = crate::security::caller_key(headers)
-            .and_then(|key| key.strip_prefix(&prefix).map(str::to_string))
-            .unwrap_or_else(|| "-".to_string());
         let identity = crate::session_identity::extract(headers, Some(req));
         Self {
+            has_budget_hold: false,
+            budget_unknown: false,
             started,
             state,
             affinity: route_plan::session_key(req, headers),
@@ -1918,7 +2051,8 @@ impl RequestLog {
                 purpose: identity.purpose,
                 ts: now,
                 model: req.model.clone(),
-                agent,
+                agent: crate::diagnostics::agent(headers).unwrap_or("-").to_owned(),
+                client_id: crate::diagnostics::client_id(headers).map(str::to_owned),
                 request_id: headers
                     .get(crate::diagnostics::REQUEST_ID)
                     .and_then(|value| value.to_str().ok())
@@ -2176,6 +2310,13 @@ impl RequestLog {
         if outcome != "ok" {
             entry["reason"] = Value::String(outcome.into());
         }
+        // A dispatched request with no definitive rejection can have consumed tokens even
+        // when its stream/transport disappeared. Do not permit a second budgeted call on a guess.
+        if !matches!(attempt.status, 400..=499)
+            && (attempt.usage.input.is_none() || attempt.usage.output.is_none() || outcome != "ok")
+        {
+            self.budget_unknown = true;
+        }
         self.attempts.push(entry);
         if chosen {
             self.decision.provider.clone_from(&attempt.id);
@@ -2278,6 +2419,25 @@ impl RequestLog {
         self.decision.duration_ms = Some(self.started.elapsed().as_millis() as u64);
         self.decision.attempts = serde_json::to_string(&self.attempts).unwrap_or_default();
         self.decision.skipped = serde_json::to_string(&self.skipped).ok();
+        if self.has_budget_hold {
+            let settled = self.decision.request_id.as_deref().and_then(|id| {
+                self.state
+                    .ledger
+                    .as_ref()?
+                    .lock()
+                    .ok()?
+                    .settle_client_budget(
+                        id,
+                        !self.attempts.is_empty(),
+                        self.budget_unknown,
+                        &self.usage,
+                    )
+                    .ok()
+            });
+            if settled.is_none() {
+                eprintln!("aubridge: application usage not settled; reservation retained");
+            }
+        }
         self.state.record_request(ledger::CompletedRequest {
             decision: std::mem::take(&mut self.decision),
             usage: std::mem::take(&mut self.usage),
@@ -2336,6 +2496,8 @@ impl<'a> From<&'a Candidate> for FailureSource<'a> {
 
 #[derive(Clone, Copy)]
 enum ClientError {
+    Budget(&'static str, u64),
+    CostPolicy(&'static str),
     Attachment(&'static str),
     InvalidRequest,
     ModelNotFound,
@@ -2352,6 +2514,8 @@ enum ClientError {
 impl ClientError {
     fn code(self) -> &'static str {
         match self {
+            Self::Budget(code, _) => code,
+            Self::CostPolicy(reason) => reason,
             Self::Attachment(reason) => reason,
             Self::InvalidRequest => "invalid_request",
             Self::ModelNotFound => "model_not_found",
@@ -2368,6 +2532,28 @@ impl ClientError {
 
     fn response(self, input: Input<'_>) -> Response<Body> {
         let (status, kind, message) = match self {
+            Self::Budget(code, _) => (
+                if code == "client-budget-unavailable" { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::TOO_MANY_REQUESTS },
+                "application_budget",
+                match code {
+                    "client-token-limit" => "Aubridge app token threshold reached. 此应用已达到 token 提醒值。请在 Aubridge 的「此应用的用量保护」查看恢复时间或调整提醒值。",
+                    "client-call-limit" => "Aubridge app request limit reached. 此应用已达到请求次数上限。请在 Aubridge 的「此应用的用量保护」查看恢复时间或调整次数上限。",
+                    "client-usage-unknown" => "Aubridge could not confirm previous usage. 上一条请求的用量不完整。请在 Aubridge 的「此应用的用量保护」查看恢复时间或调整设置。",
+                    "client-usage-pending" => "Aubridge is waiting for usage. 上一条请求尚未结算，请稍后再试。可在 Aubridge 的「此应用的用量保护」查看进度。",
+                    _ => "Aubridge could not read its usage ledger. 本次未发往厂商。请打开 Aubridge 检查用量记录后重试。",
+                },
+            ),
+            Self::CostPolicy(reason) => (
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                match reason {
+                    "cost-intent-required" => "Choose and save a cost policy in aubridge before using this application",
+                    "cost-policy-invalid" => "The saved cost policy is invalid. Review it in aubridge",
+                    CLIENT_FREE_ONLY => "This application can only use confirmed free models. 此应用仅用确认免费的模型。请在 Aubridge 查看此应用的费用范围和可用模型。",
+                    "cost-unconfirmed-free" => "The selected cost policy requires a currently confirmed free model",
+                    _ => "The selected cost policy requires a confirmed free model or an authorized subscription",
+                },
+            ),
             Self::Attachment(reason) => (StatusCode::BAD_REQUEST, "invalid_request_error", reason),
             Self::ModelNotListed => (
                 StatusCode::BAD_REQUEST,
@@ -2424,10 +2610,17 @@ impl ClientError {
                 "Gateway response deadline exceeded",
             ),
         };
+        let message = match (self, input) {
+            (
+                Self::CostPolicy(reason) | Self::Budget(reason, _),
+                Input::Messages(_) | Input::Gemini(_),
+            ) => Cow::Owned(format!("{message} ({reason})")),
+            _ => Cow::Borrowed(message),
+        };
         let mut response = match input {
-            Input::Gemini(_) => crate::gemini::error_response(status, message),
+            Input::Gemini(_) => crate::gemini::error_response(status, &message),
             Input::Chat(_) | Input::Responses(_) | Input::Compact(_) => {
-                chat::error_response(status, message, kind, Some(self.code()))
+                chat::error_response(status, &message, kind, Some(self.code()))
             }
             Input::Messages(_) => (
                 status,
@@ -2437,7 +2630,7 @@ impl ClientError {
             )
                 .into_response(),
         };
-        if let Self::RateLimit(wait) = self {
+        if let Self::RateLimit(wait) | Self::Budget(_, wait) = self {
             response
                 .headers_mut()
                 .insert(axum::http::header::RETRY_AFTER, wait.into());
@@ -3071,6 +3264,9 @@ fn local_usage() -> ReportedUsage {
         ..Default::default()
     }
 }
+
+#[cfg(test)]
+mod cost_dispatch_tests;
 
 #[cfg(test)]
 mod tests {

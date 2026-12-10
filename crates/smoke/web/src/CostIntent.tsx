@@ -22,8 +22,9 @@ export function CostIntentPanel({ providers, onSaved, onBusyChange }: { provider
   </section>;
 }
 
-export function CostIntentEditor({ settings, providers, onSaved, compact = false, disabled = false, onBusyChange }: {
+export function CostIntentEditor({ settings, providers, onSaved, compact = false, disabled = false, onBusyChange, activeConnections = settings.active_client_connections }: {
   settings: CostSettings; providers: HealthProvider[]; onSaved: () => void; compact?: boolean; disabled?: boolean; onBusyChange?: (busy: boolean) => void;
+  activeConnections?: number | null;
 }) {
   const [intent, setIntent] = useState<CostIntent | "">(settings.cost_intent || "");
   const eligible = providers.filter(provider => provider.source_health?.cost.subscription_eligible);
@@ -52,12 +53,15 @@ export function CostIntentEditor({ settings, providers, onSaved, compact = false
   };
   return <div className={compact ? "cost-intent compact" : "cost-intent"}>
     {settings.cost_policy_issue ? <p className="alert error" role="alert">费用配置读取异常，自动推理已停止。请核对并修正原配置；损坏文档不会被自动覆盖。重新读取后明确选择费用范围。</p> :
-      <p className="muted" role="status">{settings.cost_intent === "confirmed_free_only" ? "当前：只用确认免费" : settings.cost_intent === "free_then_subscription" ? "当前：免费优先，可用我的订阅" : "尚未选择，沿用原路由；尚未启用严格费用策略。"}</p>}
+      <p className="muted" role="status">{settings.cost_intent === "confirmed_free_only" ? "当前：只用确认免费" : settings.cost_intent === "free_then_subscription" ? "当前：免费优先，可用我的订阅" : "尚未选择费用范围。使用应用专属凭据发送消息前，请先在此保存选择。旧安装的兼容接入沿用原路由。"}</p>}
     <fieldset disabled={busy || disabled}>
       <legend>选择自动推理的费用范围</legend>
       <label><input type="radio" name={compact ? "first-cost-intent" : "source-cost-intent"} checked={intent === "confirmed_free_only"} onChange={() => { setIntent("confirmed_free_only"); setSaved(false); }} />只用确认免费</label>
       <label><input type="radio" name={compact ? "first-cost-intent" : "source-cost-intent"} checked={intent === "free_then_subscription"} onChange={() => { setIntent("free_then_subscription"); setSaved(false); }} />免费优先，可用我的订阅</label>
     </fieldset>
+    <p className="muted">{activeConnections == null
+      ? "全局选择适用于所有已授权应用。当前无法确认连接数量。"
+      : `全局选择适用于 ${activeConnections} 个已授权应用。`}</p>
     {!compact && <p className="muted">确认免费须有新鲜的可信价格依据，手填免费标签与未知价格均不算。保存仅授权下面勾选的专属个人订阅通道，不会自动使用普通按量 API。</p>}
     {intent === "free_then_subscription" && <div className="subscription-authorizations">
       {eligible.map(provider => <div key={provider.id}><label><input type="checkbox" disabled={busy || disabled} checked={isAuthorized(provider)} onChange={event => {

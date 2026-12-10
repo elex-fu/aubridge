@@ -161,9 +161,57 @@ pub fn legacy_install_idle(app: &Path) -> Result<()> {
     let journal: serde_json::Value = serde_json::from_slice(&bytes).map_err(err)?;
     if !matches!(
         journal["phase"].as_str(),
-        Some("installed" | "rolled-back" | "rolled-back-empty" | "aborted")
+        Some(
+            "installed" | "rolled-back" | "rolled-back-empty" | "aborted" | "rollback-incompatible"
+        )
     ) {
         return Err("legacy-install-transaction-active".into());
+    }
+    Ok(())
+}
+
+// On the first upgrade, the parent installer may still be an older executable.
+// Let it finish its launch/rollback transaction before the user can retire legacy credentials.
+pub(crate) fn cutover_idle() -> Result<()> {
+    let app = match crate::app_update::installed_app() {
+        Ok(app) => app,
+        Err(reason) if reason == "not-running-in-app-bundle" => return Ok(()),
+        Err(reason) => return Err(reason),
+    };
+    legacy_install_idle(&app)?;
+    if journal_path(&app)?.try_exists().map_err(err)? {
+        let journal = load(&app)?;
+        if !matches!(
+            journal.phase.as_str(),
+            "prepared" | "installed" | "aborted" | "rolled-back" | "rollback-incompatible"
+        ) {
+            return Err("update-in-progress".into());
+        }
+    }
+    Ok(())
+}
+
+/// The caller already bound this bundle's manifest to the verified package.
+pub(crate) fn check_client_auth_contract(app: &Path, data_dir: &Path) -> Result<()> {
+    let required = ledger::client_auth_requirements(data_dir).map_err(err)?;
+    if !required.registered && !required.cost_scope {
+        return Ok(());
+    }
+    let path = app.join("Contents/Resources/aubridge-build.json");
+    let info: serde_json::Value = if path.try_exists().map_err(err)? {
+        serde_json::from_slice(&package::read_bounded(&path, 4 * 1024 * 1024)?).map_err(err)?
+    } else {
+        serde_json::Value::Null
+    };
+    if required.registered
+        && info["client_auth_contract"].as_str() != Some(ledger::REGISTERED_AUTH_CONTRACT)
+    {
+        return Err("package-does-not-support-registered-client-access".into());
+    }
+    if required.cost_scope
+        && info["client_cost_contract"].as_str() != Some(ledger::CLIENT_COST_CONTRACT)
+    {
+        return Err("package-does-not-support-client-cost-policy".into());
     }
     Ok(())
 }
@@ -228,6 +276,7 @@ fn matches(path: &Path, expected: &Manifest) -> Result<bool> {
 }
 
 fn launch(journal: &mut Journal, rollback: bool) -> Result<Child> {
+    check_client_auth_contract(&journal.app, &journal.data_dir)?;
     let exe = package::executable(&journal.app)?;
     let log = journal.transaction.join(if rollback {
         "rollback-launch.log"
@@ -402,12 +451,6 @@ fn recover(journal: &mut Journal, mut child: Option<&mut Child>) -> Result<()> {
         if !previous.exists() {
             return Err("previous-app-unavailable-current-preserved".into());
         }
-        package::check_app(
-            &previous,
-            &journal.previous_receipt,
-            journal.development,
-            journal.team.as_deref(),
-        )?;
         if journal
             .transaction
             .join("failed.app")
@@ -424,6 +467,24 @@ fn recover(journal: &mut Journal, mut child: Option<&mut Child>) -> Result<()> {
             }
         }
         require_only_pid(&journal.app, &[std::process::id()])?;
+    }
+    if previous.exists() {
+        package::check_app(
+            &previous,
+            &journal.previous_receipt,
+            journal.development,
+            journal.team.as_deref(),
+        )?;
+        if let Err(reason) = check_client_auth_contract(&previous, &journal.data_dir) {
+            if current_new && reason == "package-does-not-support-registered-client-access" {
+                check_client_auth_contract(&journal.app, &journal.data_dir)?;
+                journal.failure = Some(reason.clone());
+                save(journal, "rollback-incompatible")?;
+            }
+            return Err(reason);
+        }
+    }
+    if current_new {
         rename(&journal.app, &journal.transaction.join("failed.app"))?;
     }
     if !current_old {
@@ -508,6 +569,7 @@ pub fn run(app: &Path, expected_binding: &str) -> Result<()> {
         if !matches(app, &journal.previous_files)? {
             return Err("installed-app-changed".into());
         }
+        check_client_auth_contract(&journal.transaction.join("pending.app"), &journal.data_dir)?;
         rename(app, &journal.transaction.join("previous.app"))?;
         save(&mut journal, "old-saved")?;
         rename(&journal.transaction.join("pending.app"), app)?;
@@ -559,7 +621,7 @@ pub fn recover_at_startup(app: &Path) -> Result<bool> {
     let mut journal = load(app)?;
     if matches!(
         journal.phase.as_str(),
-        "installed" | "rolled-back" | "aborted" | "prepared"
+        "installed" | "rolled-back" | "aborted" | "prepared" | "rollback-incompatible"
     ) {
         return Ok(false);
     }

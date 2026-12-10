@@ -48,14 +48,12 @@ fn configure(
     dir: &Path,
     session: &str,
 ) -> Result<tokio::process::Command, String> {
+    let credential = state.cli_credential(agent)?;
     let paths = state.agents_paths().ok_or("wiring_unavailable")?;
     let wiring = agents::wirings(paths, state.port(), vec![])
         .into_iter()
         .find(|w| w.id() == agent)
         .ok_or("unknown_agent")?;
-    if !wiring.wired() {
-        return Err("not_wired".into());
-    }
     let mut c = tokio::process::Command::new(program);
     c.current_dir(dir)
         .stdin(Stdio::null())
@@ -102,6 +100,10 @@ fn configure(
             ]);
         }
         "codex" => {
+            c.env(
+                "CODEX_HOME",
+                paths.codex_config.parent().ok_or("wiring_unavailable")?,
+            );
             c.args([
                 "--profile",
                 "aubridge",
@@ -150,18 +152,15 @@ fn configure(
                 agents::probe_config::gemini_layout(dir).map_err(|_| "private_directory_failed")?;
             let home = layout.home;
             c.current_dir(layout.work);
-            let config = home.join(".gemini");
             let model = wiring.current_model().ok_or("managed_model_missing")?;
-            let isolated = agents::gemini::GeminiCli::new(
-                config.join("settings.json"),
-                config.join(".env"),
-                dir.join("wiring"),
+            agents::probe_config::write_gemini_profile(
+                &home,
+                &dir.join("wiring"),
                 state.port(),
-            );
-            isolated.apply().map_err(|_| "isolated_config_failed")?;
-            isolated
-                .set_model(&model)
-                .map_err(|_| "isolated_config_failed")?;
+                &model,
+                &credential,
+            )
+            .map_err(|_| "isolated_config_failed")?;
             for (key, _) in std::env::vars_os() {
                 let upper = key.to_string_lossy().to_ascii_uppercase();
                 if ["GEMINI", "GOOGLE", "VERTEX", "GCLOUD"]

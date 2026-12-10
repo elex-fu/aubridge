@@ -7,11 +7,25 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+/// A read failed without establishing whether a saved credential exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct KeyReadError;
+
+impl std::fmt::Display for KeyReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("暂时无法读取系统钥匙串，请检查解锁与访问权限后重试")
+    }
+}
+
+impl std::error::Error for KeyReadError {}
+
+pub type KeyRead = Result<Option<String>, KeyReadError>;
+
 /// key 存取抽象。Send + Sync:网关把 store 挂进跨线程共享状态
 /// (变更记录 32-①)。
 pub trait KeyStore: Send + Sync {
     fn set(&self, provider: &str, key: &str) -> Result<(), String>;
-    fn get(&self, provider: &str) -> Option<String>;
+    fn get(&self, provider: &str) -> KeyRead;
     fn delete(&self, provider: &str) -> Result<(), String>;
 }
 
@@ -28,8 +42,13 @@ impl KeyStore for OsKeyring {
             .set_password(key)
             .map_err(|e| e.to_string())
     }
-    fn get(&self, provider: &str) -> Option<String> {
-        entry(provider).ok()?.get_password().ok()
+    fn get(&self, provider: &str) -> KeyRead {
+        let entry = keyring::Entry::new("aubridge", provider).map_err(|_| KeyReadError)?;
+        match entry.get_password() {
+            Ok(key) if !key.trim().is_empty() => Ok(Some(key)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            _ => Err(KeyReadError),
+        }
     }
     fn delete(&self, provider: &str) -> Result<(), String> {
         let entry = entry(provider)?;
@@ -63,12 +82,13 @@ impl KeyStore for MemoryStore {
             .insert(provider.into(), key.into());
         Ok(())
     }
-    fn get(&self, provider: &str) -> Option<String> {
-        self.0
+    fn get(&self, provider: &str) -> KeyRead {
+        Ok(self
+            .0
             .lock()
             .expect("memory store lock")
             .get(provider)
-            .cloned()
+            .cloned())
     }
     fn delete(&self, provider: &str) -> Result<(), String> {
         self.0.lock().expect("memory store lock").remove(provider);
@@ -84,10 +104,10 @@ mod tests {
     fn memory_store_roundtrip() {
         let store = MemoryStore::default();
         store.set("zhipu", "zk-123").unwrap();
-        assert_eq!(store.get("zhipu").as_deref(), Some("zk-123"));
-        assert_eq!(store.get("openrouter"), None);
+        assert_eq!(store.get("zhipu").unwrap().as_deref(), Some("zk-123"));
+        assert_eq!(store.get("openrouter"), Ok(None));
         store.delete("zhipu").unwrap();
-        assert_eq!(store.get("zhipu"), None);
+        assert_eq!(store.get("zhipu"), Ok(None));
     }
 }
 

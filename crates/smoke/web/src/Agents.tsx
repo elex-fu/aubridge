@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { AgentRow, AgentsPage, Dashboard, DisconnectPreview, GatewayPage, ProvidersPage, SettingsPage, fetchJson, postJson, supportsWiring } from "./api";
 import { CopyBtn } from "./CopyButton";
+import { ClientConnections } from "./ClientConnections";
+import { SourceAttention, type SourceDestination } from "./SourceAttention";
 import { Dialog } from "./Dialog";
 import { AgentConfigModal } from "./AgentConfig";
+import { CliConnectionGuide } from "./CliConnectionGuide";
 import { TaskView } from "./TaskView";
 import { FirstTask } from "./FirstTask";
 import { Analytics, AnalyticsOverview, formatAnalyticsMoney } from "./Analytics";
@@ -139,7 +142,7 @@ function AgentEditor({ agent, models, providers, gateway, settings, configured, 
         </>}
         {agent.launch_command && <p className="task-inline-command">启动命令：<code>{agent.launch_command}</code> <CopyBtn text={agent.launch_command} /></p>}
         {agent.hint && <p className="muted">{agent.hint}</p>}
-        {agent.token && <button ref={manualTrigger} className="ghost" disabled={busy} onClick={() => enter("manual")}>手动接入信息</button>}
+        {agent.token === `aubridge-${agent.id}` && <button ref={manualTrigger} className="ghost" disabled={busy} onClick={() => enter("manual")}>手动接入信息</button>}
       </section>
       {visited.validation && <section className="task-workspace-pane" hidden={Boolean(preview) || view !== "validation"}>
         <FirstTask agent={agent} configured={configured} settings={settings} providers={providers} gateway={gateway} failed={failed} loading={loading} onReload={onReload} go={navigate} entry={entry} refreshRevision={refreshRevision} onBusyChange={setValidationBusy} />
@@ -149,7 +152,7 @@ function AgentEditor({ agent, models, providers, gateway, settings, configured, 
       </section>}
       {view === "manual" && !preview && <TaskView title={`${agent.name} 手动接入信息`} onBack={() => returnToConnection("manual")} busy={busy}>
         <p className="muted">只读查看此 Agent 的本地连接标识；此处不会改写客户端配置。</p>
-        {agent.token && <div className="row"><code>{showToken ? agent.token : "••••••••"}</code><button className="ghost" aria-pressed={showToken} onClick={() => setShowToken(value => !value)}>{showToken ? "隐藏" : "显示"}</button><CopyBtn key={`${agent.id}:${agent.token}`} text={agent.token} id={`复制 ${agent.name} Agent token`} /></div>}
+        {agent.token === `aubridge-${agent.id}` && <div className="row"><code>{showToken ? agent.token : "••••••••"}</code><button className="ghost" aria-pressed={showToken} onClick={() => setShowToken(value => !value)}>{showToken ? "隐藏" : "显示"}</button><CopyBtn key={`${agent.id}:${agent.token}`} text={agent.token} id={`复制 ${agent.name} Agent token`} /></div>}
       </TaskView>}
     </div>
     {!preview && <div className="modal-actions"><button className="ghost" disabled={busy} onClick={onClose}>关闭</button></div>}
@@ -175,11 +178,13 @@ export function Agents({
   active = true,
   refreshRevision = 0,
   onPrerequisites,
+  onOpenSource,
   onOpenRequests,
 }: {
   setErr: (s: string) => void;
   go: (t: "agents" | "providers" | "models" | "proxy" | "plugins") => void;
-  active?: boolean; refreshRevision?: number; onPrerequisites?: (intent: AgentPrerequisite) => void;
+  active?: boolean; refreshRevision?: number; onPrerequisites?: (intent?: AgentPrerequisite, startAdding?: boolean) => void;
+  onOpenSource: (destination: SourceDestination) => void;
   onOpenRequests?: (range: AnalyticsRange) => void;
 }) {
   const [data, setData] = useState<AgentsPage | null>(null);
@@ -220,7 +225,7 @@ export function Agents({
     if (!active) return;
     const generation = ++loadGeneration.current;
     setLoading(true);
-    Promise.all([
+    const page = Promise.all([
       fetchJson<AgentsPage>("/admin/agents"),
       fetchJson<ProvidersPage>("/admin/providers?sample=0"),
       fetchJson<GatewayPage>("/admin/gateway?limit=1"),
@@ -239,6 +244,12 @@ export function Agents({
       .then(next => {
         if (generation !== loadGeneration.current) return;
         setDash(next); setDashboardReadAt(new Date().toLocaleString()); setDashboardFailed(false);
+        // Read the latest local snapshot after automatic vendor sampling has completed.
+        void page.then(async () => {
+          if (generation !== loadGeneration.current) return;
+          const providers = await fetchJson<ProvidersPage>("/admin/providers?sample=0");
+          if (generation === loadGeneration.current) setProvs(providers);
+        }).catch(() => {});
       })
       .catch(() => { if (generation === loadGeneration.current) setDashboardFailed(true); });
   };
@@ -260,7 +271,10 @@ export function Agents({
   ].map(([id, name]) => data?.agents?.find(agent => agent.id === id) || {
     id, name, wired: false, detected: false, drift: null, hint: null, model: null, token: null,
   });
-  const editing = agents.find(agent => agent.id === editingId) || null;
+  const manualOnly = (agent: AgentRow) => agent.access === "unavailable" || (data?.registered_only === true && agent.access !== "registered");
+  const selected = agents.find(agent => agent.id === editingId);
+  const editing = selected && !manualOnly(selected) ? selected : null;
+  const manualAgent = selected && manualOnly(selected) ? selected : null;
   const confirmed = (id: string) => active && readRevision === refreshRevision && !connectionFailed && data?.agents?.some(agent => agent.id === id) === true;
   const models = data?.models || ["aubridge"];
 
@@ -318,7 +332,9 @@ export function Agents({
   return (
     <div className="agents-page">
       <section className="task-workspace-pane" hidden={usageView}>
-      <div className="section-head"><h2>Agents</h2><span className="muted">选择工具，编辑连接与验证</span></div>
+      {!usageView && !editing && !connectionFailed && provs && <SourceAttention data={provs} onOpen={onOpenSource} />}
+      {!usageView && !editing && <ClientConnections active={active} providers={connectionFailed ? null : provs?.providers ?? null} settings={connectionFailed ? null : costSettings} onSources={startAdding => onPrerequisites ? onPrerequisites(undefined, startAdding) : go("providers")} onRefresh={load} />}
+      {dashboardReadAt && <p className="muted">下方统计读取于 {dashboardReadAt}，刚结算的请求可能先出现在应用回执中。</p>}
       <dl className="usage-key-metrics" aria-label="使用统计关键值">
         <div>
           <dt>API 等值估算 · 本月至今快照</dt>
@@ -337,8 +353,18 @@ export function Agents({
         </div>
       </dl>
       {connectionFailed && <p className="alert error" role="alert">暂时无法读取连接状态。<button className="ghost" disabled={loading} onClick={load}>重新读取</button></p>}
+      <div className="section-head"><h2>命令行工具</h2></div>
+      {data?.registered_only && <p className="muted">只连接聊天应用时，可以跳过本区。已迁移的工具沿用受管配置，其他工具可手工配置专属凭据。</p>}
       <div className="agent-grid">
         {agents.map(agent => {
+          if (manualOnly(agent)) {
+            return <article className="agent-card" key={agent.id}>
+              <h3>{agent.name}</h3>
+              <button className="ghost" disabled={!confirmed(agent.id) || !gateway?.endpoint} onClick={() => setEditingId(agent.id)}>查看手动配置</button>
+              {(agent.wired || agent.drift && agent.drift !== "unwired") &&
+                <button className="ghost" disabled={!confirmed(agent.id) || connectionBusy} onClick={() => void toggle(agent, false)}>预览断开受管配置</button>}
+            </article>;
+          }
           const step = agentStep(agent, confirmed(agent.id));
           const open = (target: AgentTarget) => { setEntry(current => ({ target, sequence: current.sequence + 1 })); setEditingId(agent.id); };
           return <article className="agent-card" key={agent.id}>
@@ -377,6 +403,10 @@ export function Agents({
         </section>}
       </TaskView>}
 
+      {active && manualAgent && gateway && <CliConnectionGuide agent={manualAgent} endpoint={gateway.endpoint} onClose={() => setEditingId(null)} />}
+      {!editing && disconnect && <Dialog label={`断开 ${disconnect.agent.name}`} active={active} busy={disconnectBusy} onClose={() => setDisconnect(null)}>
+        <DisconnectView agent={disconnect.agent} preview={disconnect.preview} busy={disconnectBusy} onClose={() => setDisconnect(null)} onConfirm={confirmDisconnect} />
+      </Dialog>}
       {editing && <AgentEditor key={editing.id}
         agent={editing} models={models} providers={provs} gateway={gateway} settings={costSettings}
         configured={data?.configured === true && data.agents?.some(agent => agent.id === editing.id) === true}

@@ -280,14 +280,19 @@ fn camel(s: &str) -> String {
 
 /// RFC3339 UTC(`2026-09-30T05:24:18.44Z`)→ unix 秒。无 chrono
 /// 依赖,Howard Hinnant days-from-civil 算法(chatgpt.rs 的逆运算)。
-fn parse_rfc3339(text: &str) -> Option<u64> {
+pub(crate) fn parse_rfc3339(text: &str) -> Option<u64> {
     let text = text.trim();
     let bytes = text.as_bytes();
     if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' {
         return None;
     }
-    let digits =
-        |a: usize, b: usize| -> Option<i64> { text.get(a..b).and_then(|s| s.parse::<i64>().ok()) };
+    let digits = |a: usize, b: usize| -> Option<i64> {
+        let s = text.get(a..b)?;
+        s.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| s.parse().ok())
+            .flatten()
+    };
     let (y, m, d) = (digits(0, 4)?, digits(5, 7)?, digits(8, 10)?);
     let hh = digits(11, 13)?;
     let mm = digits(14, 16)?;
@@ -303,7 +308,20 @@ fn parse_rfc3339(text: &str) -> Option<u64> {
     if !z_ok {
         return None;
     }
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    let last_day = match m {
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if bytes[13] != b':'
+        || bytes[16] != b':'
+        || !(0..24).contains(&hh)
+        || !(0..60).contains(&mm)
+        || !(0..60).contains(&ss)
+        || !(1..=12).contains(&m)
+        || !(1..=last_day).contains(&d)
+    {
         return None;
     }
     let days = days_from_civil(y, m as u32, d as u32);

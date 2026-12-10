@@ -23,6 +23,8 @@ const CAPABILITIES: Record<string, string> = {
   "session-diagnostics": "会话诊断与缓存估值",
   "media-preflight": "图片文件透传与能力预检",
   "benchmark-snapshots": "独立用户对标价与历史快照",
+  "client-connections-v1": "独立应用凭据与调用记录",
+  "managed-client-connections-v1": "旧安装接线迁移和严格模式",
 };
 
 export function Settings({ setErr, onOpenSources, onOpenAgents }: { setErr: (s: string) => void; onOpenSources: () => void; onOpenAgents: () => void }) {

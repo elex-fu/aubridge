@@ -6,15 +6,16 @@ type NativeSession = { handle: string; agent: string; project_alias: string; upd
 type NativeSessionsPage = { sessions: NativeSession[]; agents: { agent: string; state: "ready" | "read_only"; reason?: string | null }[] };
 const names: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex", opencode: "OpenCode", gemini: "Gemini CLI" };
 const reasons: Record<string, string> = {
+  registered_cli_unavailable: "请在 Agents 核对这项工具的受管连接与授权状态，再刷新会话",
   platform_unsupported: "当前平台不支持从 App 启动原生终端恢复",
-  not_wired: "请先到 Agents 连接此 CLI，再刷新此列表",
-  cli_check_required: "请先到 Agents 检查 CLI 与版本，再刷新此列表",
+  not_wired: "请先到「应用」页连接此 CLI，再刷新此列表",
+  cli_check_required: "请先到「应用」页检查 CLI 与版本，再刷新此列表",
   native_adapter_pending: "当前 CLI 原生记录适配待验证",
   opaque_unverified: "无法证明加密会话的账号归属，请在原 CLI 核对账号",
   workspace_missing: "原项目目录缺失，请恢复原目录后刷新",
   identity_mismatch: "连接或账号条件已经改变，请核对当前 CLI 与登录",
-  project_context_conflict: "原项目配置可能遮蔽当前受管连接，请先到 Agents 检查项目启动环境",
-  project_context_unreadable: "项目环境无法读取，请先到 Agents 核对原项目目录",
+  project_context_conflict: "原项目配置可能遮蔽当前受管连接，请先到「应用」页检查项目启动环境",
+  project_context_unreadable: "项目环境无法读取，请先到「应用」页核对原项目目录",
   profile_mismatch: "原会话的配置不属于当前受管连接，请核对原 CLI 配置",
   child_session: "这是子会话，请从原主会话继续",
   scan_limit: "已达到本轮记录扫描上限，部分历史尚未读取",

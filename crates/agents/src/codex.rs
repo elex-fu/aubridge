@@ -12,6 +12,7 @@ use crate::{
 };
 
 const PROFILE: &str = "aubridge.config.toml";
+const LEGACY_TOKEN: &str = "aubridge-codex";
 const LEGACY_MARKER: &str = "# aubridge: managed block, disconnect restores original";
 const BASE_PREFIX: &str = "http://127.0.0.1:";
 
@@ -90,11 +91,24 @@ fn clean(value: Option<String>) -> Option<String> {
 struct Profile {
     port: u16,
     fields: CodexConfigFields,
+    token: String,
 }
 
 impl Profile {
     fn text(&self) -> String {
+        self.render(false)
+    }
+
+    fn render(&self, redact_credential: bool) -> String {
         let mut text = String::from("# aubridge: managed Codex profile\n");
+        if !redact_credential && self.token != LEGACY_TOKEN {
+            // The original profile was recognized by byte comparison. Keep that
+            // contract when its token becomes editable by an external program.
+            text.push_str(&format!(
+                "# aubridge: credential-sha256 {}\n",
+                crate::credential_digest(&self.token)
+            ));
+        }
         text.push_str(&format!(
             "model = {}\nmodel_provider = \"aubridge\"\n",
             toml_string(&self.fields.model)
@@ -124,21 +138,27 @@ impl Profile {
         }
         text.push_str(&format!(
             "web_search = {}\n\n[model_providers.aubridge]\nname = \"aubridge\"\n\
-             base_url = \"{BASE_PREFIX}{}/v1\"\nexperimental_bearer_token = \"aubridge-codex\"\n\
+             base_url = \"{BASE_PREFIX}{}/v1\"\nexperimental_bearer_token = {}\n\
              wire_api = \"responses\"\nsupports_websockets = false\n",
             toml_string(&self.fields.web_search),
             self.port,
+            toml_string(if redact_credential {
+                "••••••••"
+            } else {
+                &self.token
+            }),
         ));
         text
     }
 
     fn owned(text: &str) -> Option<Self> {
         let table: toml::Table = toml::from_str(text).ok()?;
-        let base = table
-            .get("model_providers")?
-            .get("aubridge")?
-            .get("base_url")?
-            .as_str()?;
+        let provider = table.get("model_providers")?.get("aubridge")?;
+        let base = provider.get("base_url")?.as_str()?;
+        let token = provider.get("experimental_bearer_token")?.as_str()?;
+        if token != LEGACY_TOKEN && !crate::is_registered_credential(token) {
+            return None;
+        }
         let fields = CodexConfigFields {
             model: table.get("model")?.as_str()?.into(),
             model_reasoning_effort: table_string(&table, "model_reasoning_effort"),
@@ -163,6 +183,7 @@ impl Profile {
         let profile = Self {
             port: parse_port(base)?,
             fields,
+            token: token.into(),
         };
         (profile.text() == text).then_some(profile)
     }
@@ -193,9 +214,13 @@ impl Codex {
     pub fn apply(&self) -> io::Result<()> {
         let path = self.profile_path();
         let current = read_regular(&path)?;
-        let fields = match &current {
-            Some(text) => Profile::owned(text).ok_or_else(profile_conflict)?.fields,
-            None => CodexConfigFields::with_model("aubridge"),
+        let mut profile = match &current {
+            Some(text) => Profile::owned(text).ok_or_else(profile_conflict)?,
+            None => Profile {
+                port: self.port,
+                fields: CodexConfigFields::with_model("aubridge"),
+                token: LEGACY_TOKEN.into(),
+            },
         };
         let legacy = self.legacy()?;
         let base = match &legacy {
@@ -206,12 +231,8 @@ impl Codex {
         if let Some(legacy) = &legacy {
             self.restore_legacy(legacy)?;
         }
-        let next = Profile {
-            port: self.port,
-            fields,
-        }
-        .text();
-        write_profile(&path, current.as_deref(), &next)?;
+        profile.port = self.port;
+        write_profile(&path, current.as_deref(), &profile.text())?;
         if legacy.is_some() {
             remove_if_present(&self.legacy_path())?;
         }
@@ -312,11 +333,10 @@ impl Codex {
         read_regular(&self.profile_path())
     }
 
-    pub(crate) fn profile_fields(&self) -> io::Result<Option<CodexConfigFields>> {
-        Ok(self
-            .profile_text()?
-            .and_then(|text| Profile::owned(&text))
-            .map(|profile| profile.fields))
+    pub(crate) fn inspect_profile(text: &str) -> Option<(CodexConfigFields, String)> {
+        let profile = Profile::owned(text)?;
+        let preview = profile.render(true);
+        Some((profile.fields, preview))
     }
 
     pub(crate) fn update_fields(
@@ -331,13 +351,10 @@ impl Codex {
                 "Codex 配置已在其他地方修改，请重新加载后再保存",
             ));
         }
-        Profile::owned(&current).ok_or_else(profile_conflict)?;
-        let next = Profile {
-            port: self.port,
-            fields: fields.normalized()?,
-        }
-        .text();
-        write_profile(&path, Some(&current), &next)
+        let mut profile = Profile::owned(&current).ok_or_else(profile_conflict)?;
+        profile.port = self.port;
+        profile.fields = fields.normalized()?;
+        write_profile(&path, Some(&current), &profile.text())
     }
 
     fn current(&self) -> Option<Profile> {
@@ -406,6 +423,66 @@ impl Codex {
 }
 
 impl AgentWiring for Codex {
+    fn managed_credential(&self) -> io::Result<crate::ManagedCredential> {
+        use crate::ManagedCredential;
+        let legacy = match self.legacy() {
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                return Ok(ManagedCredential::Drifted)
+            }
+            result => result?,
+        };
+        let text = match read_regular(&self.profile_path()) {
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                return Ok(ManagedCredential::Drifted)
+            }
+            result => result?,
+        };
+        let profile = match text {
+            Some(text) => match Profile::owned(&text) {
+                Some(profile) => Some(profile),
+                None => return Ok(ManagedCredential::Drifted),
+            },
+            None if legacy.is_none() => return Ok(ManagedCredential::Unwired),
+            None => None,
+        };
+        let base = match &legacy {
+            Some(legacy) => legacy.original.clone(),
+            None => read_optional(&self.config)?,
+        };
+        if validate_base(base.as_deref()).is_err() {
+            return Ok(ManagedCredential::Drifted);
+        }
+        Ok(ManagedCredential::Owned(profile.map_or_else(
+            || LEGACY_TOKEN.into(),
+            |profile| profile.token,
+        )))
+    }
+
+    fn replace_managed_credential(&self, expected: &str, replacement: &str) -> io::Result<()> {
+        if replacement != LEGACY_TOKEN && !crate::is_registered_credential(replacement) {
+            return Err(profile_conflict());
+        }
+        if !matches!(self.managed_credential()?, crate::ManagedCredential::Owned(value)
+            if value == expected || value == replacement)
+        {
+            return Err(profile_conflict());
+        }
+        if self.legacy()?.is_some() {
+            // Restore an old default-config block before putting the grant in
+            // the separate profile. apply() retains its original stash on error.
+            self.apply()?;
+        }
+        let path = self.profile_path();
+        let current = read_regular(&path)?.ok_or_else(profile_conflict)?;
+        let mut profile = Profile::owned(&current).ok_or_else(profile_conflict)?;
+        if profile.token != expected && profile.token != replacement {
+            return Err(profile_conflict());
+        }
+        profile.port = self.port;
+        profile.token = replacement.into();
+        write_profile(&path, Some(&current), &profile.text())
+    }
+
     fn id(&self) -> &'static str {
         "codex"
     }
@@ -500,11 +577,17 @@ fn parse_port(url: &str) -> Option<u16> {
 }
 
 fn profile_conflict() -> io::Error {
-    io::Error::other("Codex 已有同名配置或受管 profile 已被修改")
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "Codex 已有同名配置或受管 profile 已被修改",
+    )
 }
 
 fn legacy_conflict() -> io::Error {
-    io::Error::other("无法确认旧版 Codex 接线与首次备份，请检查 config.toml")
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "无法确认旧版 Codex 接线与首次备份，请检查 config.toml",
+    )
 }
 
 fn legacy_text(original: &str, port: u16) -> String {
@@ -573,6 +656,7 @@ wire_api = \"responses\"\nsupports_websockets = false\n";
 
         let advanced = Profile {
             port: 3427,
+            token: LEGACY_TOKEN.into(),
             fields: CodexConfigFields {
                 model: "gpt-6.1-sol".into(),
                 model_reasoning_effort: Some("high".into()),
@@ -659,5 +743,62 @@ wire_api = \"responses\"\nsupports_websockets = false\n";
         assert!(codex.apply().is_err());
         assert_eq!(fs::read_to_string(&codex.config).unwrap(), custom);
         assert!(!codex.profile_path().exists());
+    }
+
+    #[test]
+    fn migrating_a_legacy_block_preserves_default_config_and_grant_during_edits() {
+        let (mut codex, original) = fixture("migrate-token");
+        fs::write(&codex.config, legacy_text(&original, 1111)).unwrap();
+        fs::write(codex.legacy_path(), format!("{original}\n---mtime---\n8")).unwrap();
+        assert!(
+            matches!(codex.managed_credential().unwrap(), crate::ManagedCredential::Owned(t) if t == LEGACY_TOKEN)
+        );
+
+        let key = format!("abk1_{}", "a".repeat(64));
+        codex
+            .replace_managed_credential(LEGACY_TOKEN, &key)
+            .unwrap();
+        codex.port = 4473;
+        assert!(!codex.wired());
+        codex
+            .replace_managed_credential(LEGACY_TOKEN, &key)
+            .unwrap();
+        assert!(codex.wired());
+        assert!(!codex.legacy_path().exists());
+        assert_eq!(fs::read_to_string(&codex.config).unwrap(), original);
+        codex.port = 13543;
+        codex.repair_port().unwrap();
+        codex.apply().unwrap();
+        codex.set_model("important-model").unwrap();
+        let text = codex.profile_text().unwrap().unwrap();
+        let fields = CodexConfigFields::with_model("updated-model");
+        codex
+            .update_fields(&crate::content_revision(Some(&text)), fields)
+            .unwrap();
+        assert!(codex.wired());
+        assert!(
+            matches!(codex.managed_credential().unwrap(), crate::ManagedCredential::Owned(t) if t == key)
+        );
+
+        let target = codex.profile_path();
+        let current = fs::read_to_string(&target).unwrap();
+        let (_, safe_preview) = Codex::inspect_profile(&current).unwrap();
+        assert!(!safe_preview.contains(&key));
+        assert!(!safe_preview.contains(&crate::credential_digest(&key)));
+        let foreign = format!("abk1_{}", "b".repeat(64));
+        fs::write(&target, current.replace(&key, &foreign)).unwrap();
+        assert!(matches!(
+            codex.managed_credential().unwrap(),
+            crate::ManagedCredential::Drifted
+        ));
+        assert!(codex.replace_managed_credential(&key, &foreign).is_err());
+        assert!(codex.disconnect_preview().unwrap().blocked);
+        fs::write(&target, current).unwrap();
+        codex.disconnect().unwrap();
+        assert!(matches!(
+            codex.managed_credential().unwrap(),
+            crate::ManagedCredential::Unwired
+        ));
+        assert_eq!(fs::read_to_string(&codex.config).unwrap(), original);
     }
 }

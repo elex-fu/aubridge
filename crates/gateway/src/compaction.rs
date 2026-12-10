@@ -45,7 +45,7 @@ pub(crate) async fn route(
     headers: HeaderMap,
     body: String,
 ) -> Response<Body> {
-    if !state.is_valid_key(crate::security::caller_key(&headers).as_deref()) {
+    if crate::diagnostics::agent(&headers).is_none() {
         return error(StatusCode::UNAUTHORIZED, "Missing or invalid gateway key");
     }
     if !state.is_serving() {

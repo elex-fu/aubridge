@@ -145,6 +145,14 @@ fn write_claude(
     restore_masked(&mut next, &current)?;
     restore_masked_headers(&mut next, &current)?;
     validate_claude(&next)?;
+    let key = next
+        .pointer("/env/ANTHROPIC_AUTH_TOKEN")
+        .and_then(Value::as_str);
+    if key.is_some_and(crate::is_registered_credential)
+        && next.pointer("/env/ANTHROPIC_BASE_URL") != current.pointer("/env/ANTHROPIC_BASE_URL")
+    {
+        return Err("更换 Claude Code 地址前，请先断开应用接线或移除应用专属凭据".into());
+    }
     crate::atomic_write_json(path, &next).map_err(io_error)?;
     read_claude(paths, port)
 }
@@ -152,9 +160,12 @@ fn write_claude(
 fn read_codex(paths: &AgentsPaths, port: u16) -> Result<AgentConfigView, String> {
     let codex = Codex::new(paths.codex_config.clone(), paths.state_dir.clone(), port);
     let text = codex.profile_text().map_err(io_error)?;
-    let config = match codex.profile_fields().map_err(io_error)? {
-        Some(fields) => serde_json::to_value(fields).map_err(|error| error.to_string())?,
-        None => Value::Null,
+    let (config, display) = match text.as_deref().and_then(Codex::inspect_profile) {
+        Some((fields, display)) => (
+            serde_json::to_value(fields).map_err(|error| error.to_string())?,
+            Some(display),
+        ),
+        None => (Value::Null, None),
     };
     Ok(AgentConfigView {
         id: "codex",
@@ -170,8 +181,8 @@ fn read_codex(paths: &AgentsPaths, port: u16) -> Result<AgentConfigView, String>
         revision: content_revision(text.as_deref()),
         config,
         roles: None,
-        text,
-        secrets_masked: false,
+        text: display,
+        secrets_masked: true,
         test: test_command("codex").expect("codex test info"),
     })
 }
@@ -526,6 +537,26 @@ mod tests {
             .to_string(),
         );
         assert!(bad_headers.unwrap_err().contains("冒号"));
+    }
+
+    #[test]
+    fn edited_claude_endpoint_cannot_receive_the_masked_application_credential() {
+        let paths = paths("claude-grant");
+        let token = format!("abk1_{}", "51".repeat(32));
+        let original = json!({"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:3427","ANTHROPIC_AUTH_TOKEN":token}});
+        write_json(&paths.claude_settings, &original);
+        let view = read_config(&paths, 3427, "claude-code").unwrap();
+        assert!(!serde_json::to_string(&view).unwrap().contains(&token));
+        let mut draft = view.config;
+        draft["env"]["ANTHROPIC_BASE_URL"] = json!("https://other.example");
+        assert!(write_config(
+            &paths,
+            3427,
+            "claude-code",
+            &json!({"revision":view.revision,"config":draft}).to_string()
+        )
+        .is_err());
+        assert_eq!(crate::read_json(&paths.claude_settings).unwrap(), original);
     }
 
     #[test]

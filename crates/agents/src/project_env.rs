@@ -825,6 +825,26 @@ mod tests {
         assert!(!receipt_path(&f.paths, &f.project).exists());
     }
     #[test]
+    fn registered_user_key_cannot_enter_project_dotenv_even_via_an_old_preview() {
+        use crate::AgentWiring;
+        let original = b"UNRELATED=value\n";
+        let f = fixture(original);
+        let pending = preview_add(&f.paths, &f.project, &f.target).unwrap();
+        let gemini = crate::gemini::GeminiCli::new(
+            f.paths.gemini_settings.clone(),
+            f.paths.gemini_env.clone(),
+            f.paths.state_dir.clone(),
+            3427,
+        );
+        gemini
+            .replace_managed_credential("aubridge-gemini", &format!("abk1_{}", "3".repeat(64)))
+            .unwrap();
+        assert!(apply(&f.paths, &pending).is_err());
+        assert!(preview_add(&f.paths, &f.project, &f.target).is_err());
+        assert_eq!(std::fs::read(&f.target).unwrap(), original);
+        assert!(!receipt_path(&f.paths, &f.project).exists());
+    }
+    #[test]
     fn undo_survives_disconnect_and_port_change_and_preserves_unrelated_append() {
         let original = b"UNRELATED=before\n";
         let f = fixture(original);

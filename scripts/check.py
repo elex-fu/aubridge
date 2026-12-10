@@ -22,7 +22,15 @@ def main():
     for command in commands:
         print("+ " + " ".join(command), flush=True)
         prefix = ["rtk", "proxy"] if shutil.which("rtk") else []
-        subprocess.run(prefix + command, cwd=root, check=True)
+        env = os.environ.copy()
+        if command[:2] == ["cargo", "test"]:
+            # Rust integration tests bind their HTTP fixtures to loopback. Preserve
+            # the developer's other proxy exclusions, including lowercase entries.
+            exclusions = [host.strip() for key in ("NO_PROXY", "no_proxy")
+                          for host in env.get(key, "").split(",") if host.strip()]
+            bypass = ",".join(dict.fromkeys([*exclusions, "localhost", "127.0.0.1", "::1"]))
+            env.update(NO_PROXY=bypass, no_proxy=bypass)
+        subprocess.run(prefix + command, cwd=root, check=True, env=env)
 
 
 if __name__ == "__main__":

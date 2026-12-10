@@ -5,6 +5,15 @@ use serde::{Deserialize, Serialize};
 
 use super::GatewayState;
 
+pub(crate) const CLIENT_FREE_ONLY: &str = "cost-client-free-only";
+pub(crate) const COST_BLOCKS: [&str; 5] = [
+    "cost-policy-invalid",
+    "cost-intent-required",
+    CLIENT_FREE_ONLY,
+    "cost-unconfirmed-free",
+    "cost-subscription-not-authorized",
+];
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct UsagePolicy {
@@ -14,7 +23,36 @@ pub(crate) struct UsagePolicy {
     pub subscription_authorizations: Vec<SubscriptionAuthorization>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CostAccess<'a> {
+    Legacy,
+    UnissuedApplication,
+    Application(&'a str),
+}
+
+impl<'a> CostAccess<'a> {
+    pub(crate) fn from_headers(headers: &'a axum::http::HeaderMap) -> Self {
+        crate::diagnostics::client_id(headers).map_or(Self::Legacy, Self::Application)
+    }
+}
+
+pub(crate) struct EffectiveCostPolicy {
+    global: UsagePolicy,
+    free_only: bool,
+    pub(crate) issue: Option<&'static str>,
+}
+
 impl UsagePolicy {
+    pub(crate) fn settings_issue(&self, registered: bool) -> Option<&'static str> {
+        if self.configuration_issue.is_some() {
+            Some("cost-policy-invalid")
+        } else if registered && self.cost_intent.is_none() {
+            Some("cost-intent-required")
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn invalid() -> Self {
         Self {
             configuration_issue: Some("invalid-settings".into()),
@@ -80,6 +118,9 @@ impl GatewayState {
     }
 
     pub(crate) fn confirmed_free(&self, manifest: &Manifest, model: &str, now: u64) -> bool {
+        if crate::zhipu_price::applies(manifest) {
+            return model == crate::zhipu_price::MODEL && self.zhipu_price.view(now).verified;
+        }
         let Some(catalog) = &self.openrouter_catalog else {
             return false;
         };
@@ -90,14 +131,28 @@ impl GatewayState {
         {
             return false;
         }
-        let view = catalog.view(now);
-        view.issue.is_none()
-            && !view.stale
-            && view.fetched_at.is_some_and(|at| at <= now)
-            && view
-                .models
-                .iter()
-                .any(|row| row.id == model && row.pricing_verified)
+        catalog.confirms_price(model, now)
+    }
+
+    pub(crate) fn effective_cost_policy(&self, access: CostAccess<'_>) -> EffectiveCostPolicy {
+        let Ok(global) = self.usage_policy.read() else {
+            return EffectiveCostPolicy {
+                global: UsagePolicy::invalid(),
+                free_only: false,
+                issue: Some("cost-policy-invalid"),
+            };
+        };
+        let scope = match access {
+            CostAccess::Application(id) => self.client_free_only(id, false),
+            _ => Some(false),
+        };
+        EffectiveCostPolicy {
+            issue: global
+                .settings_issue(!matches!(access, CostAccess::Legacy))
+                .or_else(|| scope.is_none().then_some("cost-policy-invalid")),
+            free_only: scope.unwrap_or(false),
+            global: global.clone(),
+        }
     }
 
     pub(crate) fn cost_block(
@@ -105,18 +160,32 @@ impl GatewayState {
         manifest: &Manifest,
         model: &str,
         now: u64,
+        access: CostAccess<'_>,
     ) -> Option<&'static str> {
-        let policy = self.cost_policy();
-        if policy.configuration_issue.is_some() {
-            return Some("cost-policy-invalid");
+        self.cost_block_for(&self.effective_cost_policy(access), manifest, model, now)
+    }
+
+    pub(crate) fn cost_block_for(
+        &self,
+        policy: &EffectiveCostPolicy,
+        manifest: &Manifest,
+        model: &str,
+        now: u64,
+    ) -> Option<&'static str> {
+        if let Some(issue) = policy.issue {
+            return Some(issue);
         }
-        let intent = policy.cost_intent?;
+        let intent = policy.global.cost_intent?;
         if self.confirmed_free(manifest, model, now) {
             return None;
+        }
+        if policy.free_only {
+            return Some(CLIENT_FREE_ONLY);
         }
         if intent == CostIntent::FreeThenSubscription
             && self.subscription_transport(manifest)
             && policy
+                .global
                 .subscription_authorizations
                 .iter()
                 .any(|authorization| {
@@ -166,6 +235,30 @@ mod tests {
     }
 
     #[test]
+    fn free_only_application_allows_fresh_price_proof_and_refuses_missing_proof() {
+        let mut db = ledger::Ledger::open_personal(":memory:").unwrap();
+        db.create_client("free", "Notebook", &"a".repeat(64), 1)
+            .unwrap();
+        db.set_client_cost_scope("free", 1, true).unwrap();
+        let state = state(OPENROUTER_MODELS, 100, true).with_ledger(db);
+        state.usage_policy.write().unwrap().cost_intent = Some(CostIntent::FreeThenSubscription);
+        let access = CostAccess::Application("free");
+        let manifest = manifest("https://openrouter.ai/api/v1");
+        assert!(state
+            .cost_block(&manifest, "owner/model:free", 100, access)
+            .is_none());
+        assert_eq!(
+            state.cost_block(&manifest, "another/model:free", 100, access),
+            Some(CLIENT_FREE_ONLY)
+        );
+        state.usage_policy.write().unwrap().cost_intent = None;
+        assert_eq!(
+            state.cost_block(&manifest, "owner/model:free", 100, access),
+            Some("cost-intent-required")
+        );
+    }
+
+    #[test]
     fn only_current_official_complete_pricing_proof_confirms_free() {
         let manifest = manifest("https://openrouter.ai/api/v1");
         for (endpoint, at, proof, expected) in [
@@ -203,9 +296,13 @@ mod tests {
                 connection_identity: connection_identity(&manifest),
             }],
         };
-        assert!(state.cost_block(&manifest, "m", 100).is_none());
+        assert!(state
+            .cost_block(&manifest, "m", 100, CostAccess::Legacy)
+            .is_none());
         manifest.provider.base = "https://api.openai.com/v1".into();
-        assert!(state.cost_block(&manifest, "m", 100).is_some());
+        assert!(state
+            .cost_block(&manifest, "m", 100, CostAccess::Legacy)
+            .is_some());
         manifest.provider.base = crate::chatgpt::ChatGptChannel::RESPONSES_BASE.into();
         state
             .usage_policy
@@ -213,7 +310,9 @@ mod tests {
             .unwrap()
             .subscription_authorizations
             .clear();
-        assert!(state.cost_block(&manifest, "m", 100).is_some());
+        assert!(state
+            .cost_block(&manifest, "m", 100, CostAccess::Legacy)
+            .is_some());
     }
     #[test]
     fn kimi_membership_transport_requires_exact_connection_and_authorization() {
@@ -230,15 +329,21 @@ mod tests {
                 basis: credentials::usage_policy::SubscriptionBasis::UserDeclared,
             }],
         };
-        assert!(state.cost_block(&manifest, "kimi-k3", 100).is_none());
+        assert!(state
+            .cost_block(&manifest, "kimi-k3", 100, CostAccess::Legacy)
+            .is_none());
         manifest.provider.base = "https://api.moonshot.cn/v1".into();
         assert!(!state.subscription_transport(&manifest));
-        assert!(state.cost_block(&manifest, "kimi-k3", 100).is_some());
+        assert!(state
+            .cost_block(&manifest, "kimi-k3", 100, CostAccess::Legacy)
+            .is_some());
         manifest.provider.base = "https://api.kimi.com/coding/v1".into();
         manifest.provider.protocol = WireProtocol::Chat;
         assert!(!state.subscription_transport(&manifest));
         manifest.provider.protocol = WireProtocol::Anthropic;
         state.usage_policy.write().unwrap().cost_intent = Some(CostIntent::ConfirmedFreeOnly);
-        assert!(state.cost_block(&manifest, "kimi-k3", 100).is_some());
+        assert!(state
+            .cost_block(&manifest, "kimi-k3", 100, CostAccess::Legacy)
+            .is_some());
     }
 }

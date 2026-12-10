@@ -66,8 +66,8 @@ pub fn zhipu() -> Manifest {
     manifest(serde_json::json!({
         "id": "zhipu",
         "version": "1",
-        "provider": { "base": "https://open.bigmodel.cn/api/paas/v4", "auth": "api-key" },
-        "free_models": ["glm-4.5-flash", "glm-4.6v-flash"],
+        "provider": { "base": "https://open.bigmodel.cn/api/paas/v4", "auth": "bearer" },
+        "free_models": ["glm-4.7-flash", "glm-4.6v-flash"],
         "quota": { "source": "inferred", "rest_hint": "daily-utc" },
         "permissions": { "net": ["open.bigmodel.cn"], "store_key": true }
     }))
@@ -211,7 +211,7 @@ mod tests {
     #[test]
     fn initial_state_carries_models() {
         let s = initial_state(&zhipu(), ProviderKind::FreeTier);
-        assert!(s.supplies("glm-4.5-flash"));
+        assert!(s.supplies("glm-4.7-flash"));
         assert!(!s.supplies("other"));
     }
 }

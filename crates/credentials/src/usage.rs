@@ -9,15 +9,87 @@
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::sync::RwLock;
 
-/// OpenRouter's key limit is a USD budget. Free-model request counts are
-/// separate and are learned from the provider's limit responses.
+/// OpenRouter reports a USD budget and may separately report free-model requests.
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
 pub struct OpenRouterKeyBudget {
     pub limit: Option<f64>,
     pub limit_remaining: Option<f64>,
     pub limit_reset: Option<String>,
     pub is_free_tier: Option<bool>,
+    #[serde(default, deserialize_with = "key_expiry")]
+    pub expires_at: Option<u64>,
+    #[serde(default, deserialize_with = "free_requests")]
+    pub free_model_daily_requests: Option<DailyFreeRequests>,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+pub struct DailyFreeRequests {
+    pub limit: u64,
+    pub remaining: u64,
+}
+
+fn free_requests<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<DailyFreeRequests>, D::Error> {
+    let field = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(field
+        .and_then(|value| serde_json::from_value::<DailyFreeRequests>(value).ok())
+        .filter(|requests| requests.remaining <= requests.limit && requests.limit < (1 << 53)))
+}
+
+fn key_expiry<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    let field = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(field
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .filter(|s| s.len() <= 40)
+        .and_then(expiry_timestamp))
+}
+
+fn expiry_timestamp(value: &str) -> Option<u64> {
+    if value.ends_with('Z') {
+        return crate::planquota::parse_rfc3339(value);
+    }
+    let split = value.len().checked_sub(6)?;
+    let (date, zone) = (value.get(..split)?, value.get(split..)?.as_bytes());
+    if !matches!(zone[0], b'+' | b'-') || zone[3] != b':' {
+        return None;
+    }
+    let pair = |a: u8, b: u8| {
+        (a.is_ascii_digit() && b.is_ascii_digit()).then(|| i64::from((a - b'0') * 10 + b - b'0'))
+    };
+    let (hour, minute) = (pair(zone[1], zone[2])?, pair(zone[4], zone[5])?);
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    let offset = (hour * 3600 + minute * 60) * if zone[0] == b'+' { 1 } else { -1 };
+    crate::planquota::parse_rfc3339(&format!("{date}Z"))?.checked_add_signed(-offset)
+}
+
+#[cfg(test)]
+#[test]
+fn key_expiry_is_optional_and_only_a_valid_vendor_timestamp_is_exposed() {
+    for (value, expected) in [
+        (serde_json::json!("2026-09-30T05:24:18Z"), Some(1790745858)),
+        (
+            serde_json::json!("2026-09-30T13:24:18.233+08:00"),
+            Some(1790745858),
+        ),
+        (
+            serde_json::json!("2026-09-30T00:24:18-05:00"),
+            Some(1790745858),
+        ),
+        (serde_json::json!("2026-09-30T05:24:18+26:00"), None),
+        (serde_json::json!("2026-02-31T00:00:00Z"), None),
+        (serde_json::json!("unknown"), None),
+        (serde_json::Value::Null, None),
+    ] {
+        let budget: OpenRouterKeyBudget =
+            serde_json::from_value(serde_json::json!({"expires_at":value})).unwrap();
+        assert_eq!(budget.expires_at, expected);
+    }
 }
 
 #[derive(Deserialize)]
@@ -27,15 +99,26 @@ struct OpenRouterKeyResponse {
 
 struct CachedBudget {
     key_hash: [u8; 32],
-    expires: tokio::time::Instant,
-    budget: Option<OpenRouterKeyBudget>,
+    next_read: tokio::time::Instant,
+    status: OpenRouterKeyStatus,
 }
 
-const NEGATIVE_TTL_SECS: u64 = 60;
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct OpenRouterKeyStatus {
+    pub budget: Option<OpenRouterKeyBudget>,
+    pub checked_at: u64,
+    pub observed_at: Option<u64>,
+    pub issue: Option<manifest::quota::QuotaIssue>,
+    pub stale: bool,
+}
+
+const KEY_BUDGET_TTL: u64 = 900;
+const KEY_ERROR_TTL: u64 = 60;
 
 pub struct OpenRouterKeyFetcher {
     endpoint: String,
-    cache: tokio::sync::Mutex<Option<CachedBudget>>,
+    cache: RwLock<Option<CachedBudget>>,
+    refresh: tokio::sync::Mutex<()>,
 }
 
 impl OpenRouterKeyFetcher {
@@ -44,44 +127,80 @@ impl OpenRouterKeyFetcher {
     pub fn new(endpoint: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into(),
-            cache: tokio::sync::Mutex::new(None),
+            cache: RwLock::new(None),
+            refresh: tokio::sync::Mutex::new(()),
         }
     }
 
-    pub async fn fetch(&self, client: &reqwest::Client, key: &str) -> Option<OpenRouterKeyBudget> {
+    pub fn status(&self, key: &str, now: u64) -> Option<OpenRouterKeyStatus> {
         let key_hash: [u8; 32] = Sha256::digest(key.as_bytes()).into();
-        let mut cache = self.cache.lock().await;
-        if let Some(entry) = cache.as_ref().filter(|entry| {
-            entry.key_hash == key_hash && tokio::time::Instant::now() < entry.expires
+        let cache = self.cache.read().ok()?;
+        let entry = cache.as_ref().filter(|entry| entry.key_hash == key_hash)?;
+        let mut status = entry.status.clone();
+        status.stale = status.issue.is_some()
+            || status
+                .observed_at
+                .is_none_or(|at| at > now || now - at >= KEY_BUDGET_TTL);
+        Some(status)
+    }
+
+    pub async fn sample(&self, client: &reqwest::Client, key: &str) {
+        let _reading = self.refresh.lock().await;
+        let key_hash: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+        if self.cache.read().ok().is_some_and(|cache| {
+            cache.as_ref().is_some_and(|entry| {
+                entry.key_hash == key_hash && tokio::time::Instant::now() < entry.next_read
+            })
         }) {
-            return entry.budget.clone();
+            return;
         }
-        let budget = self.fetch_once(client, key).await;
-        let ttl = Duration::from_secs(if budget.is_some() {
-            900
+        let result = self.fetch_once(client, key).await;
+        let checked_at = crate::quota::observation_stamp().at;
+        let ttl = if result.is_ok() {
+            KEY_BUDGET_TTL
         } else {
-            NEGATIVE_TTL_SECS
-        });
+            KEY_ERROR_TTL
+        };
+        let Ok(mut cache) = self.cache.write() else {
+            return;
+        };
+        let (budget, observed_at, issue) = match result {
+            Ok(budget) => (Some(budget), Some(checked_at), None),
+            Err(issue) => {
+                let last = cache.as_ref().filter(|entry| entry.key_hash == key_hash);
+                (
+                    last.and_then(|entry| entry.status.budget.clone()),
+                    last.and_then(|entry| entry.status.observed_at),
+                    Some(issue),
+                )
+            }
+        };
         *cache = Some(CachedBudget {
             key_hash,
-            expires: tokio::time::Instant::now() + ttl,
-            budget: budget.clone(),
+            next_read: tokio::time::Instant::now() + Duration::from_secs(ttl),
+            status: OpenRouterKeyStatus {
+                budget,
+                checked_at,
+                observed_at,
+                issue,
+                stale: false,
+            },
         });
-        budget
     }
 
-    async fn fetch_once(&self, client: &reqwest::Client, key: &str) -> Option<OpenRouterKeyBudget> {
-        let response = client
-            .get(&self.endpoint)
-            .bearer_auth(key)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        Some(response.json::<OpenRouterKeyResponse>().await.ok()?.data)
+    async fn fetch_once(
+        &self,
+        client: &reqwest::Client,
+        key: &str,
+    ) -> Result<OpenRouterKeyBudget, QuotaIssue> {
+        let body = crate::quota::response_text_with_timeout(
+            client.get(&self.endpoint).bearer_auth(key),
+            Duration::from_secs(5),
+        )
+        .await?;
+        serde_json::from_str::<OpenRouterKeyResponse>(&body)
+            .map(|response| response.data)
+            .map_err(|_| QuotaIssue::InvalidResponse)
     }
 }
 
@@ -332,6 +451,91 @@ impl WhamFetcher {
 #[cfg(test)]
 mod fetch_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn key_status_retains_only_the_same_keys_last_success() {
+        use axum::{
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+        };
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let failing = Arc::new(AtomicBool::new(false));
+        let app = axum::Router::new().route(
+            "/key",
+            axum::routing::get({
+                let failing = failing.clone();
+                move |headers: HeaderMap| {
+                    let failing = failing.clone();
+                    async move {
+                        let key = headers["authorization"].to_str().unwrap();
+                        if key == "Bearer other" {
+                            return axum::Json(serde_json::json!({"data": {
+                                "limit": null, "expires_at": null,
+                                "free_model_daily_requests": {"limit": 3, "remaining": 4}
+                            }})).into_response();
+                        }
+                        if failing.load(Ordering::SeqCst) {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        axum::Json(serde_json::json!({"data": {
+                            "limit": 20, "limit_remaining": 7.25, "expires_at": "2027-01-01T00:00:00Z",
+                            "free_model_daily_requests": {"limit": 50, "remaining": 38, "used": 12}
+                        }})).into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let reader = OpenRouterKeyFetcher::new(format!("http://{address}/key"));
+        assert!(reader.status("first", 0).is_none());
+        reader.sample(&client, "first").await;
+        let first = reader
+            .status("first", crate::quota::observation_stamp().at)
+            .unwrap();
+        let budget = first.budget.as_ref().unwrap();
+        assert_eq!(budget.limit_remaining, Some(7.25));
+        assert_eq!(
+            budget.free_model_daily_requests.as_ref().unwrap().remaining,
+            38
+        );
+        assert!(!first.stale);
+        assert!(reader.status("other", first.checked_at).is_none());
+        assert!(
+            reader
+                .status("first", first.checked_at + KEY_BUDGET_TTL)
+                .unwrap()
+                .stale
+        );
+
+        failing.store(true, Ordering::SeqCst);
+        reader.cache.write().unwrap().as_mut().unwrap().next_read = tokio::time::Instant::now();
+        reader.sample(&client, "first").await;
+        let failed = reader
+            .status("first", crate::quota::observation_stamp().at)
+            .unwrap();
+        assert_eq!(failed.issue, Some(QuotaIssue::Upstream));
+        assert_eq!(failed.observed_at, first.observed_at);
+        assert_eq!(failed.budget.unwrap().expires_at, budget.expires_at);
+        assert!(failed.stale);
+
+        reader.sample(&client, "other").await;
+        let new = reader
+            .status("other", crate::quota::observation_stamp().at)
+            .unwrap();
+        let new_budget = new.budget.unwrap();
+        assert!(!new.stale);
+        assert!(new_budget.expires_at.is_none());
+        assert!(new_budget.free_model_daily_requests.is_none());
+        assert!(reader.status("first", new.checked_at).is_none());
+        server.abort();
+    }
 
     #[tokio::test]
     async fn fetches_and_caches_from_test_server() {

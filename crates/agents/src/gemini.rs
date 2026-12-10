@@ -1,7 +1,7 @@
 //! Reversible Gemini CLI settings and dotenv wiring (decision 50).
 use crate::{
-    atomic_write, atomic_write_json, AgentWiring, DisconnectChange, DisconnectPreview, Drift,
-    RestoreAction,
+    atomic_write, atomic_write_json, credential_digest, is_registered_credential, AgentWiring,
+    DisconnectChange, DisconnectPreview, Drift, ManagedCredential, RestoreAction,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -12,6 +12,12 @@ const AUTO: &str = "aubridge";
 const TOKEN: &str = "aubridge-gemini";
 const AUTH: &str = "gemini-api-key";
 const ENV_KEYS: [&str; 2] = ["GOOGLE_GEMINI_BASE_URL", "GEMINI_API_KEY"];
+fn gateway_env(port: u16, credential: &str) -> [Vec<String>; 2] {
+    [
+        vec![format!("{}=http://127.0.0.1:{port}\n", ENV_KEYS[0])],
+        vec![format!("{}={credential}\n", ENV_KEYS[1])],
+    ]
+}
 const PATHS: [&[&str]; 2] = [&["security", "auth", "selectedType"], &["model", "name"]];
 
 const AUTO_ALIAS_PATH: &[&str] = &["modelConfigs", "customAliases", "aubridge"];
@@ -43,6 +49,16 @@ struct Snapshot {
     #[serde(default)]
     alias: Option<Value>,
 }
+impl Snapshot {
+    // The actual dotenv bytes stay in the CLI's user configuration. The stash
+    // only needs to establish ownership of our generated credential line.
+    fn seal(mut self) -> Self {
+        if env_value(&self.env[1]).is_some_and(|value| is_registered_credential(&value)) {
+            self.env[1] = vec![credential_digest(&self.env[1].concat())];
+        }
+        self
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct AutoAlias {
     #[serde(default = "default_alias_name")]
@@ -60,6 +76,8 @@ struct Stash {
     managed: Snapshot,
     previous: Option<Snapshot>,
     pending: bool,
+    #[serde(default)]
+    pending_credential: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_alias: Option<AutoAlias>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,6 +144,13 @@ impl GeminiCli {
         let value: Value = serde_json::from_str(&text).map_err(io::Error::other)?;
         Ok(value.get("version").is_none().then_some(value))
     }
+    fn legacy_wiring_matches(&self, document: &Document) -> bool {
+        let current = document.snapshot();
+        current.settings[0] == AUTH
+            && current.env.iter().all(|lines| lines.len() == 1)
+            && env_value(&current.env[0]) == Some(format!("http://127.0.0.1:{}", self.port))
+            && env_value(&current.env[1]).as_deref() == Some(TOKEN)
+    }
     fn load(&self) -> io::Result<Option<Stash>> {
         crate::protect_wiring_backup(&self.state_dir, "gemini.stash.json")?;
         let mut saved: Option<Stash> = optional_text(&self.stash_path())?
@@ -166,6 +191,8 @@ impl GeminiCli {
     }
     fn accepts(saved: &Stash, current: &Snapshot, settings: &Value) -> io::Result<bool> {
         let original = Self::original(saved)?;
+        let proof = current.clone().seal();
+        let may_restore_original = saved.pending && !saved.pending_credential;
         Ok((0..2).all(|i| {
             let setting = &current.settings[i];
             let env = &current.env[i];
@@ -174,10 +201,13 @@ impl GeminiCli {
                     .previous
                     .as_ref()
                     .is_some_and(|p| setting == &p.settings[i])
-                || saved.pending && setting == &original.settings[i])
-                && (env == &saved.managed.env[i]
-                    || saved.previous.as_ref().is_some_and(|p| env == &p.env[i])
-                    || saved.pending && env == &original.env[i])
+                || may_restore_original && setting == &original.settings[i])
+                && (proof.env[i] == saved.managed.env[i]
+                    || saved
+                        .previous
+                        .as_ref()
+                        .is_some_and(|p| proof.env[i] == p.env[i])
+                    || may_restore_original && env == &original.env[i])
         }) && if saved.pending {
             Self::after_alias_state(saved, current, settings)
                 || current.settings[1] == saved.previous.as_ref().unwrap_or(&original).settings[1]
@@ -214,6 +244,30 @@ impl GeminiCli {
         }
         Ok(())
     }
+
+    fn owned_key(&self, saved: &Stash, doc: &Document) -> io::Result<Option<String>> {
+        let current = doc.snapshot();
+        let proof = current.clone().seal();
+        let matches_managed_env = proof.env == saved.managed.env
+            || saved.pending_credential
+                && saved.previous.as_ref().is_some_and(|s| proof.env == s.env);
+        let base = env_value(&current.env[0]).unwrap_or_default();
+        if saved.version != 2
+            || saved.pending && !saved.pending_credential
+            || self.validate_paths(saved).is_err()
+            || current.settings != saved.managed.settings
+            || current.settings[0] != AUTH
+            || !matches_managed_env
+            || !base
+                .strip_prefix("http://127.0.0.1:")
+                .is_some_and(|p| p.parse::<u16>().is_ok_and(|n| n != 0))
+            || !Self::accepts(saved, &current, &doc.settings)?
+            || current.env[1].len() != 1
+        {
+            return Ok(None);
+        }
+        Ok(env_value(&current.env[1]).filter(|key| key == TOKEN || is_registered_credential(key)))
+    }
     pub fn apply(&self) -> io::Result<()> {
         self.apply_model(None)
     }
@@ -225,6 +279,9 @@ impl GeminiCli {
             self.validate_paths(saved)?;
             if !Self::accepts(saved, &current, &document.settings)? {
                 return Err(io::Error::other("Gemini 受管字段已被修改，请先核对配置"));
+            }
+            if saved.pending_credential && current.clone().seal().env != saved.managed.env {
+                return Err(io::Error::other("Gemini 凭据迁移尚未完成，请重试迁移"));
             }
         }
         let model = model
@@ -275,12 +332,15 @@ impl GeminiCli {
         };
         set_path(&mut document.settings, PATHS[0], json!(AUTH));
         set_path(&mut document.settings, PATHS[1], json!(model));
+        let retained = existing
+            .as_ref()
+            .filter(|saved| current.clone().seal().env[1] == saved.managed.env[1])
+            .and_then(|_| env_value(&current.env[1]))
+            .filter(|value| is_registered_credential(value));
+        let token = retained.as_deref().unwrap_or(TOKEN);
         let next_env = merge_env(
             document.env_text.as_deref().unwrap_or(""),
-            &[
-                vec![format!("{}=http://127.0.0.1:{}\n", ENV_KEYS[0], self.port)],
-                vec![format!("{}={TOKEN}\n", ENV_KEYS[1])],
-            ],
+            &gateway_env(self.port, token),
         );
         let managed = Snapshot {
             settings: PATHS.map(|p| get_json(&document.settings, p)),
@@ -296,15 +356,17 @@ impl GeminiCli {
             managed: current.clone(),
             previous: None,
             pending: true,
+            pending_credential: false,
             auto_alias: None,
             selected_alias: None,
             previous_alias: None,
         });
         saved.selected_alias = selected_alias;
         saved.previous_alias = previous_alias;
-        saved.previous = Some(current);
-        saved.managed = managed;
+        saved.previous = Some(current.seal());
+        saved.managed = managed.seal();
         saved.pending = true;
+        saved.pending_credential = false;
         atomic_write_json(&self.stash_path(), &serde_json::to_value(&saved)?)?;
         atomic_write_json(&self.settings, &document.settings)?;
         atomic_write(&self.env_file, next_env.as_bytes())?;
@@ -337,7 +399,8 @@ impl GeminiCli {
             && current.settings[0] == AUTH
             && current.settings[1].as_str().is_some_and(|s| !s.is_empty())
             && env_value(&current.env[0]) == Some(format!("http://127.0.0.1:{}", self.port))
-            && env_value(&current.env[1]).as_deref() == Some(TOKEN)
+            && env_value(&current.env[1])
+                .is_some_and(|value| value == TOKEN || is_registered_credential(&value))
     }
     pub fn drift(&self) -> Drift {
         match self.load() {
@@ -369,10 +432,6 @@ impl GeminiCli {
     pub fn disconnect_preview(&self) -> io::Result<DisconnectPreview> {
         if let Some(saved) = self.legacy()? {
             let document = Document::read(&self.settings, &self.env_file)?;
-            let current = document.snapshot();
-            let blocked = current.settings[0] != AUTH
-                || env_value(&current.env[0]) != Some(format!("http://127.0.0.1:{}", self.port))
-                || env_value(&current.env[1]).as_deref() != Some(TOKEN);
             return Ok(DisconnectPreview {
                 changes: ["selectedType", ENV_KEYS[0], ENV_KEYS[1]]
                     .iter()
@@ -385,7 +444,7 @@ impl GeminiCli {
                         },
                     })
                     .collect(),
-                blocked,
+                blocked: !self.legacy_wiring_matches(&document),
             });
         }
         let Some(saved) = self.load()? else {
@@ -445,6 +504,9 @@ impl GeminiCli {
         }
         if let Some(saved) = self.legacy()? {
             let mut document = Document::read(&self.settings, &self.env_file)?;
+            if !self.legacy_wiring_matches(&document) {
+                return Err(io::Error::other("Gemini 配置已变化，请重新预览"));
+            }
             match saved.get("selectedType").filter(|v| !v.is_null()) {
                 Some(value) => set_path(&mut document.settings, PATHS[0], value.clone()),
                 None => del_path(&mut document.settings, PATHS[0]),
@@ -476,9 +538,11 @@ impl GeminiCli {
         // Before/after alias states remain recoverable if either file write is interrupted.
         saved.selected_alias = current_owner.clone();
         saved.previous_alias = None;
-        saved.managed = current;
-        saved.previous = Some(original.clone());
+        let applied_original = merge_env(saved.original_env.as_deref().unwrap_or(""), &current.env);
+        saved.managed = current.seal();
+        saved.previous = Some(original.clone().seal());
         saved.pending = true;
+        saved.pending_credential = false;
         atomic_write_json(&self.stash_path(), &serde_json::to_value(&saved)?)?;
         let original_json = saved
             .original_settings
@@ -513,8 +577,6 @@ impl GeminiCli {
         }
         let env = merge_env(document.env_text.as_deref().unwrap_or(""), &original.env);
         // Restore exact original ordering and final-newline bytes if the only edits were ours.
-        let original_text = saved.original_env.as_deref().unwrap_or("");
-        let applied_original = merge_env(original_text, &saved.managed.env);
         if document.env_text.as_deref() == Some(applied_original.as_str())
             || document.env_text == saved.original_env
         {
@@ -526,6 +588,84 @@ impl GeminiCli {
     }
 }
 impl AgentWiring for GeminiCli {
+    fn managed_credential(&self) -> io::Result<ManagedCredential> {
+        if self.legacy()?.is_some() {
+            // Old field-only receipts identify no settings or dotenv path. Only
+            // the explicitly reviewed legacy disconnect can restore their fields.
+            return Ok(ManagedCredential::Drifted);
+        }
+        let Some(saved) = self.load()? else {
+            let env = optional_text(&self.env_file)?.unwrap_or_default();
+            let orphan = env_lines(&env, ENV_KEYS[1])
+                .iter()
+                .any(|line| env_value(std::slice::from_ref(line)).as_deref() == Some(TOKEN));
+            return Ok(if orphan {
+                ManagedCredential::Drifted
+            } else {
+                ManagedCredential::Unwired
+            });
+        };
+        let doc = Document::read(&self.settings, &self.env_file)?;
+        Ok(self
+            .owned_key(&saved, &doc)?
+            .map_or(ManagedCredential::Drifted, ManagedCredential::Owned))
+    }
+    fn replace_managed_credential(&self, expected: &str, replacement: &str) -> io::Result<()> {
+        let conflict = || io::Error::other("Gemini 受管接线已变化，请重新预览迁移");
+        if !is_registered_credential(replacement) {
+            return Err(io::Error::other("Gemini 缺少有效的登记凭据"));
+        }
+        let mut saved = self.load()?.ok_or_else(conflict)?;
+        let doc = Document::read(&self.settings, &self.env_file)?;
+        let key = self.owned_key(&saved, &doc)?.ok_or_else(conflict)?;
+        if key != expected && key != replacement {
+            return Err(conflict());
+        }
+        let current = doc.snapshot();
+        let env = gateway_env(self.port, replacement);
+        let desired = Snapshot {
+            env: env.clone(),
+            ..current.clone()
+        }
+        .seal();
+        if key != replacement
+            || current.env[0] != env[0]
+            || saved.pending_credential && saved.managed.env != desired.env
+        {
+            // Gemini reads both fields from the same dotenv. Publish the current
+            // endpoint and its credential in one rename when the port changed.
+            let next = merge_env(doc.env_text.as_deref().unwrap_or(""), &env);
+            saved.previous = Some(current.clone().seal());
+            saved.managed = desired;
+            saved.previous_alias = saved.selected_alias.clone();
+            saved.pending = true;
+            saved.pending_credential = true;
+            atomic_write_json(&self.stash_path(), &serde_json::to_value(&saved)?)?;
+            let latest = Document::read(&self.settings, &self.env_file)?;
+            if latest.env_text != doc.env_text
+                || self.owned_key(&saved, &latest)?.as_deref() != Some(key.as_str())
+            {
+                return Err(conflict());
+            }
+            atomic_write(&self.env_file, next.as_bytes())?;
+        }
+        if saved.pending_credential {
+            // A failed write leaves the old and intended values provable.
+            // Confirm the target on disk before releasing the previous proof.
+            let after = Document::read(&self.settings, &self.env_file)?;
+            if self.owned_key(&saved, &after)?.as_deref() != Some(replacement)
+                || after.snapshot().seal().env != saved.managed.env
+            {
+                return Err(conflict());
+            }
+            saved.pending = false;
+            saved.pending_credential = false;
+            saved.previous = None;
+            saved.previous_alias = None;
+            atomic_write_json(&self.stash_path(), &serde_json::to_value(saved)?)?;
+        }
+        Ok(())
+    }
     fn id(&self) -> &'static str {
         "gemini"
     }
@@ -714,6 +854,101 @@ mod tests {
         assert_eq!(v["theme"], "dark");
         assert_eq!(v["security"]["auth"]["selectedType"], "gemini-api-key");
     }
+    #[test]
+    fn migrating_owns_only_the_user_key_and_preserves_first_backup_across_port_change() {
+        let (settings, env, state) = tmp("key-migration");
+        let original_env = "# untouched\r\nGEMINI_API_KEY=original\r\nCUSTOM=1\r\n";
+        std::fs::write(&env, original_env).unwrap();
+        std::fs::write(&settings, r#"{"theme":"dark"}"#).unwrap();
+        let g = GeminiCli::new(settings.clone(), env.clone(), state.clone(), 3427);
+        g.apply().unwrap();
+        let issued = format!("abk1_{}", "a".repeat(64));
+        let before = std::fs::read(&settings).unwrap();
+        let upgraded = GeminiCli::new(settings.clone(), env.clone(), state.clone(), 3429);
+        assert!(
+            matches!(upgraded.managed_credential().unwrap(), ManagedCredential::Owned(k) if k == TOKEN)
+        );
+        upgraded.replace_managed_credential(TOKEN, &issued).unwrap();
+        assert!(upgraded.wired());
+        assert_eq!(test_read_env(&env)[ENV_KEYS[0]], "http://127.0.0.1:3429");
+        assert_eq!(before, std::fs::read(&settings).unwrap());
+        let restarted = GeminiCli::new(settings, env.clone(), state, 3428);
+        assert!(
+            matches!(restarted.managed_credential().unwrap(), ManagedCredential::Owned(k) if k == issued)
+        );
+        restarted
+            .replace_managed_credential(TOKEN, &issued)
+            .unwrap();
+        assert!(restarted.wired());
+        restarted.repair_port().unwrap();
+        restarted.set_model("chosen-model").unwrap();
+        assert!(restarted.wired());
+        assert_eq!(restarted.current_model().as_deref(), Some("chosen-model"));
+        assert!(
+            matches!(restarted.managed_credential().unwrap(), ManagedCredential::Owned(k) if k == issued)
+        );
+        assert!(!std::fs::read_to_string(restarted.stash_path())
+            .unwrap()
+            .contains(&issued));
+        let external = format!("abk1_{}", "b".repeat(64));
+        let contents = std::fs::read_to_string(&env).unwrap();
+        std::fs::write(&env, contents.replace(&issued, &external)).unwrap();
+        assert!(matches!(
+            restarted.managed_credential().unwrap(),
+            ManagedCredential::Drifted
+        ));
+        assert!(restarted
+            .replace_managed_credential(&issued, &external)
+            .is_err());
+        assert!(restarted.disconnect_preview().unwrap().blocked);
+        std::fs::write(&env, contents).unwrap();
+        restarted.disconnect().unwrap();
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), original_env);
+    }
+    #[test]
+    fn legacy_key_without_ownership_receipt_requires_review() {
+        let (settings, env, state) = tmp("orphan-key");
+        let g = GeminiCli::new(settings, env.clone(), state, 3427);
+        assert!(matches!(
+            g.managed_credential().unwrap(),
+            ManagedCredential::Unwired
+        ));
+        let orphan =
+            "GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:3427\nGEMINI_API_KEY=aubridge-gemini\n";
+        std::fs::write(&env, orphan).unwrap();
+        assert!(matches!(
+            g.managed_credential().unwrap(),
+            ManagedCredential::Drifted
+        ));
+        assert!(g
+            .replace_managed_credential(TOKEN, &format!("abk1_{}", "d".repeat(64)))
+            .is_err());
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), orphan);
+    }
+    #[test]
+    fn interrupted_credential_write_recovers_only_the_proven_before_or_after_value() {
+        let (settings, env, state) = tmp("key-migration-pending");
+        let g = GeminiCli::new(settings, env.clone(), state, 3427);
+        g.apply().unwrap();
+        let old = std::fs::read_to_string(&env).unwrap();
+        let before = g.load().unwrap().unwrap();
+        let issued = format!("abk1_{}", "c".repeat(64));
+        g.replace_managed_credential(TOKEN, &issued).unwrap();
+        let mut pending = g.load().unwrap().unwrap();
+        pending.pending = true;
+        pending.pending_credential = true;
+        pending.previous = Some(before.managed);
+        pending.previous_alias = before.selected_alias;
+        for at_new_value in [false, true] {
+            atomic_write_json(&g.stash_path(), &serde_json::to_value(&pending).unwrap()).unwrap();
+            if !at_new_value {
+                std::fs::write(&env, &old).unwrap();
+            }
+            g.replace_managed_credential(TOKEN, &issued).unwrap();
+            assert_eq!(test_read_env(&env)["GEMINI_API_KEY"], issued);
+            assert!(!g.load().unwrap().unwrap().pending);
+        }
+    }
 
     #[test]
     fn disconnect_restores_original() {
@@ -841,9 +1076,24 @@ mod tests {
             "GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:3427\nGEMINI_API_KEY=aubridge-gemini\n",
         )
         .unwrap();
-        GeminiCli::new(settings.clone(), env, state, 3427)
-            .disconnect()
-            .unwrap();
+        let g = GeminiCli::new(settings.clone(), env.clone(), state, 3427);
+        assert!(matches!(
+            g.managed_credential().unwrap(),
+            ManagedCredential::Drifted
+        ));
+        let preview = g.disconnect_preview().unwrap();
+        assert!(!preview.blocked);
+        let original = std::fs::read_to_string(&env).unwrap();
+        let external = original.replace("127.0.0.1:3427", "example.invalid");
+        std::fs::write(&env, &external).unwrap();
+        assert!(g.disconnect_reviewed(Some(&preview)).is_err());
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), external);
+        let duplicate = format!("GEMINI_API_KEY=user-key\n{original}");
+        std::fs::write(&env, &duplicate).unwrap();
+        assert!(g.disconnect_reviewed(Some(&preview)).is_err());
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), duplicate);
+        std::fs::write(&env, original).unwrap();
+        g.disconnect_reviewed(Some(&preview)).unwrap();
         let value: Value =
             serde_json::from_str(&std::fs::read_to_string(settings).unwrap()).unwrap();
         assert_eq!(value["model"]["name"], "user-choice");

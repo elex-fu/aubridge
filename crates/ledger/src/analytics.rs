@@ -511,11 +511,7 @@ impl Ledger {
                 .decision(&row);
             models.entry(row.model.clone()).or_default().decision(&row);
         }
-        let usage_sql = super::value::USAGE_SELECT.replacen(
-            "FROM usage",
-            ",date(u.ts,'unixepoch','localtime') FROM usage",
-            1,
-        );
+        let usage_sql = super::value::usage_window_sql(",date(u.ts,'unixepoch','localtime')");
         let mut stmt = self.conn.prepare(&usage_sql)?;
         let rows = stmt.query_map(params![window.start_ts, window.end_ts], |row| {
             Ok((

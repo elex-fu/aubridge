@@ -163,11 +163,11 @@ async fn get_lists_candidates_without_key_and_post_imports_selected_refs() {
 
     // keyring:两个 key 落库;路由快照热更新(源可解析)。
     assert_eq!(
-        store.get("longcat").as_deref(),
+        store.get("longcat").unwrap().as_deref(),
         Some("fixture-claude-token")
     );
     assert_eq!(
-        store.get("longcat-codex").as_deref(),
+        store.get("longcat-codex").unwrap().as_deref(),
         Some("fixture-codex-key")
     );
     assert!(state.manifest("longcat").is_some());

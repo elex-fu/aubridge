@@ -2,6 +2,25 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+#[derive(Default)]
+struct UnavailableUntilUnlocked(std::sync::atomic::AtomicBool);
+
+impl credentials::KeyStore for UnavailableUntilUnlocked {
+    fn get(&self, _: &str) -> credentials::KeyRead {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            Ok(None)
+        } else {
+            Err(credentials::KeyReadError)
+        }
+    }
+    fn set(&self, _: &str, _: &str) -> Result<(), String> {
+        unreachable!()
+    }
+    fn delete(&self, _: &str) -> Result<(), String> {
+        unreachable!()
+    }
+}
+
 #[test]
 fn saved_then_environment_then_opencode_without_writes_or_secret_admin_fields() {
     let original_env = std::env::var_os("KEY_OPENROUTER");
@@ -41,6 +60,38 @@ fn saved_then_environment_then_opencode_without_writes_or_secret_admin_fields() 
         Some("synthetic-env")
     );
     assert_eq!(state.providers_overview()[0]["key_source"], "environment");
+    // Both lower-priority credentials exist. An unreadable keychain authorizes
+    // neither, including after a failed retry. Confirmed absence restores priority.
+    let manifest = registry::openrouter();
+    let unreadable = Arc::new(UnavailableUntilUnlocked::default());
+    let blocked = gateway::state::GatewayState::from_manifests(
+        BTreeMap::from([(manifest.id.clone(), manifest)]),
+        "test",
+    )
+    .with_opencode_api_auth(path.clone())
+    .with_key_store(unreadable.clone());
+    let row = &blocked.providers_overview()[0];
+    assert_eq!(row["key_source"], "keychain_unavailable");
+    assert_eq!(
+        row["source_health"]["credential"]["read_issue"],
+        "keychain_unavailable"
+    );
+    assert_eq!(row["key_set"], false);
+    assert_eq!(row["ready"], false);
+    assert!(blocked.api_key_opt("openrouter").is_none());
+    assert!(blocked.reload_provider_key("openrouter").is_err());
+    unreadable
+        .0
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(blocked.api_key_opt("openrouter").is_none());
+    assert_eq!(
+        blocked.reload_provider_key("openrouter").unwrap(),
+        "environment"
+    );
+    let row = &blocked.providers_overview()[0];
+    assert_eq!(row["source_health"]["credential"]["present"], true);
+    assert!(row["source_health"]["last_check"].is_null());
+    assert!(row["source_health"]["last_real_success_at"].is_null());
     state
         .set_provider_key("openrouter", "synthetic-saved")
         .unwrap();

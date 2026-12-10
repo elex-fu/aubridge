@@ -62,17 +62,32 @@ let access: Promise<GatewayAccess> | undefined;
 
 export function resetGatewayAccess(): void { access = undefined; }
 
-function gatewayAccess(): Promise<GatewayAccess> {
+async function gatewayAccess(signal?: AbortSignal | null): Promise<GatewayAccess> {
+  signal?.throwIfAborted();
   const core = (window as Window & { __TAURI__?: { core: TauriCore } }).__TAURI__?.core;
-  if (!core) return Promise.reject(new Error("请从 aubridge 桌面窗口打开管理页"));
-  return (access ??= core.invoke<GatewayAccess>("gateway_access").catch(error => {
-    access = undefined;
-    throw error;
-  }));
+  if (!core) throw new Error("请从 aubridge 桌面窗口打开管理页");
+  if (!access) {
+    const request = core.invoke<GatewayAccess>("gateway_access");
+    access = request;
+    void request.catch(() => { if (access === request) access = undefined; });
+  }
+  if (!signal) return access;
+  // The gateway may be restarting while the native bridge still owns the request.
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([access, new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+    })]);
+  } finally { if (onAbort) signal.removeEventListener("abort", onAbort); }
+}
+
+export async function gatewayEndpoint(signal?: AbortSignal): Promise<string> {
+  return (await gatewayAccess(signal)).endpoint;
 }
 
 export async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const { endpoint, admin_token } = await gatewayAccess();
+  const { endpoint, admin_token } = await gatewayAccess(init?.signal);
   const headers = new Headers(init?.headers);
   headers.set("Authorization", "Bearer " + admin_token);
   const r = await fetch(endpoint + path, { ...init, headers, redirect: "error" });
@@ -81,6 +96,7 @@ export async function fetchJson<T>(path: string, init?: RequestInit): Promise<T>
     const error = failure?.error;
     const detail = typeof error === "string" ? error : error?.message;
     const message = typeof detail === "string" ? detail : "status " + r.status;
+    if (message === "registered_cli_unavailable") throw new Error("请到「应用」页核对这项工具的受管接线与授权，或新建应用连接并手工配置。");
     const syncIssue = typeof failure?.opencode_issue === "string" ? ` · OpenCode 模型同步失败 · ${failure.opencode_issue}` : "";
     throw new Error(message + syncIssue);
   }
@@ -89,12 +105,14 @@ export async function fetchJson<T>(path: string, init?: RequestInit): Promise<T>
 
 // The page test is ordinary inference attributed to ui-test, never an admin call.
 async function fetchModelTest(path: string, signal: AbortSignal, body?: unknown): Promise<Response> {
-  const { endpoint } = await gatewayAccess();
+  const core = (window as Window & { __TAURI__?: { core: TauriCore } }).__TAURI__?.core;
+  if (!core) throw new Error("请从 aubridge 桌面窗口测试模型");
+  const [endpoint, token] = await Promise.all([gatewayEndpoint(), core.invoke<string>("gateway_test_token")]);
   signal.throwIfAborted();
   return fetch(endpoint + path, {
     method: body === undefined ? "GET" : "POST",
     headers: {
-      Authorization: "Bearer aubridge-ui-test",
+      Authorization: "Bearer " + token,
       ...(body === undefined ? {} : { "Content-Type": "application/json" }),
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -199,11 +217,12 @@ export async function testProxyModel(model: string, signal: AbortSignal): Promis
   return classifyModelTest(response.status, body, response.headers.get("x-aubridge-provider"));
 }
 
-export function postJson<T>(path: string, body: unknown): Promise<T> {
+export function postJson<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   return fetchJson<T>(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+    signal,
   });
 }
 
@@ -368,16 +387,22 @@ export interface CostSettings {
   cost_intent: CostIntent | null;
   subscription_authorizations: SubscriptionAuthorization[];
   cost_policy_issue?: string | null;
+  active_client_connections?: number | null;
 }
 export interface SourceHealth {
-  credential: { present: boolean; usable: boolean; required?: boolean };
+  credential: { present: boolean; usable: boolean; required?: boolean; read_issue?: "keychain_unavailable" | null };
   paused: boolean;
   pending_rebind?: boolean;
-  directory: { fetched_at: number | null; stale: boolean; issue: string | null };
+  directory: { fetched_at: number | null; checked_at?: number | null; stale: boolean; issue: string | null };
   last_check: { status: string; model?: string; scope?: string; observed_at?: number } | null;
   last_real_success_at: number | null;
   cost: {
+    price_evidence?: {
+      verified: boolean; checked_at: number | null; expires_at: number | null; last_verified_at?: number | null;
+      status?: "unchecked" | "verified" | "expired" | "unavailable"; model: string; url: string;
+    } | null;
     basis: "confirmed_free" | "authorized_subscription" | "unconfirmed";
+    confirmed_free_models?: string[];
     connection_identity: string;
     subscription_eligible: boolean;
     authorized?: boolean;
@@ -405,6 +430,7 @@ export function supportsWiring(id: string): boolean {
 export interface AgentRow {
   id: string;
   name: string;
+  access?: "legacy" | "registered" | "unavailable";
   wired: boolean;
   detected: boolean;
   /** 仅 Claude Code:clean / replaced(接线字段被第三方改写)/ unwired。 */
@@ -414,7 +440,7 @@ export interface AgentRow {
   launch_command?: string | null;
   /** 当前使用模型(变更记录 32-②:编辑弹层数据源;opencode 为 null)。 */
   model: string | null;
-  /** 本 agent token = aubridge-<id>,可复制。 */
+  /** Legacy installations only. Registered CLI credentials are never displayable. */
   token: string | null;
   discovery?: AgentDiscovery;
   validation?: AgentValidationSummary;
@@ -459,6 +485,7 @@ export interface AgentValidationJob {
 
 export interface AgentsPage {
   configured: boolean;
+  registered_only?: boolean;
   agents?: AgentRow[];
   /** 模型下拉(自动别名置首 + 聚合字面模型 + 分组名)。 */
   models?: string[];
@@ -524,7 +551,7 @@ export interface ProviderSourceRow {
   store_key: boolean;
   /** 仅报告 Key 是否存在，凭据值永不回显。 */
   key_set: boolean;
-  key_source?: "saved" | "environment" | "opencode" | "none";
+  key_source?: "saved" | "environment" | "opencode" | "none" | "keychain_unavailable";
   ready: boolean;
   /** Only the built-in ChatGPT channel reports a selected CLI login source. */
   login_source?: "codex" | "opencode" | null;
@@ -599,19 +626,34 @@ export interface ProviderModelCatalog {
 
 export interface OpenRouterCatalog extends OpenCodeSyncReceipt {
   fetched_at: number | null;
+  checked_at?: number | null;
+  expires_at?: number | null;
   stale: boolean;
   issue: "network" | "http-status" | "invalid-directory" | "storage" | null;
   models: { id: string; tools: boolean; context: number | null }[];
 }
 
+export interface OpenRouterKeyBudget {
+  limit: number | null;
+  limit_remaining: number | null;
+  expires_at?: number | null;
+  limit_reset: string | null;
+  free_model_daily_requests?: { limit: number; remaining: number } | null;
+}
+
+export interface OpenRouterKeyStatus {
+  budget: OpenRouterKeyBudget | null;
+  checked_at: number;
+  observed_at: number | null;
+  issue: ProviderQuota["issue"];
+  stale: boolean;
+}
+
 export interface ProvidersPage {
   providers?: ProviderSourceRow[];
   openrouter_catalog?: OpenRouterCatalog | null;
-  openrouter_key_budget?: {
-    limit: number | null;
-    limit_remaining: number | null;
-    limit_reset: string | null;
-  } | null;
+  openrouter_key_budget?: OpenRouterKeyBudget | null;
+  openrouter_key_status?: OpenRouterKeyStatus | null;
 }
 
 /** POST /admin/providers body(CustomProvider 字段 + 可选 key)。 */
@@ -688,6 +730,7 @@ export interface ModelGroupsPage {
 
 export interface ModelGroupPreview {
   serving?: boolean;
+  cost_policy_issue?: string | null;
   model: string;
   candidates: Pick<SkippedCandidate, "id" | "model" | "kind">[];
   skipped: SkippedCandidate[];

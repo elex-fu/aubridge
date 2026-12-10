@@ -128,11 +128,7 @@ fn change_serving_from_tray(app: &AppHandle, on: bool) {
     refresh_serving_tray(app);
 }
 
-#[tauri::command]
-fn gateway_access(
-    webview: WebviewWindow,
-    state: State<'_, Arc<GatewayState>>,
-) -> Result<GatewayAccess, String> {
+fn require_main_window(webview: &WebviewWindow) -> Result<(), String> {
     let url = webview.url().map_err(|e| e.to_string())?;
     let bundled = matches!(
         (url.scheme(), url.host_str()),
@@ -141,7 +137,25 @@ fn gateway_access(
     if webview.label() != "main" || !bundled {
         return Err("网关管理凭据仅供本机 aubridge 窗口使用".into());
     }
+    Ok(())
+}
+
+#[tauri::command]
+fn gateway_access(
+    webview: WebviewWindow,
+    state: State<'_, Arc<GatewayState>>,
+) -> Result<GatewayAccess, String> {
+    require_main_window(&webview)?;
     Ok(GatewayAccess::from_state(&state))
+}
+
+#[tauri::command]
+fn gateway_test_token(
+    webview: WebviewWindow,
+    state: State<'_, Arc<GatewayState>>,
+) -> Result<String, String> {
+    require_main_window(&webview)?;
+    Ok(state.desktop_test_token().to_owned())
 }
 
 fn show_main(app: &AppHandle) {
@@ -275,6 +289,7 @@ fn main() {
     #[cfg(target_os = "macos")]
     let builder = builder.invoke_handler(tauri::generate_handler![
         gateway_access,
+        gateway_test_token,
         update_commands::update_status,
         update_commands::check_update,
         update_commands::prepare_update,
@@ -282,7 +297,8 @@ fn main() {
         update_commands::install_update
     ]);
     #[cfg(not(target_os = "macos"))]
-    let builder = builder.invoke_handler(tauri::generate_handler![gateway_access]);
+    let builder =
+        builder.invoke_handler(tauri::generate_handler![gateway_access, gateway_test_token]);
     #[cfg(target_os = "macos")]
     let builder = builder.menu(desktop_menu).on_menu_event(|app, event| {
         if event.id() == APP_QUIT_ID {

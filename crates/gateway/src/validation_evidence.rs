@@ -64,12 +64,25 @@ impl GatewayState {
         agent: &str,
         session_id: &str,
     ) -> Result<Vec<crate::agent_validation::ValidationRequest>, String> {
+        if session_id.contains("abk1_") {
+            return Err("session_unverified".into());
+        }
         self.flush_router_state();
+        let connection = self.managed_connection_for(agent);
+        if connection.as_ref().is_some_and(|c| c.disabled_at.is_some())
+            || (connection.is_none() && self.registered_only())
+        {
+            return Err("connection_changed".into());
+        }
         let ledger = self.ledger.as_ref().ok_or("ledger_unavailable")?;
         let rows = ledger
             .lock()
             .map_err(|_| "ledger_unavailable")?
-            .validation_session_evidence(agent, session_id)
+            .validation_session_evidence(
+                agent,
+                session_id,
+                connection.as_ref().map(|c| c.id.as_str()),
+            )
             .map_err(|_| "validation_evidence_mismatch")?;
         Ok(rows
             .into_iter()

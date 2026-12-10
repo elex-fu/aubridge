@@ -11,6 +11,7 @@ use proto::protocol::{
 use router::GroupRule;
 
 use crate::state::GatewayState;
+use crate::usage_policy::CostAccess;
 
 pub(crate) enum Credential {
     Key(String),
@@ -115,11 +116,21 @@ pub(crate) struct Plan {
     pub free_first: bool,
     pub recognized_model: bool,
     pub saved_group: bool,
+    pub cost_policy_issue: Option<&'static str>,
     blocked_reasons: BTreeSet<&'static str>,
     compatible: Vec<(String, String)>,
 }
 
 impl Plan {
+    pub(crate) fn cost_refusal(&self) -> Option<&'static str> {
+        if !self.compatible.is_empty() {
+            return None;
+        }
+        crate::usage_policy::COST_BLOCKS
+            .into_iter()
+            .find(|reason| self.has_block(reason))
+    }
+
     pub(crate) fn has_block(&self, reason: &str) -> bool {
         self.blocked_reasons.contains(reason)
     }
@@ -181,7 +192,40 @@ pub(crate) fn plan(
     req: &MessagesRequest,
     headers: &HeaderMap,
     now: u64,
-    advance_rotation: bool,
+    inference_request: bool,
+    require_tools: bool,
+    request_block: impl Fn(&Manifest, &str) -> Option<Block>,
+) -> Plan {
+    let purpose = if inference_request {
+        PlanPurpose::Inference
+    } else {
+        PlanPurpose::ReadOnly
+    };
+    plan_for(
+        state,
+        req,
+        headers,
+        now,
+        purpose,
+        require_tools,
+        request_block,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlanPurpose<'a> {
+    ReadOnly,
+    RegisteredPreview,
+    ApplicationPreview(&'a str),
+    Inference,
+}
+
+pub(crate) fn plan_for(
+    state: &GatewayState,
+    req: &MessagesRequest,
+    headers: &HeaderMap,
+    now: u64,
+    purpose: PlanPurpose<'_>,
     require_tools: bool,
     request_block: impl Fn(&Manifest, &str) -> Option<Block>,
 ) -> Plan {
@@ -197,6 +241,15 @@ pub(crate) fn plan(
     let literal = req.model.strip_prefix("free/").unwrap_or(&req.model);
     let (tools, native_only) = request_needs(req);
     let tools = tools || require_tools;
+    // Read-only estimates may select a wire format without spending. Native
+    // token counting checks the caller's policy before its optional HTTP call.
+    let access = match purpose {
+        PlanPurpose::Inference => CostAccess::from_headers(headers),
+        PlanPurpose::RegisteredPreview => CostAccess::UnissuedApplication,
+        PlanPurpose::ApplicationPreview(id) => CostAccess::Application(id),
+        PlanPurpose::ReadOnly => CostAccess::Legacy,
+    };
+    let policy = state.effective_cost_policy(access);
 
     let mut ready = Vec::new();
     let mut targets = BTreeMap::new();
@@ -240,7 +293,7 @@ pub(crate) fn plan(
                     })
                     .or_else(|| {
                         state
-                            .cost_block(&manifest, model, now)
+                            .cost_block_for(&policy, &manifest, model, now)
                             .map(|reason| Block::new(reason, None))
                     })
                     .or_else(|| request_block(&manifest, model))
@@ -249,7 +302,10 @@ pub(crate) fn plan(
                             .then(|| Block::new("model-not-listed", None))
                     })
                     .or_else(|| {
-                        (tools && manifest.models_without_tools.contains(model))
+                        (tools
+                            && (manifest.models_without_tools.contains(model)
+                                || (crate::zhipu_price::applies(&manifest)
+                                    && model == crate::zhipu_price::MODEL)))
                             .then(|| Block::new("tools-unsupported", None))
                     })
                     .or_else(|| {
@@ -297,7 +353,7 @@ pub(crate) fn plan(
     }
 
     let mut ordered = if let Some(members) = &members {
-        let rotation = match (rule, advance_rotation) {
+        let rotation = match (rule, purpose == PlanPurpose::Inference) {
             (GroupRule::RoundRobin, true) => state.next_group_rotation(&req.model),
             (GroupRule::RoundRobin, false) => state.group_rotation(&req.model),
             _ => 0,
@@ -370,6 +426,7 @@ pub(crate) fn plan(
         free_first,
         recognized_model,
         saved_group,
+        cost_policy_issue: policy.issue,
         blocked_reasons,
         compatible,
     }
