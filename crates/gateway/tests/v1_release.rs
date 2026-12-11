@@ -3979,7 +3979,13 @@ async fn directory_filters_models_retains_groups_and_survives_a_failed_refresh_a
         .await
         .unwrap();
     assert_eq!(discounted["issue"], Value::Null);
-    assert_eq!(discounted["models"], view["models"]);
+    let mut expected = view["models"].clone();
+    for model in expected.as_array_mut().unwrap() {
+        assert_eq!(model["facts"]["observed_at"], view["fetched_at"]);
+        model["facts"]["observed_at"] = discounted["fetched_at"].clone();
+    }
+    assert!(discounted["fetched_at"].as_u64().unwrap() >= view["fetched_at"].as_u64().unwrap());
+    assert_eq!(discounted["models"], expected);
     let models: Value = client
         .get(format!("{base}/v1/models"))
         .bearer_auth("aubridge-opencode")

@@ -2,15 +2,16 @@ use super::{conflict, Identity};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr;
-use windows_sys::Win32::Foundation::{LocalFree, GENERIC_WRITE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Security::{
+    GetKernelObjectSecurity, GetSecurityDescriptorControl, SetKernelObjectSecurity,
+    DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::*;
 
 pub(super) fn open(path: &Path, directory: bool) -> io::Result<(File, Identity)> {
@@ -56,66 +57,139 @@ fn wide(path: &Path) -> io::Result<Vec<u16>> {
     Ok(value)
 }
 
-pub(super) fn private_stage(path: &Path) -> io::Result<File> {
-    let name = wide(path)?;
-    // A protected owner-only DACL applies before any original dotenv bytes are copied.
-    let mut descriptor = ptr::null_mut();
-    let sddl = windows_sys::w!("D:P(A;;FA;;;OW)");
-    // The API allocates a descriptor valid until LocalFree below.
+// Relative security descriptors are DWORD-aligned. Read owner and group as well as the DACL
+// so a replacement cannot silently acquire a different owner or different inheritance rules.
+fn security(file: &File) -> io::Result<Vec<u32>> {
+    let flags = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let mut size = 0;
+    // The first call reports the required size. The second fills the owned buffer.
+    unsafe { GetKernelObjectSecurity(file.as_raw_handle(), flags, ptr::null_mut(), 0, &mut size) };
+    if size == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut descriptor = vec![0u32; (size as usize).div_ceil(size_of::<u32>())];
     if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl,
-            SDDL_REVISION_1,
-            &mut descriptor,
-            ptr::null_mut(),
+        GetKernelObjectSecurity(
+            file.as_raw_handle(),
+            flags,
+            descriptor.as_mut_ptr().cast(),
+            size,
+            &mut size,
         )
     } == 0
     {
         return Err(io::Error::last_os_error());
     }
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor,
-        bInheritHandle: 0,
-    };
-    // Both the terminated path and the security descriptor outlive CreateFileW.
-    let handle = unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            GENERIC_WRITE,
-            0,
-            &attributes,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
-            ptr::null_mut(),
-        )
-    };
-    let error = (handle == INVALID_HANDLE_VALUE).then(io::Error::last_os_error);
-    unsafe {
-        LocalFree(descriptor);
+    Ok(descriptor)
+}
+
+fn copy_permissions(source: &File, staged: &File) -> io::Result<()> {
+    let mut descriptor = security(source)?;
+    if security(staged)? == descriptor {
+        return Ok(());
     }
-    if let Some(error) = error {
+    let sd = descriptor.as_mut_ptr().cast();
+    let (mut control, mut version) = (0, 0);
+    // The self-relative descriptor remains owned and live for both calls.
+    if unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut version) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let protection = if control & SE_DACL_PROTECTED != 0 {
+        PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        UNPROTECTED_DACL_SECURITY_INFORMATION
+    };
+    if unsafe {
+        SetKernelObjectSecurity(
+            staged.as_raw_handle(),
+            DACL_SECURITY_INFORMATION | protection,
+            sd,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if security(staged)? != descriptor {
+        return Err(conflict());
+    }
+    Ok(())
+}
+
+pub(super) fn single_data_stream(path: &Path) -> io::Result<()> {
+    let name = wide(path)?;
+    let mut stream = WIN32_FIND_STREAM_DATA::default();
+    let out = (&mut stream as *mut WIN32_FIND_STREAM_DATA).cast();
+    // A document with additional NTFS streams cannot be replaced by a single-stream file.
+    let handle = unsafe { FindFirstStreamW(name.as_ptr(), FindStreamInfoStandard, out, 0) };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let name = &stream.cStreamName[..stream
+        .cStreamName
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(stream.cStreamName.len())];
+    let unnamed = name.iter().copied().eq("::$DATA".encode_utf16());
+    let more = unsafe { FindNextStreamW(handle, out) } != 0;
+    let error = io::Error::last_os_error();
+    unsafe {
+        FindClose(handle);
+    }
+    if !unnamed || more {
+        return Err(conflict());
+    }
+    if error.raw_os_error() != Some(ERROR_HANDLE_EOF as i32) {
         return Err(error);
     }
-    // The successful call returned a new owned file handle.
-    Ok(unsafe { File::from_raw_handle(handle) })
+    Ok(())
+}
+
+pub(super) fn private_stage(path: &Path, target: &Path) -> io::Result<File> {
+    let (original, _) = open(target, false)?;
+    single_data_stream(target)?;
+    // Exclusive sharing protects the empty stage until its full security descriptor is verified.
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .access_mode(GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)
+        .share_mode(0)
+        .open(path)?;
+    let prepare = || {
+        let attributes = |file: &File| -> io::Result<_> {
+            Ok(file.metadata()?.file_attributes()
+                & !(FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NORMAL))
+        };
+        if attributes(&original)? != attributes(&file)? {
+            return Err(conflict());
+        }
+        copy_permissions(&original, &file)
+    };
+    if let Err(error) = prepare() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(file)
 }
 
 pub(super) fn replace(target: &Path, prepared: &Path) -> io::Result<()> {
+    let (original, _) = open(target, false)?;
+    let (staged, _) = open(prepared, false)?;
+    if security(&original)? != security(&staged)? {
+        return Err(conflict());
+    }
+    single_data_stream(target)?;
     let target = wide(target)?;
     let prepared = wide(prepared)?;
-    // With flags zero Windows must preserve the destination ACL and metadata.
-    let ok = unsafe {
-        ReplaceFileW(
-            target.as_ptr(),
+    // A same-directory rename keeps the verified ACL. ReplaceFileW would merge inherited ACEs.
+    if unsafe {
+        MoveFileExW(
             prepared.as_ptr(),
-            ptr::null(),
-            0,
-            ptr::null(),
-            ptr::null(),
+            target.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
         )
-    };
-    if ok == 0 {
+    } == 0
+    {
         Err(io::Error::last_os_error())
     } else {
         Ok(())

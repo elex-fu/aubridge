@@ -414,6 +414,8 @@ fn verify_owned(proof: &Receipt, doc: &Document) -> io::Result<Vec<usize>> {
 }
 pub fn preview_add(paths: &AgentsPaths, project: &Path, target: &Path) -> io::Result<Plan> {
     let (layer, parent_identity) = target_path(project, target)?;
+    #[cfg(windows)]
+    windows::single_data_stream(target)?;
     let doc = document(target)?;
     let expected = managed(paths)?;
     let (proof, receipt_digest) = receipt(paths, project)?;
@@ -458,6 +460,8 @@ pub fn preview_undo(paths: &AgentsPaths, project: &Path) -> io::Result<Plan> {
     let proof = proof.ok_or_else(conflict)?;
     let target = project.join(&proof.target_relative);
     let (layer, parent_identity) = target_path(project, &target)?;
+    #[cfg(windows)]
+    windows::single_data_stream(&target)?;
     let doc = document(&target)?;
     verify_owned(&proof, &doc)?;
     let changes = proof
@@ -525,7 +529,7 @@ fn prepare_write(plan: &Plan, bytes: &[u8]) -> io::Result<Prepared> {
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     #[cfg(windows)]
-    let mut file = windows::private_stage(&temp)?;
+    let mut file = windows::private_stage(&temp, &plan.target)?;
     #[cfg(not(windows))]
     let mut file = {
         let mut options = std::fs::OpenOptions::new();
@@ -958,14 +962,14 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_nested_dotenv_keeps_its_acl_and_rejects_linked_files() {
-        fn acl(path: &Path) -> Vec<u8> {
+        fn acl(path: &Path, protect: bool) -> Vec<u8> {
+            let command = if protect {
+                "$p=$env:AUBRIDGE_FIXTURE_FILE; $a=Get-Acl -LiteralPath $p; $a.SetAccessRuleProtection($true,$true); Set-Acl -LiteralPath $p -AclObject $a -ErrorAction Stop; (Get-Acl -LiteralPath $p).Sddl"
+            } else {
+                "(Get-Acl -LiteralPath $env:AUBRIDGE_FIXTURE_FILE).Sddl"
+            };
             let result = std::process::Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "(Get-Acl -LiteralPath $env:AUBRIDGE_FIXTURE_FILE).Sddl",
-                ])
+                .args(["-NoProfile", "-NonInteractive", "-Command", command])
                 .env("AUBRIDGE_FIXTURE_FILE", path)
                 .output()
                 .unwrap();
@@ -977,14 +981,21 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let target = dir.join(".env");
         std::fs::write(&target, b"LOCAL=unchanged\r\n").unwrap();
-        let original_acl = acl(&target);
-        let add = preview_add(&f.paths, &f.project, &target).unwrap();
-        apply(&f.paths, &add).unwrap();
-        assert_eq!(acl(&target), original_acl);
-        let undo = preview_undo(&f.paths, &f.project).unwrap();
-        apply(&f.paths, &undo).unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"LOCAL=unchanged\r\n");
-        assert_eq!(acl(&target), original_acl);
+        for protect in [false, true] {
+            let original_acl = acl(&target, protect);
+            let add = preview_add(&f.paths, &f.project, &target).unwrap();
+            apply(&f.paths, &add).unwrap();
+            assert_eq!(acl(&target, false), original_acl);
+            let undo = preview_undo(&f.paths, &f.project).unwrap();
+            apply(&f.paths, &undo).unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), b"LOCAL=unchanged\r\n");
+            assert_eq!(acl(&target, false), original_acl);
+        }
+        let named_stream = format!("{}:fixture", target.display());
+        std::fs::write(&named_stream, b"preserve").unwrap();
+        assert!(preview_add(&f.paths, &f.project, &target).is_err());
+        assert_eq!(std::fs::read(&named_stream).unwrap(), b"preserve");
+        std::fs::remove_file(&named_stream).unwrap();
         std::fs::hard_link(&target, dir.join("other")).unwrap();
         assert!(preview_add(&f.paths, &f.project, &target).is_err());
     }
