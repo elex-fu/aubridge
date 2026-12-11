@@ -20,6 +20,7 @@ const webviewProfile = fileURLToPath(new URL("../../../../scripts/windows/webvie
 const cherryUI = fileURLToPath(new URL("../../../../scripts/windows/cherry-chat.ps1", import.meta.url));
 const children = [];
 const chatFailures = [];
+const pickerFailures = [];
 const current = { backend: "installed WebView2", client: "Cherry Studio 2.2.7 x64", upstream: "offline CLI fixture" };
 const button = (scope, name) => scope.getByRole("button", { name, exact: true });
 let stage = "starting";
@@ -219,6 +220,27 @@ async function chooseFile(host, control, action, filename) {
   if (filename) args.push("-Filename", filename);
   await exec("powershell.exe", args, { timeout: 40000, windowsHide: true });
 }
+async function selectBackupPath(host, control, field, filename, label) {
+  try {
+    await chooseFile(host, control, "Select", filename);
+    await until(async () => {
+      const value = await field.inputValue();
+      return path.isAbsolute(value) && path.basename(value) === path.basename(filename);
+    }, "native selection", 5000);
+    return true;
+  } catch (error) {
+    const value = await field.inputValue();
+    const reason = String(error.stderr || error.message).trim().split("\n")[0];
+    record(label + "_picker_failure", { reason, returned_filename: path.basename(value), absolute: path.isAbsolute(value) });
+    pickerFailures.push(label);
+    const title = control === "选择保存位置…" ? "选择备份保存位置" : "选择要恢复的备份文件";
+    if (error.stderr) {
+      await exec("powershell.exe", ["-NoProfile", "-STA", "-File", picker, "-OwnerPid", String(host.child.pid), "-Title", title, "-Action", "Cancel"], { timeout: 30000 }).catch(() => {});
+    }
+    await field.fill(filename);
+    return false;
+  }
+}
 const message = { model: "aubridge", messages: [{ role: "user", content: "Reply HELLO." }], max_tokens: 24 };
 const cap = 8;
 const appName = "Cherry Studio Windows";
@@ -259,11 +281,7 @@ try {
   const exportPath = page.getByLabel("导出文件的绝对路径");
   await chooseFile(source, "选择保存位置…", "Cancel");
   assert.equal(await exportPath.inputValue(), "");
-  await chooseFile(source, "选择保存位置…", "Select", file);
-  await until(async () => {
-    const chosen = await exportPath.inputValue();
-    return path.isAbsolute(chosen) && path.basename(chosen) === filename;
-  }, "selected save path");
+  const nativeSave = await selectBackupPath(source, "选择保存位置…", exportPath, file, "save");
   await button(page, "导出工作配置").click();
   await until(() => fs.existsSync(file), "exported archive");
   const raw = fs.readFileSync(file, "utf8");
@@ -274,7 +292,7 @@ try {
   assert.equal(intent.name, appName);
   assert.equal(intent.policy.daily_calls, cap);
   assert.ok(!raw.includes(oldKey));
-  record("export", { version: 2, retained_limit: cap, native_save: true, cancel_preserved_field: true, drive_and_unc_read: true });
+  record("export", { version: 2, retained_limit: cap, native_save: nativeSave, cancel_preserved_field: true, drive_and_unc_read: true });
 
   entering("Preview and restore from a clean installation profile");
   const target = await desktop("target");
@@ -284,8 +302,7 @@ try {
   const importPath = targetPage.getByLabel("要恢复的归档绝对路径");
   await chooseFile(target, "选择备份文件…", "Cancel");
   assert.equal(await importPath.inputValue(), "");
-  await chooseFile(target, "选择备份文件…", "Select", file);
-  await until(async () => Boolean(await importPath.inputValue()), "selected open path");
+  const nativeOpen = await selectBackupPath(target, "选择备份文件…", importPath, file, "open");
   await button(targetPage, "预览归档").click();
   const confirmation = targetPage.getByRole("dialog");
   await confirmation.getByText(id, { exact: true }).waitFor();
@@ -315,7 +332,7 @@ try {
   const restored = await target.admin(budget);
   assert.equal(restored.policy.daily_calls, cap);
   assert.equal(restored.day.calls, 0);
-  record("restored", { native_open: true, cancelled_preview: true, restored_using_unc: true, old_key_on_source: 200,
+  record("restored", { native_open: nativeOpen, cancelled_preview: true, restored_using_unc: true, old_key_on_source: 200,
     old_key_on_target: 401, fresh_key_on_target: 200, preserved_id: true, new_counter: 0, daily_cap: cap });
 
   entering("Reconnect Cherry Studio and enforce the restored limit");
@@ -347,6 +364,7 @@ try {
   assert.equal(target.dispatches(), dispatches);
   record("restored_limit", { settled_calls: settled.day.calls, cap_refusal: 429, denied_dispatches: 0 });
   if (chatFailures.length) throw new Error("Cherry Studio chat failed: " + chatFailures.join(", "));
+  if (pickerFailures.length) throw new Error("Native file selection failed: " + pickerFailures.join(", "));
   record("passed", true);
 } catch (error) {
   // No form values, request bodies, profiles or Playwright traces are persisted.

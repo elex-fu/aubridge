@@ -56,6 +56,20 @@ function Click-Control($control) {
     Start-Sleep -Milliseconds 180
 }
 function Click-Button($name, [switch]$Last) { Click-Control (Find-Control $name $types::Button -Last:$Last) }
+function Choose-AubridgeModel {
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    do {
+        $matches = @($window.FindAll($scope,[Windows.Automation.Condition]::TrueCondition) | Where-Object {
+            -not $_.Current.IsOffscreen -and ($_.Current.Name -replace '\s','') -match '^(A)?Aubridge$'
+        })
+        if ($matches.Count) { Click-Control $matches[0]; return }
+        Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $deadline)
+    # The picker also supports searching and selecting the first filtered model by keyboard.
+    [Windows.Forms.SendKeys]::SendWait('aubridge')
+    Start-Sleep -Milliseconds 300
+    [Windows.Forms.SendKeys]::SendWait('{DOWN}{ENTER}')
+}
 function Fill-Edit($control, [string]$value) {
     $control.SetFocus()
     $pattern = $null
@@ -90,7 +104,7 @@ try {
         $start = Find-Control 'Get Started' $types::Button
         if ($start.Current.IsEnabled) { break }
         Click-Button 'Select a model'
-        Click-Control (Find-Control 'A Aubridge' $null)
+        Choose-AubridgeModel
     }
     Click-Button 'Get Started'
     Click-Button 'Chat' -Last

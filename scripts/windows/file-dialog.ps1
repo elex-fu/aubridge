@@ -22,20 +22,7 @@ public static class CommonDialog {
   [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
   [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
-  [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent, WindowCallback callback, IntPtr data);
-  [DllImport("user32.dll")] private static extern int GetDlgCtrlID(IntPtr child);
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr param, string text);
   [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, IntPtr param, IntPtr data);
-  public static bool SetFilename(IntPtr dialog, string text) {
-    IntPtr edit = IntPtr.Zero;
-    EnumChildWindows(dialog, delegate(IntPtr child, IntPtr unused) {
-      var name = new StringBuilder(64);
-      GetClassName(child, name, name.Capacity);
-      if (name.ToString() != "Edit" || GetDlgCtrlID(child) != 1001) return true;
-      edit = child; return false;
-    }, IntPtr.Zero);
-    return edit != IntPtr.Zero && SendMessage(edit, 0x000C, IntPtr.Zero, text) != IntPtr.Zero;
-  }
   public static bool Command(IntPtr dialog, int command) {
     return PostMessage(dialog, 0x0111, new IntPtr(command), IntPtr.Zero);
   }
@@ -84,28 +71,36 @@ function Find-DialogControl($automationId, $controlType) {
 }
 $buttonId = 2
 if ($Action -eq 'Select') {
-    $filled = $false
-    $started = [DateTime]::UtcNow
+    $focused = $false
     do {
         $edit = Find-DialogControl '1001' ([System.Windows.Automation.ControlType]::Edit)
-        if ($edit) {
-            $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($Filename)
-            $filled = $true
-        } else { $filled = [CommonDialog]::SetFilename($window,$Filename) }
-        if (-not $filled -and ([DateTime]::UtcNow - $started).TotalSeconds -gt 2 -and [CommonDialog]::Activate($window)) {
-            # The standard English common dialog focuses its file name field with Alt+N.
-            # The clipboard holds only the temporary test filename.
-            [Windows.Forms.SendKeys]::SendWait('%n')
-            [Windows.Forms.SendKeys]::SendWait('^a')
-            [Windows.Forms.Clipboard]::SetText($Filename)
-            [Windows.Forms.SendKeys]::SendWait('^v')
-            [Windows.Forms.SendKeys]::SendWait('{ENTER}')
-            if ([CommonDialog]::Find($OwnerPid,$Title) -ne $window) { return }
-            $filled = $true
+        if (-not $edit) {
+            $edits = [Windows.Automation.PropertyCondition]::new(
+                [Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Edit)
+            $edit = $dialog.FindAll([Windows.Automation.TreeScope]::Descendants,$edits) |
+                Where-Object { $_.Current.Name -like 'File name*' -and -not $_.Current.IsOffscreen } |
+                Select-Object -First 1
         }
-        if (-not $filled) { Start-Sleep -Milliseconds 150 }
-    } while (-not $filled -and [DateTime]::UtcNow -lt $deadline)
-    if (-not $filled) { throw 'The Windows file name field was unavailable' }
+        [void][CommonDialog]::Activate($window)
+        if ($edit) { $edit.SetFocus() }
+        elseif ([CommonDialog]::Activate($window)) { [Windows.Forms.SendKeys]::SendWait('%n') }
+        $focused = [CommonDialog]::Activate($window) -and
+            [Windows.Automation.AutomationElement]::FocusedElement.Current.ControlType -eq [Windows.Automation.ControlType]::Edit
+        if (-not $focused) { Start-Sleep -Milliseconds 180 }
+    } while (-not $focused -and [DateTime]::UtcNow -lt $deadline)
+    if (-not $focused) { throw 'The file name editor did not receive focus' }
+    [Windows.Forms.SendKeys]::SendWait('^a')
+    [Windows.Forms.Clipboard]::SetText($Filename)
+    [Windows.Forms.SendKeys]::SendWait('^v')
+    Start-Sleep -Milliseconds 150
+    $edit = [Windows.Automation.AutomationElement]::FocusedElement
+    $value = $null
+    if ($edit.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$value) -and $value.Current.Value -cne $Filename) {
+        throw 'The native file name editor did not receive the complete path'
+    }
+    [Windows.Forms.SendKeys]::SendWait('{ENTER}')
+    Start-Sleep -Milliseconds 250
+    if ([CommonDialog]::Find($OwnerPid,$Title) -ne $window) { return }
     $buttonId = 1
 }
 do {
