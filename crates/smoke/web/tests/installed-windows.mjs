@@ -214,7 +214,8 @@ async function openBackup(page, task) {
 }
 async function chooseFile(host, control, action, filename) {
   await button(host.page, control).click();
-  const args = ["-NoProfile", "-NonInteractive", "-File", picker, "-OwnerPid", String(host.child.pid), "-Action", action];
+  const title = control === "选择保存位置…" ? "选择备份保存位置" : "选择要恢复的备份文件";
+  const args = ["-NoProfile", "-STA", "-NonInteractive", "-File", picker, "-OwnerPid", String(host.child.pid), "-Title", title, "-Action", action];
   if (filename) args.push("-Filename", filename);
   await exec("powershell.exe", args, { timeout: 40000, windowsHide: true });
 }

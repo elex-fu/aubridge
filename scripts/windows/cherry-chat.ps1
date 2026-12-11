@@ -42,20 +42,18 @@ function Find-Control($name, $type, [switch]$Last, [switch]$Immediate) {
     throw "Cherry Studio control was unavailable: $name $($type.ProgrammaticName)"
 }
 function Click-Control($control) {
-    foreach ($pattern in @([Windows.Automation.InvokePattern]::Pattern,[Windows.Automation.TogglePattern]::Pattern,
-            [Windows.Automation.SelectionItemPattern]::Pattern)) {
-        $action = $null
-        if ($control.TryGetCurrentPattern($pattern,[ref]$action)) {
-            if ($action -is [Windows.Automation.InvokePattern]) { $action.Invoke() }
-            elseif ($action -is [Windows.Automation.TogglePattern]) { $action.Toggle() }
-            else { $action.Select() }
-            return
-        }
+    $script:lastControl = $control.Current.Name
+    if (-not $control.Current.IsEnabled) { throw "Control is disabled: $script:lastControl" }
+    try { $point = $control.GetClickablePoint() }
+    catch {
+        $rect = $control.Current.BoundingRectangle
+        if ($rect.IsEmpty) { throw }
+        $point = [Drawing.Point]::new([int]($rect.X + $rect.Width / 2), [int]($rect.Y + $rect.Height / 2))
     }
-    $point = $control.GetClickablePoint()
     [void][CherryWindow]::SetCursorPos([int]$point.X, [int]$point.Y)
     [CherryWindow]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
     [CherryWindow]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 180
 }
 function Click-Button($name, [switch]$Last) { Click-Control (Find-Control $name $types::Button -Last:$Last) }
 function Fill-Edit($control, [string]$value) {
@@ -115,6 +113,6 @@ try {
     Write-Output 'HELLO'
 } catch {
     # Never serialize any input field or the secret passed on stdin.
-    [Console]::Error.WriteLine("$step · " + $_.Exception.Message)
+    [Console]::Error.WriteLine("$step ($script:lastControl) - " + $_.Exception.Message)
     exit 1
 }
