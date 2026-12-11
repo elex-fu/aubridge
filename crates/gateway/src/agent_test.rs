@@ -94,14 +94,7 @@ pub(crate) async fn run(state: &GatewayState, id: &str) -> Result<AgentTestResul
     let dir = temp_dir();
     let mut work = dir.clone();
     let mut command = Command::new(&program);
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
-        .create(&dir)
+    agents::probe_config::create_private_dir(&dir)
         .map_err(|error| format!("创建测试目录失败: {error}"))?;
     let _cleanup = TempCleanup(dir.clone());
     if id == "codex" {

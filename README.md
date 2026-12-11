@@ -30,6 +30,10 @@ coding agent 使用:
 用量保留缓存读取/创建的报告状态，界面展示计价覆盖率、缓存命中率与 API 等值估算。
 未知价格保持空金额，订阅费未扣除。代理页可按本机请求 ID 查找并复制脱敏诊断。
 
+## Windows 安装
+
+在 Windows x64 上，从一次成功的 Windows desktop 验收记录下载 `aubridge-windows-x64-…` 附件，解压后运行 `aubridge_…_x64-setup.exe`。安装范围为当前 Windows 用户。打开 aubridge 后，在「应用」页选择来源并连接聊天软件。开发构建的签名状态和 SHA-256 记录在附件的 `package.json` 中。[Windows 安装包与验收记录](https://github.com/elex-fu/aubridge/actions/workflows/windows-desktop.yml)
+
 ## 快速开始(源码运行)
 
 前置为 Rust stable 和 Node.js 20+。在项目根目录运行。

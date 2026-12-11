@@ -577,13 +577,7 @@ async fn launch_terminal(
 ) -> Result<(), String> {
     let script = terminal_script(program, cwd, args, agent, home, opencode_profile, native_id)?;
     let dir = std::env::temp_dir().join(format!("aubridge-resume-{}", random()?));
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(&dir).map_err(|_| "terminal_launch_failed")?;
+    agents::probe_config::create_private_dir(&dir).map_err(|_| "terminal_launch_failed")?;
     let file = dir.join("resume.command");
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);

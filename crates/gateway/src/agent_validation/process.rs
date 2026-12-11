@@ -14,15 +14,7 @@ impl Drop for PrivateDir {
 }
 fn private_dir(id: &str) -> Result<PrivateDir, String> {
     let path = std::env::temp_dir().join(format!("aubridge-file-validation-{id}"));
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
-        .create(&path)
-        .map_err(|_| "private_directory_failed")?;
+    agents::probe_config::create_private_dir(&path).map_err(|_| "private_directory_failed")?;
     Ok(PrivateDir(path))
 }
 fn nonce() -> Result<String, String> {
@@ -212,6 +204,7 @@ fn configure(
     }
     Ok(c)
 }
+#[cfg(unix)]
 struct ProcessGroup(Option<u32>);
 
 #[cfg(unix)]
@@ -227,9 +220,9 @@ fn group_kill_command(pid: u32) -> std::process::Command {
         .stderr(Stdio::null());
     cmd
 }
+#[cfg(unix)]
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
-        #[cfg(unix)]
         if let Some(pid) = self.0 {
             let _ = group_kill_command(pid).status();
         }
@@ -268,6 +261,7 @@ async fn capture(
     #[cfg(unix)]
     command.as_std_mut().process_group(0);
     let mut child = command.spawn().map_err(|_| "cli_spawn_failed")?;
+    #[cfg(unix)]
     let _group = ProcessGroup(child.id());
     let stdout = child.stdout.take().ok_or("cli_stdout_missing")?;
     let stderr = child.stderr.take().ok_or("cli_stderr_missing")?;

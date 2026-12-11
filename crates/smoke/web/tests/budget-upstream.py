@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Deterministic offline CLI for tests. Uses no network, real account or credentials."""
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -8,7 +9,7 @@ if "status" in sys.argv and "auth" in sys.argv:
     print(json.dumps(dict(loggedIn=True,authMethod="claude.ai",apiProvider="firstParty",accountId="synthetic-budget-test")))
     sys.exit()
 sys.stdin.readline()
-root=Path.home()
+root=Path(os.environ["AUBRIDGE_TEST_COUNTER_DIR"]) if "AUBRIDGE_TEST_COUNTER_DIR" in os.environ else Path.home()
 # Mark when a request has really reached the upstream, then hold for the concurrent test.
 with (root/"test-dispatches").open("a") as log: log.write("start\n")
 for _ in range(100):

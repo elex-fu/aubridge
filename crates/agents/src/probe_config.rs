@@ -8,20 +8,23 @@ pub struct GeminiProbeLayout {
     pub work: PathBuf,
 }
 
+/// Create a new directory with owner-only Unix permissions or the parent directory's Windows ACL.
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(path)
+}
+
 /// Gemini searches cwd ancestors before its HOME fallback, even for unrelated .env keys.
 pub fn gemini_layout(root: &Path) -> io::Result<GeminiProbeLayout> {
     let home = root.join("home");
     let work = home.join("work");
     for path in [&home, &work] {
-        let builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        let builder = {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut builder = builder;
-            builder.mode(0o700);
-            builder
-        };
-        match builder.create(path) {
+        match create_private_dir(path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),

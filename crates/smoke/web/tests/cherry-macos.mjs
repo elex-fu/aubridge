@@ -9,6 +9,7 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
+import { connectCherry, sendCherryMessage } from "./cherry-client.mjs";
 
 assert.equal(process.platform, "darwin");
 const repo = fileURLToPath(new URL("../../../../", import.meta.url));
@@ -71,25 +72,11 @@ try {
   assert.match(port,/^\d+$/);browser=await chromium.connectOverCDP("http://127.0.0.1:"+port);
   const page=await until(()=>browser.contexts().flatMap(x=>x.pages()).find(p=>p.url().includes("/windows/main/")),"main window");
   page.setDefaultTimeout(12000);
-  const btn=(label,scope=page)=>scope.getByRole("button",{name:label,exact:true});
   const capture=async name=>{if(evidence) await page.screenshot({path:out(name+".png")})};
   step="setting up the provider";
-  await btn("Set up another provider").click();await btn("Add Provider").click();
-  const form=page.getByRole("dialog",{name:"Add Custom Provider"});
-  await form.getByRole("textbox",{name:"Provider Name"}).fill("Aubridge Local");
-  await form.getByRole("textbox",{name:"API Key"}).fill(grant.secret);
-  await form.getByRole("textbox",{name:"OpenAI"}).fill(session.endpoint+"/v1");
-  await form.getByRole("button",{name:/^(Add|Save|Confirm|Create)$/}).last().click();
-  await page.getByRole("checkbox",{name:"Select Aubridge",exact:true}).click();
-  await btn("Add selected models").click();await btn("Done").click();
-  await btn("Next").click();
-  for (let n=0;n<3 && !await btn("Get Started").isEnabled();n++) {
-    await btn("Select a model").first().click();await page.getByRole("option",{name:"A Aubridge",exact:true}).click();
-  }
-  await btn("Get Started").click();await btn("Chat").last().click();
-  await btn("Selected models").waitFor();assert.match(await btn("Selected models").innerText(),/Aubridge/i);
+  await connectCherry(page, session.endpoint, grant.secret);
   report.ui_provider_setup_and_model_verified=true;
-  const chat=async text=>{await page.locator('[contenteditable="true"]:visible').last().fill(text);await btn("Send").click()};
+  const chat=text=>sendCherryMessage(page,text);
   const messages=page.getByRole("region",{name:"Messages"});
   step="checking the first chat reply";
   const before=(await admin(budget)).day;

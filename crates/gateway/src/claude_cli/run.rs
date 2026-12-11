@@ -177,16 +177,7 @@ pub(super) fn random() -> Result<String, &'static str> {
 }
 fn private_dir() -> Result<PathBuf, &'static str> {
     let path = std::env::temp_dir().join(format!("aubridge-claude-{}", random()?));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
-            .map_err(|_| "claude-private-dir")?;
-    }
-    #[cfg(not(unix))]
-    std::fs::create_dir(&path).map_err(|_| "claude-private-dir")?;
+    agents::probe_config::create_private_dir(&path).map_err(|_| "claude-private-dir")?;
     Ok(path)
 }
 pub(super) fn private_file(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {

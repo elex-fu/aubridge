@@ -11,14 +11,7 @@ impl Drop for Scratch {
 }
 fn scratch(parent: &Path, id: &str) -> Result<Scratch, String> {
     let path = parent.join(format!(".cli-file-probe-{id}"));
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
-        .create(&path)
+    agents::probe_config::create_private_dir(&path)
         .map_err(|_| "project_probe_directory_failed")?;
     Ok(Scratch(path))
 }
