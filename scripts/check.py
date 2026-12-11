@@ -18,7 +18,7 @@ def main():
                 [npm, "--prefix", "crates/smoke/web", "run", "build"],
                 ["cargo", "fmt", "--all", "--", "--check"],
                 ["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"],
-                ["cargo", "test", "--locked", "--workspace", "--all-targets"]]
+                ["cargo", "test", "--locked", "--workspace", "--all-targets", "--no-fail-fast"]]
     for command in commands:
         print("+ " + " ".join(command), flush=True)
         prefix = ["rtk", "proxy"] if shutil.which("rtk") else []

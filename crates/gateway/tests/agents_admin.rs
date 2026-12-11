@@ -725,15 +725,24 @@ async fn codex_advanced_config_round_trips_profile_fields() {
 /// 非标准安装路径,也让验收不必依赖真实 CLI)。
 #[tokio::test]
 async fn agent_test_route_runs_the_fixed_command() {
-    use std::os::unix::fs::PermissionsExt;
-
     let paths = tmp_paths("agent-test");
     std::fs::create_dir_all(&paths.state_dir).unwrap();
-    let script = paths.state_dir.join("fake-claude.sh");
-    std::fs::write(&script, "#!/bin/sh\nprintf '收到\\n'\n").unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let source = paths.state_dir.join("probe.rs");
+    let program = paths
+        .state_dir
+        .join(format!("probe{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&source, r#"fn main() { println!("收到"); }"#).unwrap();
+    assert!(std::process::Command::new(
+        std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into())
+    )
+    .arg(&source)
+    .arg("-o")
+    .arg(&program)
+    .status()
+    .unwrap()
+    .success());
     let previous = std::env::var_os("AUBRIDGE_CLAUDE_BIN");
-    std::env::set_var("AUBRIDGE_CLAUDE_BIN", &script);
+    std::env::set_var("AUBRIDGE_CLAUDE_BIN", &program);
 
     let gw = spawn(state_with_agents(&paths)).await;
     let client = reqwest::Client::new();

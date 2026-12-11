@@ -1,15 +1,19 @@
 use agents::native_sessions::{inspect_jsonl, NativeAgent, NativeIssue};
 use std::path::Path;
 
+// Metadata inspection validates absolute paths without opening the workspace.
+const TEMP_ROOT: &str = if cfg!(windows) { "C:/tmp" } else { "/tmp" };
+
 #[test]
 fn codex_supported_literal_metadata_versions_remain_separate() {
     let file = Path::new("rollout-2026-c18365a3-0000-4000-8000-000000000001.jsonl");
-    for bytes in [
-        include_bytes!("fixtures/native-codex-0.169.1.jsonl").as_slice(),
-        include_bytes!("fixtures/native-codex-0.169.0-alpha.11.1.jsonl").as_slice(),
+    for sample in [
+        include_str!("fixtures/native-codex-0.169.1.jsonl"),
+        include_str!("fixtures/native-codex-0.169.0-alpha.11.1.jsonl"),
     ] {
+        let native_sample = sample.replace("/tmp/", &format!("{TEMP_ROOT}/"));
         assert_eq!(
-            inspect_jsonl(NativeAgent::Codex, file, bytes)
+            inspect_jsonl(NativeAgent::Codex, file, native_sample.as_bytes())
                 .unwrap()
                 .native_id,
             "c18365a3-0000-4000-8000-000000000001"
@@ -30,7 +34,7 @@ fn diagnostic_origin_cannot_replace_codex_native_metadata() {
 fn codex_requires_matching_rollout_uuid_and_managed_provider() {
     let id = "c18365a3-0000-4000-8000-000000000001";
     let input = format!(
-        r#"{{"type":"session_meta","payload":{{"id":"{id}","cwd":"/tmp","source":"cli","cli_version":"0.169.0-alpha.11.1","model_provider":"aubridge"}}}}"#
+        r#"{{"type":"session_meta","payload":{{"id":"{id}","cwd":"{TEMP_ROOT}","source":"cli","cli_version":"0.169.0-alpha.11.1","model_provider":"aubridge"}}}}"#
     );
     let record = inspect_jsonl(
         NativeAgent::Codex,
@@ -72,7 +76,7 @@ fn codex_requires_matching_rollout_uuid_and_managed_provider() {
 fn claude_sidechains_and_ambiguous_roots_cannot_resume() {
     let id = "c18365a3-0000-4000-8000-000000000001";
     let path = format!("{id}.jsonl");
-    let row = format!(r#"{{"sessionId":"{id}","cwd":"/tmp","isSidechain":true}}"#);
+    let row = format!(r#"{{"sessionId":"{id}","cwd":"{TEMP_ROOT}","isSidechain":true}}"#);
     assert_eq!(
         inspect_jsonl(NativeAgent::Claude, Path::new(&path), row.as_bytes()).unwrap_err(),
         NativeIssue::ChildSession
@@ -80,7 +84,8 @@ fn claude_sidechains_and_ambiguous_roots_cannot_resume() {
     let rows = format!(
         "{}\n{}",
         row.replace("true", "false"),
-        row.replace("true", "false").replace("/tmp", "/other")
+        row.replace("true", "false")
+            .replace(TEMP_ROOT, &format!("{TEMP_ROOT}/other"))
     );
     assert_eq!(
         inspect_jsonl(NativeAgent::Claude, Path::new(&path), rows.as_bytes()).unwrap_err(),
