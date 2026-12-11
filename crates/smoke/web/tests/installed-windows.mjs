@@ -98,6 +98,12 @@ async function desktop(label) {
     assert.ok(response.ok, route + " returned " + response.status);
     return response.json();
   };
+  const build = await admin("build");
+  assert.equal(build.git_revision, process.env.AUBRIDGE_WINDOWS_TEST_COMMIT);
+  assert.equal(build.git_tree, process.env.AUBRIDGE_WINDOWS_TEST_TREE);
+  assert.equal(build.pid, child.pid);
+  assert.equal(build.source_verified, true);
+  record(label + "_build", { commit: build.git_revision, tree: build.git_tree, installed_pid_matched: true });
   const counter = path.join(provider, "test-dispatches");
   return { page, browser, child, endpoint: session.endpoint, request, admin,
     dispatches: () => fs.existsSync(counter) ? fs.readFileSync(counter, "utf8").trim().split(/\r?\n/).length : 0 };
@@ -201,7 +207,7 @@ try {
   await chooseFile(source, "选择保存位置…", "Cancel");
   assert.equal(await exportPath.inputValue(), "");
   await chooseFile(source, "选择保存位置…", "Select", file);
-  await until(async () => path.normalize(await exportPath.inputValue()).toLowerCase() === file.toLowerCase(), "selected save path");
+  await until(async () => path.toNamespacedPath(await exportPath.inputValue()).toLowerCase() === path.toNamespacedPath(file).toLowerCase(), "selected save path");
   await button(page, "导出工作配置").click();
   await until(() => fs.existsSync(file), "exported archive");
   const raw = fs.readFileSync(file, "utf8");

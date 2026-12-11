@@ -34,17 +34,32 @@ jobs:
           restore-keys: windows-msvc-release-1.97.1-${{ hashFiles('Cargo.lock') }}-
       - name: Build the x64 per-user installer
         working-directory: crates/smoke
-        run: npm exec --yes --package=@tauri-apps/cli@2.12.4 -- tauri build --ci -- --locked
+        shell: pwsh
+        env:
+          AUBRIDGE_BUILD_MODE: development
+          AUBRIDGE_BUILD_REVISION: ${{ github.sha }}
+        run: |
+          if ((git rev-parse HEAD) -ne $env:AUBRIDGE_BUILD_REVISION -or (git status --porcelain)) { throw 'Expected a clean checkout of the selected commit' }
+          $env:AUBRIDGE_BUILD_TREE = (git rev-parse 'HEAD^{tree}')
+          $env:AUBRIDGE_SOURCE_VERIFIED = '1'
+          npm exec --yes --package=@tauri-apps/cli@2.12.4 -- tauri build --ci -- --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (git status --porcelain) { throw 'The build modified its source checkout' }
       - name: Identify the installer and application
         shell: pwsh
         run: |
           $installers = @(Get-ChildItem target/release/bundle/nsis/*-setup.exe)
           if ($installers.Count -ne 1) { throw "Expected one NSIS installer" }
-          $payload = Get-Item target/release/aubridge.exe
+          # Tauri adds the NSIS bundle marker to the packaged EXE, then restores target/release.
+          $unpacked = Join-Path $env:RUNNER_TEMP 'aubridge-nsis-payload'
+          7z e -y "-o$unpacked" $installers[0].FullName -r aubridge.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $payload = Get-Item -LiteralPath (Join-Path $unpacked 'aubridge.exe')
           New-Item -ItemType Directory -Path windows-package | Out-Null
           Copy-Item $installers[0].FullName -Destination windows-package
           @{
             commit = (git rev-parse HEAD)
+            tree = (git rev-parse 'HEAD^{tree}')
             architecture = 'x86_64-pc-windows-msvc'
             installer = $installers[0].Name
             installer_sha256 = (Get-FileHash $installers[0]).Hash

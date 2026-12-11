@@ -37,10 +37,10 @@ try {
     $uninstaller = Get-Item -LiteralPath $uninstallPath
     $appPath = Join-Path $uninstaller.Directory.FullName $package.executable
     $app = Get-Item -LiteralPath $appPath
-    if ((Get-FileHash $app).Hash -ne $package.executable_sha256) { throw 'Installed executable digest mismatch' }
     $receipt.install = 'HKCU'
     $receipt.installed_executable_sha256 = (Get-FileHash $app).Hash
     Save-Receipt
+    if ($receipt.installed_executable_sha256 -ne $package.executable_sha256) { throw 'Installed executable digest mismatch' }
 
     $client = Join-Path $area 'Cherry-Studio-2.2.7-win-x64-portable.exe'
     $url = 'https://github.com/CherryHQ/cherry-studio/releases/download/v2.2.7/Cherry-Studio-2.2.7-win-x64-portable.exe'
@@ -70,6 +70,8 @@ try {
     }
     $env:AUBRIDGE_DESKTOP_BIN = $app.FullName
     $env:AUBRIDGE_WINDOWS_TEST_DIR = $area
+    $env:AUBRIDGE_WINDOWS_TEST_COMMIT = $commit
+    $env:AUBRIDGE_WINDOWS_TEST_TREE = $package.tree
     $env:AUBRIDGE_WINDOWS_TRANSFER = $transfer
     $env:AUBRIDGE_WINDOWS_UNC = $unc
     $env:AUBRIDGE_UI_EVIDENCE_DIR = (Resolve-Path $EvidenceDirectory).Path
