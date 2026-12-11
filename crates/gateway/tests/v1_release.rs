@@ -963,8 +963,11 @@ async fn paused_provider_is_excluded_until_explicitly_resumed_after_restart() {
         .unwrap();
     assert_eq!(response.headers()["x-aubridge-provider"], "plan");
     assert_eq!(plan.seen_bodies.lock().await.len(), 1);
+    drop(response);
+    drop(client);
     for task in [free_task, plan_task, restarted] {
         task.abort();
+        let _ = task.await;
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1442,8 +1445,11 @@ async fn free_only_group_keeps_same_model_subscription_out_of_fallback() {
         .unwrap();
     assert_eq!(response.headers()["x-aubridge-provider"], "plan");
     assert_eq!(plan.seen_bodies.lock().await.len(), 1);
+    drop(response);
+    drop(client);
     for task in [free_task, plan_task, restarted] {
         task.abort();
+        let _ = task.await;
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -4731,8 +4737,11 @@ async fn native_anthropic_partial_usage_counts_only_reported_tokens() {
         assert_eq!(persisted[0].outcome, outcome);
         assert_eq!(persisted[0].input_tokens, input);
         assert_eq!(persisted[0].output_tokens, output);
+        drop(client);
         upstream_task.abort();
         gateway_task.abort();
+        let _ = upstream_task.await;
+        let _ = gateway_task.await;
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -4893,8 +4902,11 @@ async fn named_group_skips_unready_and_incompatible_models_and_prefers_free() {
     assert!(paid.seen_bodies.lock().await.is_empty());
     let request: Value = serde_json::from_str(&free.seen_bodies.lock().await[0]).unwrap();
     assert_eq!(request["model"], MODEL);
+    drop(response);
+    drop(client);
     for task in [free_task, paid_task, gateway_task] {
         task.abort();
+        let _ = task.await;
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -5346,7 +5358,10 @@ async fn free_group_tries_a_sibling_then_the_subscription_then_recovers() {
     assert_eq!(row["attempts"][1]["requested_model"], "free-b");
     assert_eq!(row["attempts"][1]["chosen"], true);
     assert!(paid.seen_bodies.lock().await.is_empty());
+    drop(response);
+    drop(client);
     gateway_task.abort();
+    let _ = gateway_task.await;
 
     let state = GatewayState::from_manifests(manifests, "aubridge")
         .with_ledger(ledger::Ledger::open(&path).unwrap());
@@ -5375,8 +5390,11 @@ async fn free_group_tries_a_sibling_then_the_subscription_then_recovers() {
     assert_eq!(row["attempts"][0]["requested_model"], "free-a");
     assert_eq!(row["skipped"], json!([]));
     assert_eq!(paid.seen_bodies.lock().await.len(), 1);
+    drop(response);
+    drop(client);
     for task in [free_task, paid_task, gateway_task] {
         task.abort();
+        let _ = task.await;
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

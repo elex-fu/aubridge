@@ -2668,12 +2668,15 @@ async fn provider_key_source_tracks_saved_environment_and_missing_keys() {
     const ENV_KEY: &str = "round59-fixture-environment";
     const SAVED_KEY: &str = "round59-fixture-saved";
     if std::env::var_os(CHILD).is_none() {
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.env_clear();
+        #[cfg(windows)]
+        command.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+        let child = command
             .args([
                 "--exact",
                 "provider_key_source_tracks_saved_environment_and_missing_keys",
             ])
-            .env_clear()
             .env(CHILD, "1")
             .env("KEY_SOURCE_REMOTE", ENV_KEY)
             .env("KEY_SOURCE_BLANK", " \t")

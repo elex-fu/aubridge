@@ -234,6 +234,8 @@ pub(crate) fn system_settings() -> io::Result<PathBuf> {
         std::env::var_os("GEMINI_CLI_SYSTEM_SETTINGS_PATH"),
         if cfg!(target_os = "macos") {
             PathBuf::from("/Library/Application Support/GeminiCli/settings.json")
+        } else if cfg!(windows) {
+            PathBuf::from(r"C:\ProgramData\gemini-cli\settings.json")
         } else {
             PathBuf::from("/etc/gemini-cli/settings.json")
         },
@@ -655,18 +657,12 @@ mod tests {
     }
     #[test]
     fn relative_custom_context_configuration_is_not_assumed_safe() {
-        assert!(context_path(
-            Some("relative/trust.json".into()),
-            PathBuf::from("/default/trust.json")
-        )
-        .is_err());
+        let default = std::env::temp_dir().join("default/trust.json");
+        let custom = std::env::temp_dir().join("custom/trust.json");
+        assert!(context_path(Some("relative/trust.json".into()), default.clone()).is_err());
         assert_eq!(
-            context_path(
-                Some("/custom/trust.json".into()),
-                PathBuf::from("/default/trust.json")
-            )
-            .unwrap(),
-            PathBuf::from("/custom/trust.json")
+            context_path(Some(custom.clone().into_os_string()), default).unwrap(),
+            custom
         );
     }
 }

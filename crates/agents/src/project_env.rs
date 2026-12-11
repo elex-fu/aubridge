@@ -1,4 +1,6 @@
 //! Narrow, confirmed project dotenv additions and digest-owned undo (decision 53).
+#[cfg(windows)]
+mod windows;
 use crate::AgentsPaths;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -31,7 +33,7 @@ fn file_identity(metadata: &std::fs::Metadata) -> Identity {
         ino: metadata.ino(),
     }
 }
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn file_identity(_metadata: &std::fs::Metadata) -> Identity {
     Identity { dev: 0, ino: 0 }
 }
@@ -96,6 +98,11 @@ struct Receipt {
     before_digest: String,
     after_digest: String,
 }
+#[cfg(windows)]
+fn directory(path: &Path) -> io::Result<Identity> {
+    windows::open(path, true).map(|(_, identity)| identity)
+}
+#[cfg(not(windows))]
 fn directory(path: &Path) -> io::Result<Identity> {
     let meta = std::fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -130,26 +137,35 @@ fn verify_link_count(meta: &std::fs::Metadata) -> io::Result<()> {
         Err(conflict())
     }
 }
-#[cfg(not(unix))]
+#[cfg(not(any(windows, unix)))]
 fn verify_link_count(_: &std::fs::Metadata) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "safe project writes require Unix file identity",
     ))
 }
-fn read_file(path: &Path) -> io::Result<(Vec<u8>, Stamp)> {
+#[cfg(not(windows))]
+fn open_file(path: &Path) -> io::Result<(std::fs::File, Identity)> {
     let meta = std::fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(conflict());
     }
     verify_link_count(&meta)?;
-    if meta.len() > LIMIT {
-        return Err(invalid());
-    }
     let file = std::fs::File::open(path)?;
     let opened = file.metadata()?;
     if file_identity(&opened) != file_identity(&meta) {
         return Err(conflict());
+    }
+    Ok((file, file_identity(&opened)))
+}
+fn read_file(path: &Path) -> io::Result<(Vec<u8>, Stamp)> {
+    #[cfg(windows)]
+    let (file, identity) = windows::open(path, false)?;
+    #[cfg(not(windows))]
+    let (file, identity) = open_file(path)?;
+    let opened = file.metadata()?;
+    if opened.len() > LIMIT {
+        return Err(invalid());
     }
     let mut bytes = Vec::new();
     file.take(LIMIT + 1).read_to_end(&mut bytes)?;
@@ -164,7 +180,7 @@ fn read_file(path: &Path) -> io::Result<(Vec<u8>, Stamp)> {
     #[cfg(not(unix))]
     let mode = 0;
     let stamp = Stamp {
-        identity: file_identity(&opened),
+        identity,
         digest: digest(&bytes),
         mode,
     };
@@ -476,7 +492,13 @@ fn save_receipt(paths: &AgentsPaths, proof: &Receipt) -> io::Result<()> {
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
     }
     crate::atomic_write(&path, &serde_json::to_vec(proof).map_err(io::Error::other)?)?;
-    std::fs::File::open(parent)?.sync_all()
+    #[cfg(unix)]
+    return std::fs::File::open(parent)?.sync_all();
+    #[cfg(not(unix))]
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()
 }
 fn remove_receipt(paths: &AgentsPaths, project: &Path) -> io::Result<()> {
     match std::fs::remove_file(receipt_path(paths, project)) {
@@ -502,7 +524,10 @@ fn prepare_write(plan: &Plan, bytes: &[u8]) -> io::Result<Prepared> {
         std::process::id(),
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    let result = (|| {
+    #[cfg(windows)]
+    let mut file = windows::private_stage(&temp)?;
+    #[cfg(not(windows))]
+    let mut file = {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -510,7 +535,9 @@ fn prepare_write(plan: &Plan, bytes: &[u8]) -> io::Result<Prepared> {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&temp)?;
+        options.open(&temp)?
+    };
+    let result = (|| {
         file.write_all(bytes)?;
         file.flush()?;
         #[cfg(unix)]
@@ -543,7 +570,11 @@ fn publish(plan: &Plan, prepared: &Prepared) -> io::Result<Stamp> {
     {
         return Err(conflict());
     }
+    #[cfg(windows)]
+    windows::replace(&plan.target, &prepared.path)?;
+    #[cfg(not(windows))]
     std::fs::rename(&prepared.path, &plan.target)?;
+    #[cfg(unix)]
     std::fs::File::open(parent)?.sync_all()?;
     let (_, after) = read_file(&plan.target)?;
     if after != prepared.stamp {
@@ -651,12 +682,12 @@ pub fn apply(paths: &AgentsPaths, plan: &Plan) -> io::Result<()> {
             schema: 1,
             project: plan.project.clone(),
             project_identity: plan.project_identity.clone(),
-            target_relative: plan
-                .target
-                .strip_prefix(&plan.project)
-                .map_err(|_| conflict())?
-                .to_string_lossy()
-                .into_owned(),
+            target_relative: match plan.layer.as_str() {
+                "project_plain" => ".env",
+                "project_gemini" => ".gemini/.env",
+                _ => return Err(conflict()),
+            }
+            .into(),
             target_identity: plan.stamp.identity.clone(),
             prepared_identity: Some(prepared.stamp.identity.clone()),
             written_digest: digest(&bytes),
@@ -923,6 +954,39 @@ mod tests {
         std::fs::write(directory.join(".env"), b"UNRELATED=before\n").unwrap();
         symlink(&directory, f.project.join(".gemini")).unwrap();
         assert!(preview_add(&f.paths, &f.project, &f.project.join(".gemini/.env")).is_err());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_nested_dotenv_keeps_its_acl_and_rejects_linked_files() {
+        fn acl(path: &Path) -> Vec<u8> {
+            let result = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "(Get-Acl -LiteralPath $env:AUBRIDGE_FIXTURE_FILE).Sddl",
+                ])
+                .env("AUBRIDGE_FIXTURE_FILE", path)
+                .output()
+                .unwrap();
+            assert!(result.status.success() && !result.stdout.is_empty());
+            result.stdout
+        }
+        let f = fixture(b"LOCAL=unchanged\r\n");
+        let dir = f.project.join(".gemini");
+        std::fs::create_dir(&dir).unwrap();
+        let target = dir.join(".env");
+        std::fs::write(&target, b"LOCAL=unchanged\r\n").unwrap();
+        let original_acl = acl(&target);
+        let add = preview_add(&f.paths, &f.project, &target).unwrap();
+        apply(&f.paths, &add).unwrap();
+        assert_eq!(acl(&target), original_acl);
+        let undo = preview_undo(&f.paths, &f.project).unwrap();
+        apply(&f.paths, &undo).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"LOCAL=unchanged\r\n");
+        assert_eq!(acl(&target), original_acl);
+        std::fs::hard_link(&target, dir.join("other")).unwrap();
+        assert!(preview_add(&f.paths, &f.project, &target).is_err());
     }
     #[test]
     fn interrupted_add_promotion_recovers_ownership_without_an_env_backup() {

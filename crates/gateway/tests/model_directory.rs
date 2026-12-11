@@ -209,7 +209,9 @@ async fn complete_pages_survive_failures_restart_and_explicit_model_selection() 
         "partial pages replaced the complete directory"
     );
     assert_eq!(failed["fetched_at"], initial["fetched_at"]);
+    drop(saved);
     gateway.abort();
+    let _ = gateway.await;
     let restarted = make_state();
     assert_eq!(restarted.manifest("vendor").unwrap().free_models, ["last"]);
     assert_eq!(
@@ -221,8 +223,11 @@ async fn complete_pages_survive_failures_restart_and_explicit_model_selection() 
         catalog(&client, &base, false).await["models"],
         initial["models"]
     );
+    drop(client);
     gateway.abort();
     server.abort();
+    let _ = gateway.await;
+    let _ = server.await;
     std::fs::remove_dir_all(root).unwrap();
 }
 

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AgentRow, AgentValidationJob, AgentValidationSummary, deleteJson, fetchJson, postJson, readableActionError } from "./api";
 import { CopyBtn } from "./CopyButton";
+import { isAbsoluteLocalPath } from "./localPath";
 import { TaskView } from "./TaskView";
 
 type ProjectCheck = {
@@ -193,7 +194,7 @@ export function ProjectTask({ agent, canRun, loading, onReload, onBack, onBusyCh
         if (!unresolved) { setJobId(""); setJobHandle(""); setJob(null); setReadState("idle"); setNewPrepared(false); }
       }} />
     </label>
-    <p className="muted">在访达中选中原项目文件夹，按 Option + Command + C 复制路径后粘贴。</p>
+    <p className="muted">在文件管理器中打开项目文件夹，复制完整路径后粘贴。</p>
     {check && <div className="project-check-facts">
       <p>{check.project_alias} · {new Date(check.checked_at * 1000).toLocaleString()}</p>
       {check.env && <p>实际命中层级：{layers[check.env.layer] || "未知"} · 信任作用域：{trusts[check.env.trust] || "未知"} · 接入地址：{presence(check.env.base_key_present)} · 本地连接标识：{presence(check.env.api_key_present)}</p>}
@@ -218,12 +219,12 @@ export function ProjectTask({ agent, canRun, loading, onReload, onBack, onBusyCh
     {error && <p className="alert error" role="alert">{error}</p>}
     {currentPass && <p className="muted">实际来源与模型：{Array.from(new Set((job?.evidence?.requests || []).map(request => `${request.provider} / ${request.served_model}`))).join(" · ")} · {observedAt ? new Date(observedAt * 1000).toLocaleString() : "观测时间未知"}</p>}
     <div className="first-task-action">
-      {label === "复制正确启动命令" ? <div className="first-task-copy"><CopyBtn text={agent.launch_command || null} label={label} /></div> : <button className="button-primary" disabled={busy || loading && !running || Boolean(preview) || restoring && !running || (label === "开始新的原项目验证" ? !canRun || !consent : label === "只读检查项目" ? !path.trim().startsWith("/") : false)} onClick={() => {
+      {label === "复制正确启动命令" ? <div className="first-task-copy"><CopyBtn text={agent.launch_command || null} label={label} /></div> : <button className="button-primary" disabled={busy || loading && !running || Boolean(preview) || restoring && !running || (label === "开始新的原项目验证" ? !canRun || !consent : label === "只读检查项目" ? !isAbsoluteLocalPath(path) : false)} onClick={() => {
         if (running) void cancel(); else if (label === "重新读取任务状态") readAgain(); else if (label === "开始新的原项目验证") void start(); else if (label === "只读检查项目") void inspect();
       }}>{busy ? "处理中…" : label}</button>}
       {unresolved && !newPrepared && !running && <button className="ghost" disabled={busy || restoring} onClick={() => { setNewPrepared(true); }}>准备一次新的验证</button>}
       {unresolved && newPrepared && <button className="ghost" disabled={busy || restoring} onClick={() => { setNewPrepared(false); readAgain(); }}>重新读取原任务记录</button>}
-      {check && !running && <button className="ghost" disabled={busy || loading || unresolved && !newPrepared || !path.trim().startsWith("/")} onClick={() => void inspect()}>重新检查项目</button>}
+      {check && !running && <button className="ghost" disabled={busy || loading || unresolved && !newPrepared || !isAbsoluteLocalPath(path)} onClick={() => void inspect()}>重新检查项目</button>}
     </div>
     {agent.launch_command && <p className="muted">请先在选定项目目录打开终端，再运行：<code>{agent.launch_command}</code> <CopyBtn text={agent.launch_command} />。复制命令不会切换工作目录，也不会启动工具。</p>}
     {job?.reason && <p className="alert">任务结果：{taskReasons[job.reason] || "任务未完成，请核对项目、CLI 与来源状态"}（<code>{job.reason}</code>）</p>}

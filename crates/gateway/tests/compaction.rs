@@ -334,8 +334,11 @@ async fn refresh_switch_rebinds_new_checkpoints_but_never_replays_sealed_history
             switched,
             "late A refresh must not overwrite B"
         );
+        drop(reader);
+        drop(client);
         for task in [gateway_task, refresh_task, upstream_task] {
             task.abort();
+            let _ = task.await;
         }
         std::fs::remove_dir_all(root).unwrap();
     }

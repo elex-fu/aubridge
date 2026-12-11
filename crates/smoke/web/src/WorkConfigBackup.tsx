@@ -1,3 +1,4 @@
+import { isAbsoluteLocalPath } from "./localPath";
 import { useEffect, useRef, useState } from "react";
 import { ManualApp, ManualAppPreview, ManualReconnect } from "./ManualReconnect";
 import { chooseWorkConfigFile, CostIntent, fetchJson, postJson } from "./api";
@@ -34,7 +35,6 @@ type BackupView = RestoredCost & {
 type Preview = RestoredCost & { preview_id: string; digest: string; target_revision: string; payload: Payload; status: "awaiting_confirmation"; client_wiring_status: "intent_only" };
 
 // Final path and file validation run on the host before reading or writing.
-const absoluteArchivePath = (value: string) => /^(?:\/|[a-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/i.test(value.trim());
 
 const costLabel = (intent: CostIntent | null | undefined) => intent === "confirmed_free_only" ? "只用确认免费" : intent === "free_then_subscription" ? "免费优先，可用我的订阅" : intent === null ? "本机尚未选择费用意图" : "暂不可读取";
 const requestedCostLabel = (cost: RestoredCost) => cost.cost_intent_recorded === false ? "归档未记录，保留本机" : cost.requested_cost_intent === null ? "无待确认的恢复意图" : costLabel(cost.requested_cost_intent);
@@ -242,13 +242,13 @@ export function WorkConfigBackup({ onChanged, onOpenSources, onOpenAgents, onBus
       <p>导出来源、模型、手工应用名称和限额。凭据、会话和累计用量留在本机。请选择应用数据目录外的新文件名。</p>
       <p className="muted">选择保存位置后再点导出。也可以输入文件的完整路径，已有文件不会被覆盖。</p>
 <button disabled={busy || loading} onClick={()=>void chooseFile(true)}>选择保存位置…</button>
-    <div className="field"><label htmlFor="work-export-path">导出文件的绝对路径</label><div className="row"><input id="work-export-path" className="wide" placeholder="应用数据目录外的新文件路径" value={exportPath} disabled={busy} onChange={event => setExportPath(event.target.value)} /><button disabled={busy || loading || !absoluteArchivePath(exportPath)} onClick={() => void exportArchive()}>导出工作配置</button></div></div>
+    <div className="field"><label htmlFor="work-export-path">导出文件的绝对路径</label><div className="row"><input id="work-export-path" className="wide" placeholder="应用数据目录外的新文件路径" value={exportPath} disabled={busy} onChange={event => setExportPath(event.target.value)} /><button disabled={busy || loading || !isAbsoluteLocalPath(exportPath)} onClick={() => void exportArchive()}>导出工作配置</button></div></div>
     </TaskView></div>}
     {taskVisited.import && <div className="task-workspace-pane" hidden={task !== "import"}><TaskView title="从归档恢复工作配置" onBack={closeTask} busy={taskLocked}>
       <p>先预览并核对归档，再确认暂存；暂存不会立即改写生效来源或 CLI 文件。</p>
       <p className="muted">选择 JSON 备份后可以先预览。也可以输入文件的完整路径。</p>
     <button disabled={busy || loading || Boolean(view?.pending)} onClick={()=>void chooseFile(false)}>选择备份文件…</button>
-    <div className="field"><label htmlFor="work-import-path">要恢复的归档绝对路径</label><div className="row"><input id="work-import-path" className="wide" value={importPath} disabled={busy || Boolean(view?.pending)} onChange={event => { setImportPath(event.target.value); setPreview(null); }} /><button disabled={busy || loading || Boolean(view?.pending) || !absoluteArchivePath(importPath)} onClick={() => void inspect()}>预览归档</button></div></div>
+    <div className="field"><label htmlFor="work-import-path">要恢复的归档绝对路径</label><div className="row"><input id="work-import-path" className="wide" value={importPath} disabled={busy || Boolean(view?.pending)} onChange={event => { setImportPath(event.target.value); setPreview(null); }} /><button disabled={busy || loading || Boolean(view?.pending) || !isAbsoluteLocalPath(importPath)} onClick={() => void inspect()}>预览归档</button></div></div>
     </TaskView></div>}
     {taskVisited.pending && <div className="task-workspace-pane" hidden={task !== "pending"}><TaskView title="核对恢复费用与客户端意图" onBack={closeTask} busy={taskLocked}>
       {view && <><RestoredCostFacts cost={view} /><button className="ghost" disabled={busy || loading} onClick={onOpenSources}>{view.needs_cost_confirmation ? "去模型源确认费用范围" : "查看模型源费用范围"}</button></>}

@@ -16,6 +16,18 @@ pub(super) fn environment() -> BTreeMap<OsString, OsString> {
         "USER",
         "LOGNAME",
         "TMPDIR",
+        #[cfg(windows)]
+        "SystemRoot",
+        #[cfg(windows)]
+        "USERPROFILE",
+        #[cfg(windows)]
+        "LOCALAPPDATA",
+        #[cfg(windows)]
+        "APPDATA",
+        #[cfg(windows)]
+        "TEMP",
+        #[cfg(windows)]
+        "TMP",
         "LANG",
         "LC_ALL",
         "HTTPS_PROXY",

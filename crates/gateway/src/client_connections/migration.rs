@@ -442,6 +442,7 @@ mod tests {
                 .len(),
             1
         );
+        drop(recovered);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -562,6 +563,7 @@ mod tests {
             .agents
             .iter()
             .any(|row| row.id == "claude-code" && row.status == Status::Disabled));
+        drop(strict);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

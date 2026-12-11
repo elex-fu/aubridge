@@ -496,10 +496,13 @@ mod tests {
 
     #[test]
     fn candidates_include_the_plain_name() {
-        assert_eq!(
-            agents::readiness::candidates(std::path::Path::new("/tmp"), "claude"),
-            vec![PathBuf::from("/tmp/claude")]
-        );
+        let dir = std::env::temp_dir();
+        let expected = if cfg!(windows) {
+            vec![dir.join("claude"), dir.join("claude.exe")]
+        } else {
+            vec![dir.join("claude")]
+        };
+        assert_eq!(agents::readiness::candidates(&dir, "claude"), expected);
     }
     #[test]
     fn short_probe_rejects_plain_text_without_exact_acknowledgement() {

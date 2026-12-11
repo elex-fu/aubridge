@@ -1650,6 +1650,7 @@ mod tests {
         // 重开库:表结构幂等,历史仍在。
         let l = Ledger::open(&path).unwrap();
         assert_eq!(l.quota_history(None, 0).unwrap().len(), 5);
+        drop(l);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -13,3 +13,6 @@ sha2 = { workspace = true }
 rusqlite = { workspace = true }
 jsonc-parser = { version = "0.34", features = ["cst", "serde"] }
 toml = "1.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_Security_Authorization"] }

@@ -252,6 +252,7 @@ mod tests {
             .unwrap();
         assert!(!home.join(".codex/aubridge.config.toml").exists());
         assert_eq!(fs::read_to_string(config).unwrap(), original);
+        drop(disabled);
         fs::remove_dir_all(home).unwrap();
     }
 
