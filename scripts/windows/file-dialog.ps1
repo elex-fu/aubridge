@@ -73,32 +73,16 @@ do {
 } while ([DateTime]::UtcNow -lt $deadline)
 if ($window -eq [IntPtr]::Zero) { throw 'The application did not open a native file dialog' }
 $dialog = [System.Windows.Automation.AutomationElement]::FromHandle($window)
-function Click-DialogControl($control, [IntPtr]$dialogWindow = $window) {
+function Click-DialogControl($control) {
     $box = $control.Current.BoundingRectangle
-    if (-not [CommonDialog]::Click($dialogWindow,[int]($box.X + $box.Width / 2),[int]($box.Y + $box.Height / 2))) {
+    if (-not [CommonDialog]::Click($window,[int]($box.X + $box.Width / 2),[int]($box.Y + $box.Height / 2))) {
         throw 'The file dialog is blocked by another window'
-    }
-}
-function Confirm-MissingDesktopNotice {
-    $ui = [Windows.Automation.AutomationElement]
-    $scope = [Windows.Automation.TreeScope]::Descendants
-    $notice = $dialog.FindFirst($scope,[Windows.Automation.PropertyCondition]::new($ui::NameProperty,'Location is not available'))
-    if (-not $notice -or $notice.Current.ClassName -ne '#32770') { return }
-    $body = $notice.FindFirst($scope,[Windows.Automation.PropertyCondition]::new($ui::AutomationIdProperty,'ContentText'))
-    $desktop = Join-Path $env:AUBRIDGE_WINDOWS_TEST_DIR 'target\Desktop'
-    if (-not $body -or -not $body.Current.Name.StartsWith("$desktop is unavailable.")) { throw 'Windows reported an unexpected unavailable location' }
-    $ok = $notice.FindFirst($scope,[Windows.Automation.PropertyCondition]::new($ui::NameProperty,'OK'))
-    if ($ok -and $ok.Current.IsEnabled -and (Test-WindowBounds $ok.Current.BoundingRectangle)) {
-        Save-WindowEvidence $notice 'missing-desktop-notice'
-        Click-DialogControl $ok ([IntPtr]$notice.Current.NativeWindowHandle)
-        Start-Sleep -Milliseconds 180
     }
 }
 function Wait-DialogControl([string[]]$automationIds, [string]$className) {
     $ui = [Windows.Automation.AutomationElement]
     $class = [Windows.Automation.PropertyCondition]::new($ui::ClassNameProperty,$className)
     do {
-        Confirm-MissingDesktopNotice
         foreach ($automationId in $automationIds) {
             $id = [Windows.Automation.PropertyCondition]::new($ui::AutomationIdProperty,$automationId)
             $condition = [Windows.Automation.AndCondition]::new($id,$class)

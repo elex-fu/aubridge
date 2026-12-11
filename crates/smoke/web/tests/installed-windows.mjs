@@ -110,8 +110,8 @@ async function desktop(label) {
 }
 async function openInstalledWindow({ label, data, profile, provider, webview, port, args }) {
   const child = startProcess(app, ["--edge-webview-switches=" + args], {
-    // Exercise recovery when the destination account has no Desktop or Downloads.
-    ...windowsProfile(profile, label === "target" ? ["Documents"] : undefined),
+    // Windows Shell needs its Desktop. Exercise the application's Documents fallback when Downloads is absent.
+    ...windowsProfile(profile, label === "target" ? ["Desktop", "Documents"] : undefined),
     AUBRIDGE_CLAUDE_BIN: process.env.AUBRIDGE_CLAUDE_BIN,
     CLAUDE_CONFIG_DIR: provider,
     WEBVIEW2_USER_DATA_FOLDER: webview,
