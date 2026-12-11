@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { CostIntent, fetchJson, postJson } from "./api";
+import { ManualApp, ManualAppPreview, ManualReconnect } from "./ManualReconnect";
+import { chooseWorkConfigFile, CostIntent, fetchJson, postJson } from "./api";
 import { Dialog } from "./Dialog";
 import { TaskView } from "./TaskView";
 
@@ -11,6 +12,7 @@ type Payload = {
   paused_providers: string[];
   chatgpt_login_source: string;
   client_wiring: WiringIntent[];
+  manual_apps?: ManualApp[];
 };
 type RestoredCost = {
   requested_cost_intent: CostIntent | null;
@@ -23,12 +25,16 @@ type BackupView = RestoredCost & {
   restore_id?: string | null;
   target_revision: string;
   restored_client_wiring_intents: WiringIntent[];
+  restored_manual_apps?: ManualApp[];
   client_wiring_status: "intent_only";
   pending: { payload: Payload; archive_digest: string; bound_sources: string[] } | null;
   dormant?: { payload: Payload; archive_digest: string; bound_sources: string[] }[] | null;
   sources: { id: string; base: string; auth: string; protocol: string; kind: string; expected_identity: string; credential_source: string; credential_status: "bound" | "unconfirmed"; can_supply_key?: boolean }[];
 };
 type Preview = RestoredCost & { preview_id: string; digest: string; target_revision: string; payload: Payload; status: "awaiting_confirmation"; client_wiring_status: "intent_only" };
+
+// Final path and file validation run on the host before reading or writing.
+const absoluteArchivePath = (value: string) => /^(?:\/|[a-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/i.test(value.trim());
 
 const costLabel = (intent: CostIntent | null | undefined) => intent === "confirmed_free_only" ? "只用确认免费" : intent === "free_then_subscription" ? "免费优先，可用我的订阅" : intent === null ? "本机尚未选择费用意图" : "暂不可读取";
 const requestedCostLabel = (cost: RestoredCost) => cost.cost_intent_recorded === false ? "归档未记录，保留本机" : cost.requested_cost_intent === null ? "无待确认的恢复意图" : costLabel(cost.requested_cost_intent);
@@ -65,7 +71,8 @@ function PayloadPreview({ payload }: { payload: Payload }) {
     {!payload.groups.length && <p className="muted">没有分组。</p>}
     {Object.entries(payload.model_selections).map(([id, models]) => <p key={id}>{id}：{models.join(" · ") || "未选择"}</p>)}
     <p>登录来源偏好：{payload.chatgpt_login_source || "未指定"}；不包含登录凭据或写回授权。</p>
-    <h3>客户端连接意图</h3>
+    <ManualAppPreview apps={payload.manual_apps}/>
+    <h3>受管工具连接意图</h3>
     <WiringIntentList intents={payload.client_wiring} />
   </div>;
 }
@@ -128,6 +135,10 @@ export function WorkConfigBackup({ onChanged, onOpenSources, onOpenAgents, onBus
   const paused = view?.pending?.payload.paused_providers || [];
   const readyToPromote = Boolean(view?.pending && view.sources.filter(source => !paused.includes(source.id)).every(source => source.credential_status === "bound"));
   const restoreId = view?.restore_id;
+  const chooseFile = (save: boolean) => mutate(async () => {
+    const path = await chooseWorkConfigFile(save);
+    if (alive.current && path !== null) { if (save) setExportPath(path); else {setImportPath(path); setPreview(null);} }
+  });
   const exportArchive = () => mutate(async () => {
     const result = await postJson<{ status: string; path: string }>("/admin/work-config/export", { path: exportPath.trim() });
     if (result.status !== "exported") throw new Error("导出回执未确认");
@@ -188,7 +199,7 @@ export function WorkConfigBackup({ onChanged, onOpenSources, onOpenAgents, onBus
   const remainingSources = view?.sources.filter(source => !paused.includes(source.id) && source.credential_status !== "bound").length ?? 0;
   const keySource = view?.sources.find(source => `${source.id}:${source.expected_identity}` === keyTarget);
   return <section className="panel" aria-labelledby="work-config-title">
-    <div className="panel-heading"><h3 id="work-config-title" tabIndex={-1}>同机工作配置备份与恢复</h3><button className="ghost" disabled={busy || loading} onClick={() => { setError(""); void read().catch(() => setError("状态暂不可读，请重试。")); }}>重新读取状态</button></div>
+    <div className="panel-heading"><h3 id="work-config-title" tabIndex={-1}>工作配置备份与应用重连</h3><button className="ghost" disabled={busy || loading} onClick={() => { setError(""); void read().catch(() => setError("状态暂不可读，请重试。")); }}>重新读取状态</button></div>
     <p className="muted">保存来源、模型、分组和连接意图到应用数据目录外。不包含凭据、登录写回授权、会话或账本；恢复后需确认本机凭据与真实工具任务。</p>
     {error && <p className="alert error" role="alert">{error}</p>}
     {receipt && <p role="status">{receipt}</p>}
@@ -198,6 +209,7 @@ export function WorkConfigBackup({ onChanged, onOpenSources, onOpenAgents, onBus
     {loading && !view && <p role="status">正在读取恢复状态…</p>}
     {view?.pending && <><p role="status">恢复待完成。暂存来源不参与自动推理；已暂停的来源保持休眠。</p>{!restoreId && <p role="alert">当前恢复回执不可用，请重新读取；确认回执前不能提交恢复。</p>}</>}
     <div className="task-workspace-pane" hidden={task !== null}>
+    {!task && !view?.pending && !!view?.restored_manual_apps?.length && <ManualReconnect key={view.target_revision} apps={view.restored_manual_apps} revision={view.target_revision} onOpenAgents={onOpenAgents} onReload={()=>{void read().catch(()=>setError("无法重新读取恢复状态，请重试。"));}}/>}
     <div className="button-row"><button disabled={busy || loading} onClick={() => openTask("export")}>导出工作配置</button><button disabled={busy || loading || Boolean(view?.pending)} onClick={() => openTask("import")}>从归档恢复</button></div>
     {view?.pending && <div className="settings-backup-next">
       <p className="muted">{view.sources.length} 个归档来源，{paused.length} 个保持暂停。完整端点与凭据来源在确认任务中逐项核对。</p>
@@ -227,14 +239,16 @@ export function WorkConfigBackup({ onChanged, onOpenSources, onOpenAgents, onBus
     </div>}
     </TaskView></div>}
     {taskVisited.export && <div className="task-workspace-pane" hidden={task !== "export"}><TaskView title="导出工作配置" onBack={closeTask} busy={taskLocked}>
-      <p>导出来源、模型与连接意图，不包含凭据、会话或账本；请选择应用数据目录外的新文件名。</p>
-      <p className="muted">可在访达选中文件或目录，按 Option + Command + C 复制路径。导出时在目录路径后添加新文件名，例如 config-backup.json。</p>
-<div className="field"><label htmlFor="work-export-path">导出文件的绝对路径</label><div className="row"><input id="work-export-path" className="wide" placeholder="应用数据目录外的新文件路径" value={exportPath} disabled={busy} onChange={event => setExportPath(event.target.value)} /><button disabled={busy || loading || !exportPath.trim().startsWith("/")} onClick={() => void exportArchive()}>导出工作配置</button></div></div>
+      <p>导出来源、模型、手工应用名称和限额。凭据、会话和累计用量留在本机。请选择应用数据目录外的新文件名。</p>
+      <p className="muted">选择保存位置后再点导出。也可以输入文件的完整路径，已有文件不会被覆盖。</p>
+<button disabled={busy || loading} onClick={()=>void chooseFile(true)}>选择保存位置…</button>
+    <div className="field"><label htmlFor="work-export-path">导出文件的绝对路径</label><div className="row"><input id="work-export-path" className="wide" placeholder="应用数据目录外的新文件路径" value={exportPath} disabled={busy} onChange={event => setExportPath(event.target.value)} /><button disabled={busy || loading || !absoluteArchivePath(exportPath)} onClick={() => void exportArchive()}>导出工作配置</button></div></div>
     </TaskView></div>}
     {taskVisited.import && <div className="task-workspace-pane" hidden={task !== "import"}><TaskView title="从归档恢复工作配置" onBack={closeTask} busy={taskLocked}>
       <p>先预览并核对归档，再确认暂存；暂存不会立即改写生效来源或 CLI 文件。</p>
-      <p className="muted">可在访达选中归档，按 Option + Command + C 复制路径。</p>
-    <div className="field"><label htmlFor="work-import-path">要恢复的归档绝对路径</label><div className="row"><input id="work-import-path" className="wide" value={importPath} disabled={busy || Boolean(view?.pending)} onChange={event => { setImportPath(event.target.value); setPreview(null); }} /><button disabled={busy || loading || Boolean(view?.pending) || !importPath.trim().startsWith("/")} onClick={() => void inspect()}>预览归档</button></div></div>
+      <p className="muted">选择 JSON 备份后可以先预览。也可以输入文件的完整路径。</p>
+    <button disabled={busy || loading || Boolean(view?.pending)} onClick={()=>void chooseFile(false)}>选择备份文件…</button>
+    <div className="field"><label htmlFor="work-import-path">要恢复的归档绝对路径</label><div className="row"><input id="work-import-path" className="wide" value={importPath} disabled={busy || Boolean(view?.pending)} onChange={event => { setImportPath(event.target.value); setPreview(null); }} /><button disabled={busy || loading || Boolean(view?.pending) || !absoluteArchivePath(importPath)} onClick={() => void inspect()}>预览归档</button></div></div>
     </TaskView></div>}
     {taskVisited.pending && <div className="task-workspace-pane" hidden={task !== "pending"}><TaskView title="核对恢复费用与客户端意图" onBack={closeTask} busy={taskLocked}>
       {view && <><RestoredCostFacts cost={view} /><button className="ghost" disabled={busy || loading} onClick={onOpenSources}>{view.needs_cost_confirmation ? "去模型源确认费用范围" : "查看模型源费用范围"}</button></>}

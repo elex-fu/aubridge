@@ -24,6 +24,8 @@ pub struct Payload {
     pub paused_providers: Vec<String>,
     pub chatgpt_login_source: String,
     pub client_wiring: Vec<WiringIntent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual_apps: Vec<ManualApp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_intent: Option<crate::usage_policy::CostIntent>,
 }
@@ -58,6 +60,7 @@ pub struct WiringIntent {
     pub enabled: bool,
     pub model: String,
 }
+pub use manifest::client_budget::ManualApp;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingRestore {
@@ -85,10 +88,12 @@ impl Archive {
         payload.sources.sort_by(|a, b| a.id.cmp(&b.id));
         payload.paused_providers.sort();
         payload.client_wiring.sort_by(|a, b| a.agent.cmp(&b.agent));
+        payload.manual_apps.sort_by(|a, b| a.id.cmp(&b.id));
+        let version = if payload.manual_apps.is_empty() { 1 } else { 2 };
         let sha256 = digest(&bytes(&payload)?);
         bytes(&Self {
             format: "aubridge-work-config".into(),
-            version: 1,
+            version,
             payload,
             sha256,
         })
@@ -99,7 +104,10 @@ impl Archive {
         }
         let value = strict_json(input)?;
         let archive: Self = serde_json::from_value(value).map_err(invalid_json)?;
-        if archive.format != "aubridge-work-config" || archive.version != 1 {
+        if archive.format != "aubridge-work-config"
+            || !matches!(archive.version, 1 | 2)
+            || (archive.version == 1 && !archive.payload.manual_apps.is_empty())
+        {
             return Err(invalid("不支持的工作配置归档版本"));
         }
         archive.payload.validate()?;
@@ -156,6 +164,15 @@ impl Payload {
     pub fn validate(&self) -> io::Result<()> {
         if self.sources.len() > 256 || self.groups.len() > 256 || self.client_wiring.len() > 4 {
             return Err(invalid("归档条目过多"));
+        }
+        let mut app_ids = BTreeSet::new();
+        if self.manual_apps.len() > 4096
+            || self
+                .manual_apps
+                .iter()
+                .any(|a| !a.valid() || !app_ids.insert(&a.id))
+        {
+            return Err(invalid("手工应用清单包含无效编号、重复条目或无效限额"));
         }
         let mut ids = BTreeSet::new();
         let mut models = BTreeSet::new();
@@ -535,6 +552,9 @@ fn reject_symlink(path: &Path) -> io::Result<()> {
 }
 pub fn export(destination: &Path, app_dir: &Path, content: &[u8]) -> io::Result<()> {
     Archive::decode(content)?;
+    if !destination.is_absolute() {
+        return Err(invalid("请选择文件的完整绝对路径"));
+    }
     let parent = destination
         .parent()
         .ok_or_else(|| invalid("备份路径缺少父目录"))?

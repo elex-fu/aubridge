@@ -15,7 +15,7 @@ type History = {
   next?: string | null; usage?: Usage[] | null;
 };
 
-async function readHistory(client: string, signal: AbortSignal, filters: Record<string, string> = {}) {
+export async function readHistory(client: string, signal: AbortSignal, filters: Record<string, string> = {}) {
   const query = new URLSearchParams({ client_id: client, limit: "20", ...filters });
   const page = await fetchJson<History>(`/admin/gateway?${query}`, { signal, cache: "no-store" });
   if (page.history_status !== "available" || !Array.isArray(page.requests) ||
@@ -30,8 +30,8 @@ function outcomeLabel(outcome: string) {
   return outcome === "failed" ? "失败" : fmtRouteReason(outcome);
 }
 
-function ReceiptDetail({ client, requestId, onSources, onAppCosts }: {
-  client: string; requestId: string; onSources: () => void; onAppCosts: () => void;
+export function ReceiptDetail({ client, requestId, onSources, onAppCosts }: {
+  client: string; requestId: string; onSources?: () => void; onAppCosts?: () => void;
 }) {
   const [detail, setDetail] = useState<History | null>(null);
   const [error, setError] = useState(false);
@@ -59,11 +59,12 @@ function ReceiptDetail({ client, requestId, onSources, onAppCosts }: {
       <p role="status">这份连接下没有找到该请求。请核对请求 ID，已清除的历史无法再关联。</p> :
       <>
         <p>{fmtTime(row.ts)} · {outcomeLabel(row.outcome)} · 网关记录的来源 {row.provider || "未记录"} · 请求模型 {row.model || "未记录"} · 服务模型 {row.served_model || "未记录"}</p>
-        {row.outcome.startsWith("client-") && <p className="alert">请核对此应用的用量保护和重置时间。其他应用的授权不受影响。</p>}
+        {["client-token-limit","client-call-limit"].includes(row.outcome) && <p className="alert">请核对此应用的用量保护和重置时间。其他应用的授权不受影响。</p>}
+        {row.outcome === "client-model-denied" && <p className="alert">这个应用没有获准使用请求中的模型。请在应用连接设置中核对允许的模型，把其中一个模型 ID 填回原应用。</p>}
         {guidance && <div className="alert">这次请求已到达本机网关。{guidance}
-          <button className="ghost" onClick={appFreeOnly ? onAppCosts : onSources}>{appFreeOnly ? "查看此应用费用范围" : "查看模型源与费用"}</button>
+          {(appFreeOnly ? onAppCosts : onSources) && <button className="ghost" onClick={appFreeOnly ? onAppCosts : onSources}>{appFreeOnly ? "查看此应用费用范围" : "查看模型源与费用"}</button>}
         </div>}
-        <RequestTrace decision={row} />
+        <p>请求用途 {row.purpose ?? "未知（客户端未提供）"}</p><RequestTrace decision={row} />
         <h4>本次用量</h4>
         {detail.usage?.length ? <ul className="client-usage-list">{detail.usage.map((usage, index) => <li key={index}>
           <strong>{usage.provider || "未知来源"} / {usage.model || "未知模型"}</strong>

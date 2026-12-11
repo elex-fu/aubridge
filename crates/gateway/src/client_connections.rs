@@ -99,6 +99,63 @@ impl Registry {
 }
 
 impl GatewayState {
+    /// The work-config handler owns agents_io. The database commit precedes publication.
+    pub(crate) fn issue_restored_app(
+        &self,
+        app: &credentials::work_config_backup::ManualApp,
+    ) -> Result<serde_json::Value, String> {
+        if !app.valid() || app.disabled {
+            return Err("原应用已停用或信息无效，不会签发凭据".into());
+        }
+        let secret = format!(
+            "{SECRET_PREFIX}{}",
+            crate::runtime::random_token().map_err(|_| "无法生成应用凭据")?
+        );
+        let hash = verifier(&secret);
+        let mut ledger = self
+            .ledger
+            .as_ref()
+            .ok_or("应用账本不可用")?
+            .lock()
+            .map_err(|_| "应用账本不可用")?;
+        let mut registry = self
+            .client_connections
+            .write()
+            .map_err(|_| "应用连接不可用")?;
+        if matches!(registry.mode, Mode::Unavailable) {
+            return Err("本机应用状态不可用".into());
+        }
+        if registry.connections.contains_key(&app.id) {
+            return Err("本机已有相同编号的连接，请在应用页核对，不会覆盖或重新签发".into());
+        }
+        let connection = ledger
+            .create_protected_client(app, &hash, crate::upstream::unix_now() as i64)
+            .map_err(|_| "未能连同原限额保存本机连接，没有签发凭据")?;
+        registry.publish(connection.clone(), Some(hash));
+        Ok(json!({"connection":connection,"secret":secret}))
+    }
+    pub(crate) fn model_permitted(&self, client: Option<&str>, model: &str) -> bool {
+        let Some(id) = client else { return true };
+        let Ok(r) = self.client_connections.read() else {
+            return false;
+        };
+        let Some(c) = r.connections.get(id) else {
+            return false;
+        };
+        !matches!(r.mode, Mode::Unavailable)
+            && c.disabled_at.is_none()
+            && c.allowed_models.as_ref().is_none_or(|list| {
+                list.iter().any(|m| m == model) && self.group_of(model).is_none()
+            })
+    }
+    pub(crate) fn listed_client_models(&self, headers: &axum::http::HeaderMap) -> Vec<String> {
+        let client = crate::diagnostics::client_id(headers);
+        self.models()
+            .into_iter()
+            .filter(|m| self.model_permitted(client, m))
+            .collect()
+    }
+
     pub(crate) fn active_client_count(&self) -> Option<usize> {
         let registry = self.client_connections.read().ok()?;
         if matches!(registry.mode, Mode::Unavailable) {
@@ -232,6 +289,9 @@ pub(crate) fn routes(state: Arc<GatewayState>) -> Router {
         .route("/admin/client-connections/mode", post(migration::cutover))
         .route("/admin/client-connections/{id}/disable", post(disable))
         .route("/admin/client-connections/{id}/rotate", post(rotate))
+        .route("/admin/client-connections/{id}/rename", post(rename))
+        .route("/admin/client-connections/{id}/archive", post(archive))
+        .route("/admin/client-connections/{id}/models", post(model_scope))
         .route(
             "/admin/client-connections/{id}/cost-scope",
             post(set_cost_scope),
@@ -288,6 +348,7 @@ async fn list(State(state): State<Arc<GatewayState>>) -> Response {
     if state.ledger.is_none() {
         return unavailable();
     }
+    let literal_models = state.literal_models();
     let address_change = state.previous_port.map(|previous_port| {
         json!({
             "previous": format!("http://127.0.0.1:{previous_port}/v1"),
@@ -311,6 +372,7 @@ async fn list(State(state): State<Arc<GatewayState>>) -> Response {
         [("cache-control", "no-store")],
         Json(json!({
             "mode": mode,
+            "literal_models": literal_models,
             "connections": connections,
             "latest_receipts": latest,
             "budgets": budgets,
@@ -339,6 +401,9 @@ struct CostScopeEdit {
 
 enum Change {
     Create(Create),
+    Archive(String, i64, bool),
+    Models(String, i64, Option<Vec<String>>),
+    Rename(String, i64, String),
     Disable(String, i64),
     Rotate(String, i64),
     CostScope(String, CostScopeEdit),
@@ -361,6 +426,76 @@ async fn create(State(state): State<Arc<GatewayState>>, Json(input): Json<Create
         }),
     )
     .await
+}
+
+#[derive(Deserialize)]
+struct Rename {
+    expected_revision: i64,
+    name: String,
+}
+async fn rename(
+    State(state): State<Arc<GatewayState>>,
+    Path(id): Path<String>,
+    Json(input): Json<Rename>,
+) -> Response {
+    let name = input.name.trim();
+    if name.is_empty() || name.chars().count() > 80 || input.name.contains(char::is_control) {
+        return error(StatusCode::BAD_REQUEST, "invalid-client-name");
+    }
+    run_change(
+        state,
+        Change::Rename(id, input.expected_revision, name.to_owned()),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct ArchiveEdit {
+    expected_revision: i64,
+    archived: bool,
+}
+async fn archive(
+    State(s): State<Arc<GatewayState>>,
+    Path(id): Path<String>,
+    Json(v): Json<ArchiveEdit>,
+) -> Response {
+    run_change(s, Change::Archive(id, v.expected_revision, v.archived)).await
+}
+#[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum ModelEdit {
+    All {
+        expected_revision: i64,
+    },
+    Selected {
+        expected_revision: i64,
+        models: Vec<String>,
+    },
+}
+async fn model_scope(
+    State(s): State<Arc<GatewayState>>,
+    Path(id): Path<String>,
+    Json(v): Json<ModelEdit>,
+) -> Response {
+    let (rev, list) = match v {
+        ModelEdit::All { expected_revision } => (expected_revision, None),
+        ModelEdit::Selected {
+            expected_revision,
+            models,
+        } => (expected_revision, Some(models)),
+    };
+    if !manifest::client_budget::valid_models(list.as_deref()) {
+        return error(StatusCode::BAD_REQUEST, "invalid-model-scope");
+    }
+    if let Some(v) = &list {
+        let known = s.literal_models();
+        if v.iter()
+            .any(|m| !known.contains(m) || s.group_of(m).is_some())
+        {
+            return error(StatusCode::BAD_REQUEST, "unknown-literal-model");
+        }
+    }
+    run_change(s, Change::Models(id, rev, list)).await
 }
 
 async fn disable(
@@ -398,7 +533,10 @@ fn change(state: &GatewayState, change: Change) -> Response {
         return unavailable();
     };
     let create = matches!(change, Change::Create(_));
-    let update_scope = matches!(change, Change::CostScope(..));
+    let metadata_only = matches!(
+        change,
+        Change::CostScope(..) | Change::Rename(..) | Change::Models(..) | Change::Archive(..)
+    );
     let secret = if matches!(change, Change::Create(..) | Change::Rotate(..)) {
         match crate::runtime::random_token() {
             Ok(random) => Some(format!("{SECRET_PREFIX}{random}")),
@@ -440,6 +578,9 @@ fn change(state: &GatewayState, change: Change) -> Response {
             hash.as_deref().expect("create verifier"),
             now,
         ),
+        Change::Models(id, rev, models) => ledger.set_client_models(&id, rev, models.as_deref()),
+        Change::Archive(id, rev, archived) => ledger.archive_client(&id, rev, archived),
+        Change::Rename(id, revision, name) => ledger.rename_client(&id, revision, &name),
         Change::Rotate(id, revision) | Change::Disable(id, revision) => {
             ledger.mutate_client(&id, revision, hash.as_deref(), now)
         }
@@ -449,7 +590,7 @@ fn change(state: &GatewayState, change: Change) -> Response {
     };
     match result {
         Ok(connection) => {
-            if update_scope {
+            if metadata_only {
                 registry
                     .connections
                     .insert(connection.id.clone(), connection.clone());

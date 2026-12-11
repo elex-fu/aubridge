@@ -2355,7 +2355,7 @@ impl GatewayState {
     }
 
     /// manifests 聚合的字面模型(sort + dedup,不含自动别名/分组名)。
-    fn literal_models(&self) -> Vec<String> {
+    pub(crate) fn literal_models(&self) -> Vec<String> {
         let mut models: Vec<String> = self
             .routing_sources()
             .into_iter()

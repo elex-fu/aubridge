@@ -2,7 +2,7 @@
 //! request. Clearing receipt history must never reset these counters or reuse a grant.
 use crate::{Accounting, ClientConnectionError, Ledger, UsageRecord};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::BTreeMap;
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
@@ -30,36 +30,7 @@ pub(super) fn check_schema(conn: &Connection) -> rusqlite::Result<()> {
     .map(|_| ())
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Policy {
-    pub daily_tokens: Option<u64>,
-    pub monthly_tokens: Option<u64>,
-    pub daily_calls: Option<u64>,
-    pub monthly_calls: Option<u64>,
-    pub monthly_usd_alert: Option<f64>,
-    pub stop_at_tokens: bool,
-}
-
-impl Policy {
-    pub fn valid(&self) -> bool {
-        [
-            self.daily_tokens,
-            self.monthly_tokens,
-            self.daily_calls,
-            self.monthly_calls,
-        ]
-        .into_iter()
-        .flatten()
-        .all(|n| n <= 1_000_000_000_000)
-            && self
-                .monthly_usd_alert
-                .is_none_or(|v| v.is_finite() && v > 0.0 && v <= 1_000_000_000.0)
-            && (!self.stop_at_tokens
-                || self.daily_tokens.is_some()
-                || self.monthly_tokens.is_some())
-    }
-}
+pub use manifest::client_budget::Policy;
 
 #[derive(Default, Debug, Serialize)]
 pub struct Window {

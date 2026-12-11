@@ -321,6 +321,14 @@ fn workspace_stamp(path: &Path) -> Result<u64, NativeIssue> {
     let m = fs::metadata(path).map_err(|_| NativeIssue::WorkspaceMissing)?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut h);
+    if !m.is_dir() {
+        return Err(NativeIssue::WorkspaceMissing);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        m.creation_time().hash(&mut h);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

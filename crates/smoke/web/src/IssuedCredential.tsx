@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { CopyBtn } from "./CopyButton";
 
-export function IssuedCredential({ secret, endpoint, onForget }: { secret: string; endpoint: string; onForget: () => void }) {
+export function IssuedCredential({ secret, endpoint, onForget, model="aubridge" }: { model?: string; secret: string; endpoint: string; onForget: () => void }) {
   const [visible, setVisible] = useState(false);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
@@ -21,9 +21,9 @@ export function IssuedCredential({ secret, endpoint, onForget }: { secret: strin
       const models = response.ok ? await response.json() : null;
       if (pending.current !== request) return;
       setMessage(response.status === 401 || response.status === 403 ? "本机网关拒绝了这份凭据。请重新读取连接状态，核对是否已换发或停用。" :
-        response.ok && Array.isArray(models?.data) && models.data.some((m: { id?: string } | null) => m?.id === "aubridge")
-          ? "本机网关已接受这份凭据，并列出了 aubridge 模型。尚未验证外部应用配置或模型回复。" :
-          "未能确认这份凭据可读取 aubridge 模型。请检查代理状态后重试。");
+        response.ok && Array.isArray(models?.data) && models.data.some((m: { id?: string } | null) => m?.id === model)
+          ? `本机网关已接受这份凭据，并列出了 ${model} 模型。尚未验证外部应用配置或模型回复。` :
+          `未能确认这份凭据可读取 ${model} 模型。请检查来源或此应用的模型范围后重试。`);
     } catch {
       if (pending.current === request) setMessage("未能读取本机模型列表。请检查网关是否运行，再重新检查。");
     } finally {

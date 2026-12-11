@@ -80,7 +80,7 @@ pub(crate) fn models(state: Arc<GatewayState>, headers: HeaderMap) -> Response<B
         return error_response(StatusCode::UNAUTHORIZED, "Missing or invalid gateway key");
     }
     let models = state
-        .models()
+        .listed_client_models(&headers)
         .iter()
         .map(|id| {
             json!({"name":format!("models/{id}"),"displayName":id,
@@ -110,7 +110,11 @@ pub(crate) async fn route(
     ) {
         return error_response(StatusCode::NOT_FOUND, "Unknown model action");
     }
-    if !state.models().iter().any(|id| id == model) {
+    // Authenticated generation uses forwarding's shared permission check and receipt.
+    // A restricted application cannot use this path to discover unlisted models.
+    if state.model_permitted(crate::diagnostics::client_id(&headers), model)
+        && !state.models().iter().any(|id| id == model)
+    {
         return error_response(StatusCode::NOT_FOUND, "Model is not configured");
     }
     let input = match translate::gemini_input::GeminiInput::parse(model, operation, &body) {

@@ -22,6 +22,7 @@ export function fmtUtil(p: { util_5h?: number | null; util_7d?: number | null })
 const ROUTE_REASONS: Record<string, string> = {
   "ok": "成功",
   "client-token-limit": "本应用已达到 token 提醒值，已暂停新请求",
+  "client-model-denied": "此应用未获准使用所选模型",
   "client-call-limit": "本应用已达到请求次数上限",
   "client-usage-pending": "本应用还有请求等待结算",
   "client-usage-unknown": "厂商未完整报告用量，已暂停本应用的新请求",

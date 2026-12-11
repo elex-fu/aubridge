@@ -37,6 +37,7 @@ export interface AnalyticsReport {
   window: AnalyticsWindow;
   summary: AnalyticsMetrics;
   days: AnalyticsDay[];
+  applications: {id:string;name:string|null;requests:number;ok:number;input:number|null;output:number|null;missing_tokens:number}[];
   groups: { agents: AnalyticsGroup[]; providers: AnalyticsGroup[]; models: AnalyticsGroup[] };
   comparison: null | {
     window: AnalyticsWindow; summary: AnalyticsMetrics;

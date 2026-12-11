@@ -625,7 +625,7 @@ async fn models_route(state: Arc<GatewayState>, headers: HeaderMap) -> Response<
     if diagnostics::agent(&headers).is_none() {
         return unauthorized();
     }
-    let models: Vec<String> = state.models();
+    let models = state.listed_client_models(&headers);
     let facts = state.model_facts();
     Json(serde_json::json!({
         "object": "list",
@@ -1343,6 +1343,12 @@ fn routing_preview_route(
     // Ignore session headers and leave the current round-robin turn available.
     let purpose = match (client_access, client_id.as_deref()) {
         (_, Some(id)) if state.client_free_only(id, true).is_some() => {
+            if !state.model_permitted(Some(id), &request.model) {
+                return error_response(
+                    StatusCode::FORBIDDEN,
+                    "此应用未获准使用该模型，请核对应用的模型范围",
+                );
+            }
             route_plan::PlanPurpose::ApplicationPreview(id)
         }
         (_, Some(_)) => {

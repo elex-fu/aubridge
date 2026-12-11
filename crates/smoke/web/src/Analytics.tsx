@@ -1,3 +1,4 @@
+import { AppReceiptAnalytics } from "./AppReceiptAnalytics";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { fetchJson } from "./api";
 import { TaskView } from "./TaskView";
@@ -174,18 +175,18 @@ function Comparison({ report }: { report: AnalyticsReport }) {
     <p className="analytics-footnote">只显示服务端已经证明可比的变化；有历史行不等于保留完整。不可比仍可导出当前汇总。</p>
   </section>;
 }
-type Dimension = "agents" | "providers" | "models";
-const dimensions: { id: Dimension; label: string }[] = [{ id: "agents", label: "按工具" }, { id: "providers", label: "按来源" }, { id: "models", label: "按模型" }];
+type Dimension = "applications" | "agents" | "providers" | "models";
+const dimensions: { id: Dimension; label: string }[] = [{ id: "applications", label: "按应用" }, { id: "agents", label: "按工具" }, { id: "providers", label: "按来源" }, { id: "models", label: "按模型" }];
 function groupLabel(group: AnalyticsGroup): string { return group.other ? "其余分组" : group.key == null ? "未记录 / 未确认" : group.key; }
 function Groups({ report, dimension, onChange, onSelect }: { report: AnalyticsReport; dimension: Dimension; onChange: (dimension: Dimension) => void; onSelect: (index: number) => void }) {
-  const groups = report.groups[dimension];
+  const groups = dimension === "applications" ? [] : report.groups[dimension];
   return <section className="panel analytics-groups"><div className="section-head"><h3>独立分组</h3><nav className="task-workspace-nav" aria-label="统计分组维度">
     {dimensions.map(item => <button key={item.id} className="ghost" aria-pressed={dimension === item.id} onClick={() => onChange(item.id)}>{item.label}</button>)}
-  </nav></div><p className="muted">请求按网关记录的选中来源 / 服务模型归组（型号可能回退到发出模型）；用量按每次调用所报告的来源 / 模型独立归组。同名行也不是一一关联。</p>
+  </nav></div>{dimension === "applications" ? <AppReceiptAnalytics key={report.window.start+"-"+report.window.end} report={report}/> : <><p className="muted">请求按网关记录的选中来源 / 服务模型归组（型号可能回退到发出模型）；用量按每次调用所报告的来源 / 模型独立归组。同名行也不是一一关联。</p>
     {groups.length ? <table><thead><tr><th scope="col">{dimensions.find(item => item.id === dimension)?.label}</th><th scope="col">请求记录</th><th scope="col">独立用量记录</th><th scope="col">说明</th></tr></thead>
       <tbody>{groups.map((group, index) => <tr key={`${group.other}:${group.key ?? "unknown"}:${index}`}><th scope="row">{groupLabel(group)}</th>
         <td>{count(group.requests.total)}</td><td>{count(group.usage.records)}</td><td><button id={`analytics-group-${dimension}-${index}`} className="ghost" onClick={() => onSelect(index)}>查看此组汇总</button></td></tr>)}</tbody></table> : <p className="empty-state">此范围没有可呈现的分组。</p>}
-    <p className="analytics-footnote">每维最多 20 组，超出单列“其余分组”；未记录不是“其余”。选择分组不会新增交叉过滤或请求 / 用量 join。</p>
+    <p className="analytics-footnote">每维最多 20 组，超出单列“其余分组”；未记录不是“其余”。选择分组不会新增交叉过滤或请求 / 用量 join。</p></>}
   </section>;
 }
 
@@ -217,7 +218,7 @@ export function Analytics({ onBack, backLabel = "返回请求记录", onOpenRequ
   const [compare, setCompare] = useState(false);
   const [rangeError, setRangeError] = useState("");
   const [downloadNote, setDownloadNote] = useState("");
-  const [dimension, setDimension] = useState<Dimension>("agents");
+  const [dimension, setDimension] = useState<Dimension>("applications");
   const [selectedGroup, setSelectedGroup] = useState<number | null>(null);
   const observed = useAnalytics(range, compare);
   const query = analyticsQuery(range, compare);
@@ -246,7 +247,7 @@ export function Analytics({ onBack, backLabel = "返回请求记录", onOpenRequ
     } catch { setDownloadNote("汇总导出未完成，请重新读取后再试。"); }
   };
   const report = observed.report;
-  const group = report && selectedGroup != null ? report.groups[dimension][selectedGroup] : null;
+  const group = report && selectedGroup != null && dimension !== "applications" ? report.groups[dimension][selectedGroup] : null;
   const backToReport = () => {
     const focusId = `analytics-group-${dimension}-${selectedGroup}`;
     setSelectedGroup(null);

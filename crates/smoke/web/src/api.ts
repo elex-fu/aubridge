@@ -26,6 +26,12 @@ export function readableActionError(error: unknown, fallback?: string): string {
   return fallback || message;
 }
 
+export async function chooseWorkConfigFile(save: boolean): Promise<string | null> {
+  const core = (window as Window & { __TAURI__?: { core: TauriCore } }).__TAURI__?.core;
+  if (!core) throw new Error("当前窗口无法打开系统文件选择器，可手动输入绝对路径。");
+  return core.invoke<string | null>("choose_work_config_file", { save });
+}
+
 export interface DesktopUpdateStatus {
   state: "not_configured" | "checking" | "current" | "available" | "preparing" | "ready" | "busy" | "installing" | "installed" | "rolled_back" | "failed";
   version: string | null;

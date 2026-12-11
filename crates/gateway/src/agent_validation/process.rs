@@ -213,16 +213,25 @@ fn configure(
     Ok(c)
 }
 struct ProcessGroup(Option<u32>);
+
+#[cfg(unix)]
+fn group_kill_command(pid: u32) -> std::process::Command {
+    let mut cmd = std::process::Command::new("/bin/kill");
+    cmd.arg("-KILL");
+    // Linux kill(1) parses a negative group ID as another option without this delimiter.
+    #[cfg(target_os = "linux")]
+    cmd.arg("--");
+    cmd.arg(format!("-{pid}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         #[cfg(unix)]
         if let Some(pid) = self.0 {
-            let _ = std::process::Command::new("/bin/kill")
-                .args(["-KILL", &format!("-{pid}")])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            let _ = group_kill_command(pid).status();
         }
     }
 }
@@ -241,11 +250,7 @@ async fn read_bounded(stream: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u
 async fn kill_group(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
-        let _ = tokio::process::Command::new("/bin/kill")
-            .args(["-KILL", &format!("-{pid}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+        let _ = tokio::process::Command::from(group_kill_command(pid))
             .status()
             .await;
     }

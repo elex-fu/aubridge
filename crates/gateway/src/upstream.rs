@@ -104,6 +104,9 @@ pub(crate) fn count_gemini(
     headers: &HeaderMap,
 ) -> Response<Body> {
     let req = &input.request;
+    if !state.model_permitted(crate::diagnostics::client_id(headers), &req.model) {
+        return ClientError::ModelScope.response(Input::Gemini(input));
+    }
     let valid =
         translate::media::check(req, translate::media::Wire::Messages, true).and_then(|_| {
             translate::media::validate_urls(req, |url| {
@@ -270,6 +273,10 @@ async fn forward_input(
     let claude_continuation = crate::claude_cli::continuation(req);
     let cost_access = CostAccess::from_headers(client_headers);
     let registered = matches!(cost_access, CostAccess::Application(_));
+    if !state.model_permitted(log.decision.client_id.as_deref(), &req.model) {
+        log.finish("client-model-denied");
+        return ClientError::ModelScope.response(input);
+    }
     let raw = match input {
         Input::Responses(r) => Some(r.original()),
         Input::Compact(c) => Some(&c.raw),
@@ -527,6 +534,10 @@ async fn forward_input(
         }
         if deferred_context {
             log.skipped.retain(|entry| !entry.context_for(candidate));
+        }
+        if !state.model_permitted(log.decision.client_id.as_deref(), &candidate.model) {
+            log.finish("client-model-denied");
+            return ClientError::ModelScope.response(input);
         }
         let id = &candidate.manifest.id;
         let now = unix_now();
@@ -973,6 +984,9 @@ pub(crate) async fn count_tokens(
     headers: &HeaderMap,
     body: &str,
 ) -> Response<Body> {
+    if !state.model_permitted(crate::diagnostics::client_id(headers), &req.model) {
+        return ClientError::ModelScope.response(Input::Messages(body));
+    }
     let validation =
         translate::media::check(req, translate::media::Wire::Messages, true).and_then(|_| {
             translate::media::validate_urls(req, |url| {
@@ -2498,6 +2512,7 @@ impl<'a> From<&'a Candidate> for FailureSource<'a> {
 enum ClientError {
     Budget(&'static str, u64),
     CostPolicy(&'static str),
+    ModelScope,
     Attachment(&'static str),
     InvalidRequest,
     ModelNotFound,
@@ -2516,6 +2531,7 @@ impl ClientError {
         match self {
             Self::Budget(code, _) => code,
             Self::CostPolicy(reason) => reason,
+            Self::ModelScope => "client-model-denied",
             Self::Attachment(reason) => reason,
             Self::InvalidRequest => "invalid_request",
             Self::ModelNotFound => "model_not_found",
@@ -2543,6 +2559,7 @@ impl ClientError {
                     _ => "Aubridge could not read its usage ledger. 本次未发往厂商。请打开 Aubridge 检查用量记录后重试。",
                 },
             ),
+            Self::ModelScope => (StatusCode::FORBIDDEN,"permission_error","此应用未获准使用该模型。请在应用连接中核对模型范围，再在原应用选择获准的模型。"),
             Self::CostPolicy(reason) => (
                 StatusCode::FORBIDDEN,
                 "permission_error",

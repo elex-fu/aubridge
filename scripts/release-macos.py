@@ -43,7 +43,7 @@ def build(output_dir, *, mode="development", profile="release"):
                       "target": run(["rustc", "-vV"], cwd=source, env=env).split("host: ")[1].splitlines()[0],
                       "tauri_cli": run(["cargo", "tauri", "--version"], cwd=source, env=env)}
         # The checked-out source determines the contract, including when packaging an older commit.
-        for name in ("client_auth_contract", "client_cost_contract"):
+        for name in ("client_auth_contract", "client_cost_contract", "client_model_contract"):
             contract = source / "crates/ledger" / name.replace("_", "-")
             if contract.is_file():
                 build_info[name] = contract.read_text().strip()

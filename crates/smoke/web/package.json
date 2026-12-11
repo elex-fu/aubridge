@@ -5,6 +5,7 @@
   "scripts": {
     "build": "tsc && vite build",
     "test:onboarding:macos": "node tests/onboarding-macos.mjs",
+    "test:management:macos": "node tests/management-macos.mjs",
     "test:cherry:macos": "node tests/cherry-macos.mjs"
   },
   "dependencies": {

@@ -6,8 +6,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use credentials::usage_policy::CostIntent;
 use credentials::work_config_backup::{
-    self as backup, Archive, Group, Payload, PendingRestore, RestorePlan, Source, SourceKind, Undo,
-    WiringIntent,
+    self as backup, Archive, Group, ManualApp, Payload, PendingRestore, RestorePlan, Source,
+    SourceKind, Undo, WiringIntent,
 };
 use manifest::schema::{AuthKind, Manifest, WireProtocol};
 use serde::Deserialize;
@@ -56,6 +56,9 @@ struct Request {
     #[serde(default)]
     confirm_key_write: bool,
     key: Option<String>,
+    app_id: Option<String>,
+    #[serde(default)]
+    confirm_fresh_usage: bool,
 }
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -111,6 +114,21 @@ fn pending(document: &Value) -> Result<PendingRestore, String> {
 fn io<T>(value: std::io::Result<T>) -> Result<T, String> {
     value.map_err(err)
 }
+fn archive_file_error(error: std::io::Error, saving: bool) -> String {
+    use std::io::ErrorKind;
+    match (error.kind(), saving) {
+        (ErrorKind::AlreadyExists, true) => "该位置已有同名文件。请换个名称，原文件已保留。".into(),
+        (ErrorKind::NotFound, true) => "找不到保存目录。请重新选择一个已有文件夹。".into(),
+        (ErrorKind::NotFound, false) => {
+            "没有找到这份备份。请重新选择 JSON 文件，当前配置未改变。".into()
+        }
+        (ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem, true) => {
+            "此位置无法写入备份。请选择有写入权限的文件夹。".into()
+        }
+        (ErrorKind::PermissionDenied, false) => "无法读取这份备份。请核对文件的读取权限。".into(),
+        _ => error.to_string(),
+    }
+}
 fn need<'a>(value: &'a Option<String>, name: &str) -> Result<&'a str, String> {
     value.as_deref().ok_or_else(|| format!("缺少 {name}"))
 }
@@ -137,7 +155,7 @@ pub(crate) async fn route(
         .map_err(err)
         .and_then(|request| state.work_config_action(&action, request));
     match result {
-        Ok(view) => Json(view).into_response(),
+        Ok(view) => ([("cache-control", "no-store")], Json(view)).into_response(),
         Err(message) => (StatusCode::CONFLICT, Json(json!({"error":message}))).into_response(),
     }
 }
@@ -160,26 +178,45 @@ impl GatewayState {
                 }
                 Ok(view)
             }
+            "reconnect-app" => {
+                if !request.confirm_fresh_usage
+                    || request.target_revision.as_deref() != Some(rev(&document)?.as_str())
+                    || document
+                        .get("pending_work_config_restore")
+                        .is_some_and(|v| !v.is_null())
+                {
+                    return Err("请重新核对已应用的清单与本机重新计数规则".into());
+                }
+                let apps = manual_intents(&document)?;
+                let app = apps
+                    .get(need(&request.app_id, "应用编号")?)
+                    .ok_or("未在已恢复的手工应用清单中找到该编号")?;
+                self.issue_restored_app(app)
+            }
             "export" => {
                 let path = request.path.ok_or("请选择备份路径")?;
                 let payload = self.backup_payload(&document)?;
+                let scope = if payload.manual_apps.is_empty() {
+                    "same_machine_work_config"
+                } else {
+                    "work_config_with_app_reconnection"
+                };
                 let encoded = io(Archive::encode(payload))?;
-                io(backup::export(
-                    &path,
-                    config.parent().ok_or("应用目录不可用")?,
-                    &encoded,
-                ))?;
+                backup::export(&path, config.parent().ok_or("应用目录不可用")?, &encoded)
+                    .map_err(|e| archive_file_error(e, true))?;
                 Ok(
-                    json!({"status":"exported","path":path,"scope":"same_machine_work_config","credentials_exported":false}),
+                    json!({"status":"exported","path":path,"scope":scope,"credentials_exported":false}),
                 )
             }
             "preview" => {
                 let path = request
                     .path
-                    .ok_or("请选择归档")?
+                    .filter(|p| p.is_absolute())
+                    .ok_or("请选择归档的完整绝对路径")?
                     .canonicalize()
-                    .map_err(err)?;
-                let content = io(backup::read_archive_file(&path))?;
+                    .map_err(|e| archive_file_error(e, false))?;
+                let content =
+                    backup::read_archive_file(&path).map_err(|e| archive_file_error(e, false))?;
                 let archive = io(Archive::decode(&content))?;
                 let plan = io(RestorePlan::preview(&archive, &document, &presets()))?;
                 for source in &plan.pending.payload.sources {
@@ -474,6 +511,10 @@ impl GatewayState {
             .transpose()?
             .map(|restore| restore.payload.cost_intent);
         let mut view = json!({"status":if pending.is_some(){"restore_pending"}else{"idle"},"pending":pending,"sources":sources,"dormant":document.get("dormant_work_config_restores"),"target_revision":rev(document)?,"workspace_status":"not_verified","restored_client_wiring_intents":intents,"client_wiring_status":"intent_only"});
+        let apps = manual_intents(document)?;
+        if !apps.is_empty() {
+            view["restored_manual_apps"] = json!(apps.into_values().collect::<Vec<_>>());
+        }
         merge_view(
             &mut view,
             self.cost_restore_view(
@@ -581,7 +622,29 @@ impl GatewayState {
                 sources.push(source(manifest, SourceKind::Preset));
             }
         }
+        let mut manual_apps = manual_intents(document)?;
+        let store = self.ledger.as_ref().ok_or("应用账本不可用，未导出清单")?;
+        let rows = store
+            .lock()
+            .map_err(|_| "应用账本不可用")?
+            .manual_client_policies()
+            .map_err(err)?;
+        for (c, policy) in rows {
+            manual_apps.insert(
+                c.id.clone(),
+                ManualApp {
+                    id: c.id,
+                    name: c.name,
+                    disabled: c.disabled_at.is_some(),
+                    free_only: c.free_only,
+                    archived: c.archived,
+                    allowed_models: c.allowed_models,
+                    policy,
+                },
+            );
+        }
         let mut payload = Payload {
+            manual_apps: manual_apps.into_values().collect(),
             sources,
             groups: settings
                 .model_groups
@@ -903,6 +966,19 @@ impl GatewayState {
             ),
             ("pending_work_config_restore".into(), None),
         ]);
+        if !pending.payload.manual_apps.is_empty() {
+            let mut apps = manual_intents(document)?;
+            for app in &pending.payload.manual_apps {
+                apps.insert(app.id.clone(), app.clone());
+            }
+            if apps.len() > 4096 {
+                return Err("本机手工重连清单过大".into());
+            }
+            changes.insert(
+                "restored_manual_apps".into(),
+                Some(json!(apps.into_values().collect::<Vec<_>>())),
+            );
+        }
         match pending.payload.cost_intent {
             Some(CostIntent::ConfirmedFreeOnly) => {
                 changes.insert(
@@ -1060,6 +1136,24 @@ impl GatewayState {
             });
     }
 }
+fn manual_intents(document: &Value) -> Result<BTreeMap<String, ManualApp>, String> {
+    let list: Vec<ManualApp> = document
+        .get("restored_manual_apps")
+        .map(|v| serde_json::from_value(v.clone()).map_err(err))
+        .transpose()?
+        .unwrap_or_default();
+    let mut items = BTreeMap::new();
+    if list.len() > 4096 {
+        return Err("本机手工重连清单过大".into());
+    }
+    for app in list {
+        if !app.valid() || items.insert(app.id.clone(), app).is_some() {
+            return Err("本机手工重连清单无效".into());
+        }
+    }
+    Ok(items)
+}
+
 fn merge_view(target: &mut Value, fields: Value) {
     if let (Some(target), Some(fields)) = (target.as_object_mut(), fields.as_object()) {
         target.extend(fields.clone());
@@ -1148,6 +1242,7 @@ mod tests {
                     dir.join("isolated-auth.json"),
                     dir.join("isolated-config.toml"),
                 ))
+                .with_ledger(ledger::Ledger::open(":memory:").unwrap())
                 .with_settings(dir.join("config.json"), dir.join("stash"))
                 .with_key_store(keys.clone());
             Self { dir, state, keys }
@@ -1171,6 +1266,7 @@ mod tests {
             model_selections: BTreeMap::new(),
             paused_providers: vec![],
             chatgpt_login_source: "codex".into(),
+            manual_apps: Vec::new(),
             client_wiring: vec![],
             cost_intent: None,
         }
@@ -1220,6 +1316,79 @@ mod tests {
         assert_eq!(archive.payload.groups[0].members, vec!["gpt-6.1-sol"]);
         assert_eq!(f.state.manifest("chatgpt").unwrap(), before);
         std::fs::remove_file(destination).unwrap();
+    }
+    #[test]
+    fn manual_reconnect_preserves_limits_only_after_explicit_confirmation() {
+        let origin = Fixture::new(BTreeMap::new(), &[]);
+        let target = Fixture::new(BTreeMap::new(), &[]);
+        let app = ManualApp {
+            id: "one".into(),
+            name: "same".into(),
+            disabled: false,
+            free_only: true,
+            archived: true,
+            allowed_models: Some(vec!["one-model".into()]),
+            policy: manifest::client_budget::Policy {
+                daily_calls: Some(1),
+                ..Default::default()
+            },
+        };
+        let original_hash = "a".repeat(64);
+        {
+            let mut db = origin.state.ledger.as_ref().unwrap().lock().unwrap();
+            db.create_protected_client(&app, &original_hash, 20)
+                .unwrap();
+            db.create_client("two", "same", &"b".repeat(64), 20)
+                .unwrap();
+            db.mutate_client("two", 1, None, 21).unwrap();
+        }
+        let v = origin
+            .state
+            .backup_payload(&backup::read_document(&origin.dir.join("config.json")).unwrap())
+            .unwrap();
+        assert_eq!(v.manual_apps.len(), 2);
+        assert!(!String::from_utf8(Archive::encode(v.clone()).unwrap())
+            .unwrap()
+            .contains(&original_hash));
+        let staged = target.stage(v);
+        let call = |id: &str, confirmed: bool| {
+            let status = target.action("status", json!({})).unwrap();
+            target.action("reconnect-app",json!({"app_id":id,"target_revision":status["target_revision"],"confirm_fresh_usage":confirmed}))
+        };
+        assert!(call("one", true).is_err());
+        target.action("promote",json!({"restore_id":staged["restore_id"],"target_revision":staged["target_revision"]})).unwrap();
+        assert!(call("two", true).is_err());
+        assert!(call("one", false).is_err());
+        assert!(target
+            .action(
+                "reconnect-app",
+                json!({"app_id":"one","target_revision":"old","confirm_fresh_usage":true})
+            )
+            .is_err());
+        let issued = call("one", true).unwrap();
+        let secret = issued["secret"].as_str().unwrap();
+        assert!(target.state.inference_caller(Some(secret)).is_some());
+        assert!(origin.state.inference_caller(Some(secret)).is_none());
+        assert!(call("one", true).is_err());
+        {
+            let db = target.state.ledger.as_ref().unwrap().lock().unwrap();
+            let (c, p) = db.manual_client_policies().unwrap().pop().unwrap();
+            assert!(c.free_only && c.archived);
+            assert_eq!(c.allowed_models, app.allowed_models);
+            assert_eq!(p, app.policy);
+            assert_eq!(db.client_budget(&c.id, 50).unwrap().day.calls, 0);
+        }
+        let persisted = backup::read_document(&target.dir.join("config.json"))
+            .unwrap()
+            .to_string();
+        assert!(!persisted.contains(secret));
+        assert!(
+            target.action("status", json!({})).unwrap()["restored_manual_apps"]
+                .as_array()
+                .unwrap()
+                .len()
+                == 2
+        );
     }
     #[test]
     fn explicit_strict_cost_intent_survives_export_restore_and_restart() {

@@ -16,6 +16,8 @@ pub struct ClientConnection {
     pub rotated_at: Option<i64>,
     pub disabled_at: Option<i64>,
     pub free_only: bool,
+    pub archived: bool,
+    pub allowed_models: Option<Vec<String>>,
 }
 
 pub struct ClientConnectionRecord {
@@ -131,10 +133,16 @@ pub(super) fn migrate(tx: &Transaction<'_>, fresh_mode: &str) -> rusqlite::Resul
         (1, 2) => {
             read_mode(tx)?;
         }
+        (5, 3) => {
+            read_mode(tx)?;
+            tx.prepare("SELECT free_only,archived,allowed_models FROM client_connections LIMIT 0")?;
+            return super::client_budget::check_schema(tx);
+        }
         (4, 3) => {
             read_mode(tx)?;
             tx.prepare("SELECT free_only FROM client_connections LIMIT 0")?;
-            return super::client_budget::check_schema(tx);
+            super::client_budget::check_schema(tx)?;
+            return migrate_models(tx);
         }
         (3, 3) => {
             read_mode(tx)?;
@@ -160,7 +168,12 @@ fn migrate_cost_scope(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         "ALTER TABLE client_connections ADD COLUMN free_only INTEGER NOT NULL
            DEFAULT 0 CHECK(free_only IN (0,1));
          PRAGMA user_version=4;",
-    )
+    )?;
+    migrate_models(tx)
+}
+fn migrate_models(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch("ALTER TABLE client_connections ADD COLUMN archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1));
+        ALTER TABLE client_connections ADD COLUMN allowed_models TEXT; PRAGMA user_version=5;")
 }
 
 fn read_mode(conn: &Connection) -> rusqlite::Result<String> {
@@ -186,6 +199,17 @@ fn metadata(row: &Row<'_>) -> rusqlite::Result<ClientConnection> {
         rotated_at: row.get("rotated_at")?,
         disabled_at: row.get("disabled_at")?,
         free_only,
+        archived: row.get("archived")?,
+        allowed_models: {
+            let raw: Option<String> = row.get("allowed_models")?;
+            let list: Option<Vec<String>> = raw
+                .map(|v| serde_json::from_str(&v).map_err(|_| rusqlite::Error::InvalidQuery))
+                .transpose()?;
+            if !manifest::client_budget::valid_models(list.as_deref()) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            list
+        },
     })
 }
 
@@ -243,6 +267,29 @@ impl Ledger {
         rows.collect()
     }
 
+    /// Reads no credential verifiers, history or usage counters.
+    pub fn manual_client_policies(
+        &self,
+    ) -> rusqlite::Result<Vec<(ClientConnection, crate::client_budget::Policy)>> {
+        let mut stmt=self.conn.prepare("SELECT c.id,c.name,c.kind,c.revision,c.created_at,c.rotated_at,c.disabled_at,c.free_only,c.archived,c.allowed_models,b.policy
+          FROM client_connections c LEFT JOIN client_budget_config b ON c.id=b.client WHERE c.kind='generic' ORDER BY c.id")?;
+        let rows = stmt.query_map([], |row| {
+            let encoded: Option<String> = row.get("policy")?;
+            let policy = encoded
+                .map(|s| {
+                    serde_json::from_str::<crate::client_budget::Policy>(&s)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)
+                })
+                .transpose()?
+                .unwrap_or_default();
+            if !policy.valid() {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            Ok((metadata(row)?, policy))
+        })?;
+        rows.collect()
+    }
+
     pub fn create_client(
         &mut self,
         id: &str,
@@ -250,24 +297,148 @@ impl Ledger {
         hash: &str,
         now: i64,
     ) -> Result<ClientConnection, ClientConnectionError> {
+        self.create_protected_client(
+            &manifest::client_budget::ManualApp {
+                id: id.into(),
+                name: name.into(),
+                disabled: false,
+                free_only: false,
+                archived: false,
+                allowed_models: None,
+                policy: Default::default(),
+            },
+            hash,
+            now,
+        )
+    }
+
+    /// Publish a usable key only after all limits have been committed.
+    pub fn create_protected_client(
+        &mut self,
+        app: &manifest::client_budget::ManualApp,
+        hash: &str,
+        now: i64,
+    ) -> Result<ClientConnection, ClientConnectionError> {
+        let id = &app.id;
+        let policy = &app.policy;
+        let models = app
+            .allowed_models
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        if app.disabled || !app.valid() {
+            return Err(ClientConnectionError::Conflict);
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let inserted = tx.execute(
-            "INSERT INTO client_connections (id, name, kind, revision, credential_hash, created_at)
-               SELECT ?1, ?2, 'generic', 1, ?3, ?4
+            "INSERT INTO client_connections (id, name, kind, revision, credential_hash, created_at, free_only, archived, allowed_models)
+               SELECT ?1, ?2, 'generic', 1, ?3, ?4, ?5, ?6, ?7
                WHERE NOT EXISTS (SELECT 1 FROM pending_client_migrations
                                   WHERE id=?1 OR credential_hash=?3)",
-            params![id, name, hash, now],
+            params![id, app.name, hash, now, app.free_only,app.archived,models],
         )?;
         if inserted != 1 {
             return Err(ClientConnectionError::Conflict);
+        }
+        if policy != &crate::client_budget::Policy::default() {
+            let encoded =
+                serde_json::to_string(policy).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            tx.execute(
+                "INSERT INTO client_budget_config(client,revision,policy) VALUES(?1,1,?2)",
+                params![id, encoded],
+            )?;
         }
         let connection = get_connection(&tx, id)?;
         tx.commit()?;
         Ok(connection)
     }
 
+    pub fn archive_client(
+        &mut self,
+        id: &str,
+        revision: i64,
+        archived: bool,
+    ) -> Result<ClientConnection, ClientConnectionError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = get_connection(&tx, id)?;
+        if row.revision != revision {
+            return Err(ClientConnectionError::Conflict);
+        }
+        if row.archived != archived {
+            tx.execute(
+                "UPDATE client_connections SET archived=?2,revision=revision+1 WHERE id=?1",
+                params![id, archived],
+            )?;
+        }
+        let row = get_connection(&tx, id)?;
+        tx.commit()?;
+        Ok(row)
+    }
+    pub fn set_client_models(
+        &mut self,
+        id: &str,
+        revision: i64,
+        models: Option<&[String]>,
+    ) -> Result<ClientConnection, ClientConnectionError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = get_connection(&tx, id)?;
+        if row.kind != "generic"
+            || row.disabled_at.is_some()
+            || row.revision != revision
+            || !manifest::client_budget::valid_models(models)
+        {
+            return Err(ClientConnectionError::Conflict);
+        }
+        if row.allowed_models.as_deref() != models {
+            let json = models
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            tx.execute(
+                "UPDATE client_connections SET allowed_models=?2,revision=revision+1 WHERE id=?1",
+                params![id, json],
+            )?;
+        }
+        let row = get_connection(&tx, id)?;
+        tx.commit()?;
+        Ok(row)
+    }
+    /// Renaming only changes the label. Rotation, counters and credential verification stay intact.
+    pub fn rename_client(
+        &mut self,
+        id: &str,
+        expected_revision: i64,
+        name: &str,
+    ) -> Result<ClientConnection, ClientConnectionError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = get_connection(&tx, id)?;
+        if current.kind != "generic"
+            || current.revision != expected_revision
+            || name.trim().is_empty()
+            || name.chars().count() > 80
+            || name.contains(char::is_control)
+        {
+            return Err(ClientConnectionError::Conflict);
+        }
+        if current.name != name {
+            tx.execute(
+                "UPDATE client_connections SET name=?2,revision=revision+1 WHERE id=?1",
+                params![id, name],
+            )?;
+        }
+        let updated = get_connection(&tx, id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
     pub fn mutate_client(
         &mut self,
         id: &str,
@@ -527,6 +698,61 @@ mod tests {
             assert!(db
                 .set_client_cost_scope("a", disabled.revision, false)
                 .is_err());
+        });
+    }
+
+    #[test]
+    fn v4_registered_connections_keep_verifier_limits_and_usage_on_v5() {
+        with_database(|path| {
+            let hash = "e".repeat(64);
+            let mut old = Connection::open(path).unwrap();
+            let tx = old.transaction().unwrap();
+            tx.execute_batch(SCHEMA).unwrap();
+            tx.execute_batch(MIGRATION_SCHEMA).unwrap();
+            super::super::client_budget::migrate(&tx).unwrap();
+            tx.execute_batch("ALTER TABLE client_connections ADD COLUMN free_only INTEGER NOT NULL DEFAULT 0 CHECK(free_only IN (0,1)); PRAGMA user_version=4; INSERT INTO client_auth_mode VALUES(1,'registered');").unwrap();
+            tx.execute("INSERT INTO client_connections(id,name,kind,revision,created_at,credential_hash,free_only) VALUES('app','Notes','generic',3,1,?1,1)",[&hash]).unwrap();
+            let policy = manifest::client_budget::Policy {
+                daily_calls: Some(2),
+                ..Default::default()
+            };
+            tx.execute(
+                "INSERT INTO client_budget_config(client,revision,policy) VALUES('app',7,?1)",
+                [serde_json::to_string(&policy).unwrap()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO client_budget_daily VALUES('app',0,1,16,0,0,0,1)",
+                [],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            drop(old);
+            let db = Ledger::open_personal(path).unwrap();
+            assert_eq!(
+                db.conn
+                    .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                5
+            );
+            let row = db.client_records().unwrap().pop().unwrap();
+            assert_eq!(row.secret_hash, Some(hash));
+            assert_eq!(row.connection.revision, 3);
+            assert!(
+                row.connection.free_only
+                    && !row.connection.archived
+                    && row.connection.allowed_models.is_none()
+            );
+            let budget = db.client_budget("app", 61).unwrap();
+            assert_eq!(
+                (
+                    budget.revision,
+                    budget.policy.daily_calls,
+                    budget.day.calls,
+                    budget.day.tokens
+                ),
+                (7, Some(2), 1, 16)
+            );
         });
     }
 

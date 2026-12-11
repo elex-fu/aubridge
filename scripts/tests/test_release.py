@@ -257,6 +257,15 @@ class RecoveryTests(unittest.TestCase):
         common.write_json(metadata, {"client_cost_contract": "per-app-free-only-v1"})
         install.check_client_auth_contract(self.source, self.installer.data_dir)
 
+        # A package that understands v4 quotas can still ignore v5 model permissions.
+        with closing(sqlite3.connect(database)) as conn:
+            conn.execute("PRAGMA user_version=5")
+        with self.assertRaisesRegex(RuntimeError, "per-application model permissions"):
+            install.check_client_auth_contract(self.source, self.installer.data_dir)
+        common.write_json(metadata, {"client_cost_contract": "per-app-free-only-v1",
+                                     "client_model_contract": "per-app-literal-models-v1"})
+        install.check_client_auth_contract(self.source, self.installer.data_dir)
+
     def journal(self, phase):
         transaction = self.root / ".aubridge-upgrade-fixture"
         transaction.mkdir()

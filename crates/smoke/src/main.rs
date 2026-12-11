@@ -158,6 +158,37 @@ fn gateway_test_token(
     Ok(state.desktop_test_token().to_owned())
 }
 
+/// The picker only returns the chosen path. The gateway still validates and performs the operation.
+#[tauri::command]
+async fn choose_work_config_file(
+    webview: WebviewWindow,
+    save: bool,
+) -> Result<Option<String>, String> {
+    require_main_window(&webview)?;
+    let mut picker = rfd::AsyncFileDialog::new()
+        .set_parent(&webview)
+        .add_filter("Aubridge 工作配置", &["json"]);
+    if let Some(downloads) = webview.path().download_dir().ok().filter(|p| p.is_dir()) {
+        picker = picker.set_directory(downloads);
+    }
+    let file = if save {
+        picker
+            .set_title("选择备份保存位置")
+            .set_file_name("aubridge-config.json")
+            .save_file()
+            .await
+    } else {
+        picker.set_title("选择要恢复的备份文件").pick_file().await
+    };
+    file.map(|f| {
+        f.path()
+            .to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "文件路径无法以文本显示，请更换位置".to_string())
+    })
+    .transpose()
+}
+
 fn show_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -290,6 +321,7 @@ fn main() {
     let builder = builder.invoke_handler(tauri::generate_handler![
         gateway_access,
         gateway_test_token,
+        choose_work_config_file,
         update_commands::update_status,
         update_commands::check_update,
         update_commands::prepare_update,
@@ -297,8 +329,11 @@ fn main() {
         update_commands::install_update
     ]);
     #[cfg(not(target_os = "macos"))]
-    let builder =
-        builder.invoke_handler(tauri::generate_handler![gateway_access, gateway_test_token]);
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        gateway_access,
+        gateway_test_token,
+        choose_work_config_file
+    ]);
     #[cfg(target_os = "macos")]
     let builder = builder.menu(desktop_menu).on_menu_event(|app, event| {
         if event.id() == APP_QUIT_ID {

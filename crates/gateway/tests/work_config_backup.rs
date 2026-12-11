@@ -40,6 +40,7 @@ fn payload() -> Payload {
         model_selections: BTreeMap::new(),
         paused_providers: vec![],
         chatgpt_login_source: "codex".into(),
+        manual_apps: Vec::new(),
         client_wiring: vec![],
         cost_intent: None,
     }
@@ -60,6 +61,7 @@ async fn staging_does_not_fetch_keys_or_expose_models_and_denied_rebind_stays_pe
                 dir.join("isolated-auth.json"),
                 dir.join("isolated-config.toml"),
             ))
+            .with_ledger(ledger::Ledger::open(":memory:").unwrap())
             .with_settings(config.clone(), dir.join("stash"))
             .with_key_store(keys.clone()),
     );
@@ -154,6 +156,7 @@ async fn restored_source_requires_explicit_binding_and_undo_survives_restart() {
                     dir.join("isolated-auth.json"),
                     dir.join("isolated-config.toml"),
                 ))
+                .with_ledger(ledger::Ledger::open(":memory:").unwrap())
                 .with_settings(config.clone(), dir.join("stash"))
                 .with_key_store(keys.clone()),
         )

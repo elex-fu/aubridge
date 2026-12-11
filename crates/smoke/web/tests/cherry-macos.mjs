@@ -103,6 +103,20 @@ try {
     return w.calls>before.calls && w.tokens===w.calls*16 && stable>=8 && w}, "settled usage");
   report.ui_chat_reply="HELLO";report.cherry_before_first_user_chat={calls:before.calls};
   report.after_first_user_chat={calls:accounted.calls,tokens:accounted.tokens};await capture("cherry-chat");
+  // Match the app report and scoped receipts without inferring the client's background purpose.
+  step="checking application analytics against the original receipts";
+  const localDate=d=>[d.getFullYear(),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-");
+  const today=new Date(),tomorrow=new Date(today);tomorrow.setDate(today.getDate()+1);
+  const range=new URLSearchParams({start:localDate(today),end:localDate(tomorrow)});
+  const summary=await until(async()=>{
+    const report=await admin("analytics?"+range);
+    const app=report.applications?.find(x=>x.id===id);
+    return app?.ok===accounted.calls && app;
+  },"per-application decision receipts");
+  const decisions=(await admin("gateway?limit=20&client_id="+id+"&"+range)).requests;
+  assert.equal(summary.requests,decisions.length);assert.equal(summary.name,"Cherry Studio");
+  assert.ok(decisions.every(d=>d.client_id===id));assert.equal(new Set(decisions.map(d=>d.request_id)).size,summary.requests);
+  report.application_analytics={receipts:summary.requests,successful:summary.ok,matched_scoped_ids:true,unknown_purpose:decisions.filter(d=>d.purpose==null).length};
   step="checking the capped chat";
   const current=await admin(budget);await admin(budget,{expected_revision:current.revision,policy:{...current.policy,daily_calls:current.day.calls}});
   const oldDispatches=dispatches(),seen=new Set((await history()).requests.map(r=>r.request_id));

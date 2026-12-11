@@ -78,6 +78,7 @@ fn registered_install_requires_a_bundle_that_can_keep_legacy_access_disabled() {
         &serde_json::json!({
             "client_auth_contract": ledger::REGISTERED_AUTH_CONTRACT,
             "client_cost_contract": ledger::CLIENT_COST_CONTRACT,
+            "client_model_contract": ledger::CLIENT_MODEL_CONTRACT,
         }),
     )
     .unwrap();

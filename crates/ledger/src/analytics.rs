@@ -138,12 +138,24 @@ pub struct Comparison {
     pub requests_change: Change,
     pub directory_usd_change: Change,
 }
+/// Counts completed gateway receipts, including refusals. Independent usage rows are not joined here.
+#[derive(Debug, Serialize)]
+pub struct AppReceipts {
+    pub id: String,
+    pub name: Option<String>,
+    pub requests: u64,
+    pub ok: u64,
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub missing_tokens: u64,
+}
 #[derive(Debug, Serialize)]
 pub struct AnalyticsReport {
     pub window: AnalyticsWindow,
     pub summary: Metrics,
     pub days: Vec<Day>,
     pub groups: Groups,
+    pub applications: Vec<AppReceipts>,
     pub comparison: Option<Comparison>,
 }
 
@@ -443,14 +455,34 @@ impl Ledger {
         } else {
             None
         };
+        let applications = self.application_receipts(&window)?;
         transaction.commit()?;
         Ok(AnalyticsReport {
+            applications,
             window,
             summary,
             days,
             groups,
             comparison,
         })
+    }
+    fn application_receipts(&self, window: &AnalyticsWindow) -> rusqlite::Result<Vec<AppReceipts>> {
+        let mut stmt=self.conn.prepare("SELECT d.client_id,c.name,COUNT(*),SUM(CASE WHEN d.outcome='ok' THEN 1 ELSE 0 END),
+             SUM(d.input_tokens),SUM(d.output_tokens),SUM(CASE WHEN d.input_tokens IS NULL OR d.output_tokens IS NULL THEN 1 ELSE 0 END)
+             FROM decisions d LEFT JOIN client_connections c ON c.id=d.client_id
+             WHERE d.ts>=?1 AND d.ts<?2 AND d.client_id IS NOT NULL GROUP BY d.client_id,c.name ORDER BY COUNT(*) DESC,d.client_id")?;
+        let rows = stmt.query_map(params![window.start_ts, window.end_ts], |r| {
+            Ok(AppReceipts {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                requests: r.get(2)?,
+                ok: r.get(3)?,
+                input: r.get(4)?,
+                output: r.get(5)?,
+                missing_tokens: r.get(6)?,
+            })
+        })?;
+        rows.collect()
     }
     fn aggregate_window(
         &self,

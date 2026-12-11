@@ -5,10 +5,13 @@ use std::path::Path;
 pub const REGISTERED_AUTH_CONTRACT: &str = include_str!("../client-auth-contract").trim_ascii();
 pub const CLIENT_COST_CONTRACT: &str = include_str!("../client-cost-contract").trim_ascii();
 
+pub const CLIENT_MODEL_CONTRACT: &str = include_str!("../client-model-contract").trim_ascii();
+
 #[derive(Default)]
 pub struct ClientAuthRequirements {
     pub registered: bool,
     pub cost_scope: bool,
+    pub model_scope: bool,
 }
 
 /// Install helpers must inspect mode before starting a candidate or its backup.
@@ -37,7 +40,7 @@ pub fn client_auth_requirements(data_dir: &Path) -> rusqlite::Result<ClientAuthR
             Err(rusqlite::Error::InvalidQuery)
         };
     }
-    if tables != 2 || !(0..=4).contains(&version) {
+    if tables != 2 || !(0..=5).contains(&version) {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let registered = match conn
@@ -54,6 +57,7 @@ pub fn client_auth_requirements(data_dir: &Path) -> rusqlite::Result<ClientAuthR
     };
     Ok(ClientAuthRequirements {
         registered,
-        cost_scope: version == 4,
+        cost_scope: version >= 4,
+        model_scope: version == 5,
     })
 }

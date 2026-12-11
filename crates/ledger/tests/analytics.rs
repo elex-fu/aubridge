@@ -518,3 +518,59 @@ fn malformed_attempt_objects_do_not_prove_retry_or_known_attempts() {
     assert_eq!(report.summary.requests.attempt_known_requests, 3);
     assert_eq!(report.summary.requests.retried_requests, 1);
 }
+
+#[test]
+fn application_receipt_counts_are_scoped_to_id_range_and_reported_usage() {
+    let mut db = Ledger::open(":memory:").unwrap();
+    let win = db
+        .analytics_window("2024-02-01", "2024-02-02", NOW)
+        .unwrap();
+    let ts = win.start_ts;
+    for (id, h) in [("alpha", "a"), ("beta", "b")] {
+        db.create_client(id, "same", &h.repeat(64), ts as i64)
+            .unwrap();
+    }
+    let receipts = [
+        ("alpha", "a1", ts, Some(12), "ok"),
+        ("alpha", "a2", ts, None, "client-call-limit"),
+        ("beta", "b1", ts, Some(5), "ok"),
+        ("beta", "earlier", ts - 1, Some(50), "ok"),
+    ];
+    for (id, request, time, count, outcome) in receipts {
+        db.record_requests(&[CompletedRequest {
+            decision: DecisionRecord {
+                client_id: Some(id.into()),
+                request_id: Some(request.into()),
+                ts: time,
+                agent: "external-app".into(),
+                outcome: outcome.into(),
+                input_tokens: count,
+                ..Default::default()
+            },
+            usage: vec![],
+        }])
+        .unwrap();
+    }
+    db.rename_client("alpha", 1, "renamed").unwrap();
+    db.archive_client("alpha", 2, true).unwrap();
+    let r = db
+        .analytics("2024-02-01", "2024-02-02", false, context(&[]))
+        .unwrap();
+    assert_eq!(r.applications.len(), 2);
+    let a = &r.applications[0];
+    assert_eq!(
+        (
+            a.id.as_str(),
+            a.name.as_deref(),
+            a.requests,
+            a.ok,
+            a.input,
+            a.output,
+            a.missing_tokens
+        ),
+        ("alpha", Some("renamed"), 2, 1, Some(12), None, 2)
+    );
+    assert_eq!(r.applications[1].input, Some(5));
+    assert_eq!(r.applications[1].requests, 1);
+    assert_eq!(r.summary.usage.records, 0);
+}

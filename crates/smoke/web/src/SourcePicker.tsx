@@ -75,7 +75,7 @@ export function SourcePicker({ rows, onPick, onCustom }: {
       <h4>{group.label}</h4>
       <div className="source-picker-options">{group.sources.map(p => <button key={p.id} onClick={() => onPick(p.id)}>{sourceName(p.id)}</button>)}</div>
     </section>)}
-    {!options.length && <p role="status">没有匹配的内置厂商。可更换关键词，或使用厂商提供的兼容地址。</p>}
+    {!options.length && <p role="status">没有匹配的内置厂商。已有普通厂商 Key，可核对厂商提供的兼容地址后手动添加。添加成功后还需检查是否有符合费用范围的模型。只有订阅登录时，请清空搜索查看本机登录选项。</p>}
     <button className="ghost" onClick={onCustom}>手动添加自定义来源</button>
   </div>;
 }

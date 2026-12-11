@@ -19,6 +19,7 @@ fn payload() -> Payload {
         model_selections: Default::default(),
         paused_providers: vec!["private".into()],
         chatgpt_login_source: "codex".into(),
+        manual_apps: Vec::new(),
         client_wiring: vec![WiringIntent {
             agent: "codex".into(),
             enabled: true,
@@ -214,4 +215,43 @@ fn explicit_cost_intent_is_versioned_and_invalid_values_are_rejected() {
     ] {
         assert!(Archive::decode(&policy_archive(Some(value))).is_err());
     }
+}
+
+#[test]
+fn archived_app_names_may_match_but_identifiers_and_rules_must_be_valid() {
+    use credentials::work_config_backup::ManualApp;
+    let mut v = payload();
+    let app = ManualApp {
+        id: "a".into(),
+        name: "同名".into(),
+        disabled: false,
+        archived: true,
+        free_only: true,
+        allowed_models: Some(vec!["one".into()]),
+        policy: manifest::client_budget::Policy {
+            daily_calls: Some(0),
+            ..Default::default()
+        },
+    };
+    let legacy = Archive::decode(&Archive::encode(v.clone()).unwrap()).unwrap();
+    assert_eq!(legacy.version, 1);
+    v.manual_apps = vec![
+        ManualApp {
+            id: "b".into(),
+            disabled: true,
+            ..app.clone()
+        },
+        app.clone(),
+    ];
+    let a = Archive::decode(&Archive::encode(v.clone()).unwrap()).unwrap();
+    assert_eq!(a.version, 2);
+    assert_eq!(a.payload.manual_apps[0], app);
+    let mut disguised = a.clone();
+    disguised.version = 1;
+    assert!(Archive::decode(&serde_json::to_vec(&disguised).unwrap()).is_err());
+    v.manual_apps[0].id = "a".into();
+    assert!(Archive::encode(v.clone()).is_err());
+    v.manual_apps.pop();
+    v.manual_apps[0].allowed_models = Some(vec!["aubridge".into()]);
+    assert!(Archive::encode(v).is_err());
 }

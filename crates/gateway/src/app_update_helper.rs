@@ -194,7 +194,7 @@ pub(crate) fn cutover_idle() -> Result<()> {
 /// The caller already bound this bundle's manifest to the verified package.
 pub(crate) fn check_client_auth_contract(app: &Path, data_dir: &Path) -> Result<()> {
     let required = ledger::client_auth_requirements(data_dir).map_err(err)?;
-    if !required.registered && !required.cost_scope {
+    if !required.registered && !required.cost_scope && !required.model_scope {
         return Ok(());
     }
     let path = app.join("Contents/Resources/aubridge-build.json");
@@ -212,6 +212,11 @@ pub(crate) fn check_client_auth_contract(app: &Path, data_dir: &Path) -> Result<
         && info["client_cost_contract"].as_str() != Some(ledger::CLIENT_COST_CONTRACT)
     {
         return Err("package-does-not-support-client-cost-policy".into());
+    }
+    if required.model_scope
+        && info["client_model_contract"].as_str() != Some(ledger::CLIENT_MODEL_CONTRACT)
+    {
+        return Err("package-does-not-support-client-model-scope".into());
     }
     Ok(())
 }

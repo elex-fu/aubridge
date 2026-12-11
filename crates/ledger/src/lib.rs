@@ -15,7 +15,7 @@ mod client_auth_contract;
 pub mod client_budget;
 mod client_connections;
 pub use client_auth_contract::{
-    client_auth_requirements, CLIENT_COST_CONTRACT, REGISTERED_AUTH_CONTRACT,
+    client_auth_requirements, CLIENT_COST_CONTRACT, CLIENT_MODEL_CONTRACT, REGISTERED_AUTH_CONTRACT,
 };
 pub use client_connections::{
     ClientConnection, ClientConnectionError, ClientConnectionRecord, PendingClientMigration,

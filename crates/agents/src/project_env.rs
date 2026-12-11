@@ -121,25 +121,28 @@ fn target_path(project: &Path, target: &Path) -> io::Result<(&'static str, Ident
     }
     Ok((layer, identity))
 }
+#[cfg(unix)]
+fn verify_link_count(meta: &std::fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if meta.nlink() == 1 {
+        Ok(())
+    } else {
+        Err(conflict())
+    }
+}
+#[cfg(not(unix))]
+fn verify_link_count(_: &std::fs::Metadata) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "safe project writes require Unix file identity",
+    ))
+}
 fn read_file(path: &Path) -> io::Result<(Vec<u8>, Stamp)> {
     let meta = std::fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(conflict());
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.nlink() != 1 {
-            return Err(conflict());
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "safe project writes require Unix file identity",
-        ));
-    }
+    verify_link_count(&meta)?;
     if meta.len() > LIMIT {
         return Err(invalid());
     }

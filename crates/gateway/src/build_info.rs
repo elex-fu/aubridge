@@ -41,6 +41,7 @@ pub fn current() -> BuildInfo {
             "client-connections-v1",
             ledger::REGISTERED_AUTH_CONTRACT,
             ledger::CLIENT_COST_CONTRACT,
+            ledger::CLIENT_MODEL_CONTRACT,
         ],
     }
 }

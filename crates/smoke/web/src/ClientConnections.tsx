@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { fetchJson, gatewayEndpoint, postJson, resetGatewayAccess, type CostSettings, type HealthProvider } from "./api";
 import { ClientBudget, ClientUsageSummary, budgetNotice, type ClientBudgetReport } from "./ClientBudget";
+import { AppModelScope } from "./AppModelScope";
 import { ClientReceipts } from "./ClientReceipts";
 import { ConnectionMigration } from "./ConnectionMigration";
 import { IssuedCredential } from "./IssuedCredential";
@@ -15,6 +16,7 @@ type Connection = {
   id: string; name: string; kind: string; revision: number;
   created_at: number; rotated_at: number | null; disabled_at: number | null;
   free_only: boolean;
+  archived: boolean; allowed_models: string[] | null;
 };
 type LastReceipt = { request_id: string; ts: number; outcome: string; provider: string; served_model: string | null };
 type AddressChange = { previous: string; current: string };
@@ -22,6 +24,7 @@ type Registry = {
   mode: "registered" | "compat"; connections: Connection[];
   budgets?: Record<string, ClientBudgetReport> | null; latest_receipts?: Record<string, LastReceipt> | null;
   address_change?: AddressChange | null;
+  literal_models?: string[];
 };
 type Change = { connection: Connection; secret?: string };
 type Edit = { action: "create" } | { action: "rotate" | "disable"; revision: number }
@@ -52,6 +55,7 @@ function ClientEditor({ id, initialName, initialRequest, registry, endpoint, pro
   onKeepName: (name: string) => void;
 }) {
   const row = registry.connections.find(item => item.id === id);
+  const clientModel = row?.allowed_models?.[0] ?? "aubridge";
   const disabled = row?.disabled_at != null;
   const managed = row != null && row.kind !== "generic";
   const [name, setName] = useState(initialName);
@@ -164,7 +168,7 @@ function ClientEditor({ id, initialName, initialRequest, registry, endpoint, pro
         </>}
         {authorized && !disabled && <div className="client-preview"><h3>发消息前检查</h3><p className="muted">按这份应用凭据的费用规则预览普通文本请求。检查不会调用厂商。</p>
           <RoutePreviewResult key={JSON.stringify([previewRevision, row?.free_only, settings.cost_intent, settings.subscription_authorizations, readySources?.map(p => p.id)])}
-            name="aubridge" tools={false} clientAccess="registered" clientId={row?.id} />
+            name={clientModel} tools={false} clientAccess="registered" clientId={row?.id} />
         </div>}
       </section>}
       {!row ? <form className="client-section" onSubmit={event => { event.preventDefault(); if (authorized && name.trim()) void change({ action: "create" }); }}>
@@ -180,13 +184,14 @@ function ClientEditor({ id, initialName, initialRequest, registry, endpoint, pro
               <button className="ghost" disabled={blocked} onClick={() => onReconnect(row.name)}>重新连接并领取新凭据</button>}</> : <>
             {managed ? <p>迁移时，专属凭据已写入此工具的受管配置。重新打开工具后，可发送消息核对下方回执。</p> : <>
             <p>在本机聊天应用中选择 OpenAI 兼容接口，将以下三项填入它的服务商设置。</p>
-            <details><summary>Cherry Studio 和 Magpie 的填写位置</summary><p><strong>Cherry Studio 2.2</strong> 在首次设置或模型服务页点「添加服务商」（Add Provider），填入服务商名称、本应用的 API Key，并将下方完整地址填在 OpenAI 地址栏。保存后勾选 <code>aubridge</code>，添加所选模型，等验证和启用完成。首次设置再将它选为默认助手模型，进入「聊天」（Chat）发送消息。</p>
-              <p><strong>Magpie</strong> 在供应商页面添加自定义 OpenAI 兼容源，填写下方三项，保存后选择该源下的 <code>aubridge</code>。</p>
+            <p className="client-first-message"><strong>接通到哪一步了？</strong> 已签发本机应用 Key。{registry.latest_receipts?.[id]?.outcome==="ok" ? "已收到这个连接的成功回执，请核对原应用是否显示回复。" : "还需在原应用发一条消息并核对回复。能读取模型列表只说明本机接受了凭据。"} 厂商 Key 保留在「模型源」。</p>
+            <details><summary>Cherry Studio 和 Magpie 的填写位置</summary><p><strong>通用 OpenAI 兼容客户端</strong> 选择 OpenAI 兼容服务，复制下方完整地址（含 /v1）、本应用 Key 和模型 ID，再到聊天页发一条短消息。</p><p><strong>Cherry Studio 2.2</strong> 在首次设置或模型服务页点「添加服务商」（Add Provider），填入服务商名称、本应用的 API Key，并将下方完整地址填在 OpenAI 地址栏。保存后勾选 <code>{clientModel}</code>，添加所选模型，等验证和启用完成。首次设置再将它选为默认助手模型，进入「聊天」（Chat）发送消息。</p>
+              <p><strong>Magpie</strong> 在供应商页面添加自定义 OpenAI 兼容源，填写下方三项，保存后选择该源下的 <code>{clientModel}</code>。</p>
               <p>发送一条短消息，回到此页刷新回执。客户端验证模型、自动生成标题也可能发出请求。设置很小的次数上限前，可先完成接入，再查看已用次数。</p></details>
             {registry.address_change ? <AddressChangeNotice change={registry.address_change} onObserve={observeReceipts} /> :
               <div className="client-field"><span>API 地址（Base URL）</span><code>{endpoint}/v1</code><CopyBtn text={`${endpoint}/v1`} label="复制地址" /></div>}
-            <div className="client-field"><span>模型 ID</span><code>aubridge</code><CopyBtn text="aubridge" label="复制模型" /></div>
-            {secret ? <IssuedCredential key={row.revision} secret={secret} endpoint={endpoint} onForget={() => setIssued(null)} /> :
+            <div className="client-field"><span>模型 ID</span><code>{clientModel}</code><CopyBtn text={clientModel} label="复制模型" /></div>
+            {secret ? <IssuedCredential key={row.revision} model={clientModel} secret={secret} endpoint={endpoint} onForget={() => setIssued(null)} /> :
               <div className="client-field"><span>应用访问凭据（API Key）</span><span>已签发。需要新值时可换发。</span></div>}
             {row.rotated_at != null && <p>此连接在 {fmtTime(row.rotated_at)} 换发过凭据。若原应用仍使用旧 Key，请更新这个连接的 API Key。</p>}
             <details><summary>原应用连不上，怎么恢复？</summary>
@@ -203,6 +208,10 @@ function ClientEditor({ id, initialName, initialRequest, registry, endpoint, pro
               <button className="ghost" disabled={blocked || stateUnknown} onClick={() => setConfirm({ action: "disable", revision: row.revision })}>单独停用此连接</button></div>}
           </>}
         </section>
+        {!disabled && !managed && <AppModelScope row={row} options={registry.literal_models ?? []} onSaved={next=>{
+          setIssued(current=>current?.revision===row.revision ? {...current,revision:next.revision}:null);
+          onUpdate(next);setPreviewRevision(v=>v+1);
+        }}/>}
         <ClientBudget id={id} disabled={disabled} onObserve={observeReceipts} />
         <ClientReceipts key={id} client={id} initialRequest={initialRequest} disabled={disabled}
           sectionRef={receipts} readPlan={receiptPlan} setReadPlan={setReceiptPlan}
@@ -250,6 +259,27 @@ export function ClientConnections({ active, ...sources }: SourceProps & { active
   }
   const create = (name = "") => setEditing({ id: crypto.randomUUID(), name });
   const connections = registry?.connections ?? [];
+  const [query,setQuery] = useState(""), [filter,setFilter] = useState("current");
+  const [organizeError,setOrganizeError]=useState(""), [renaming,setRenaming]=useState<Connection | null>(null), [draftName,setDraftName]=useState(""), [savingName,setSavingName]=useState(false);
+  const archive = async (row:Connection) => {
+    try {
+      await postJson<Change>(path+"/"+encodeURIComponent(row.id)+"/archive",{expected_revision:row.revision,archived:!row.archived});
+      setOrganizeError("");
+    }catch{setOrganizeError("归档状态未确认，已重新读取列表。");}finally {setRefresh(n=>n+1);}
+  };
+  const rename = async () => {
+    if(!renaming || savingName || !draftName.trim())return;
+    setSavingName(true);setOrganizeError("");
+    try {
+      const result=await postJson<Change>(path+"/"+encodeURIComponent(renaming.id)+"/rename",{expected_revision:renaming.revision,name:draftName.trim()});
+      if(result.connection.id!==renaming.id)throw new Error();
+      setRenaming(null);setRefresh(n=>n+1);
+    } catch {setRenaming(null);setOrganizeError("改名未确认，已刷新列表。请核对当前名称后再试。");setRefresh(n=>n+1);}
+    finally {setSavingName(false)}
+  };
+  const matches=connections.filter(c=>(c.name+" "+c.id).toLocaleLowerCase().includes(query.trim().toLocaleLowerCase())
+    && (filter==="all" || (filter==="archived" ? c.archived : !c.archived
+      && (filter==="current" || (filter==="disabled" ? c.disabled_at!=null : c.disabled_at==null)))));
   const names = new Set<string>(), duplicateNames = new Set<string>();
   const prefixes = new Set<string>(), duplicatePrefixes = new Set<string>();
   for (const {name, id} of connections) {
@@ -278,7 +308,13 @@ export function ClientConnections({ active, ...sources }: SourceProps & { active
           <><p className="muted">「已授权」表示这份凭据仍有效。最近回执只说明当时的请求结果，当前能否使用需从原应用发消息确认。</p>
           {registry.address_change && connections.some(connection => connection.kind === "generic" && connection.disabled_at == null) &&
             <AddressChangeNotice change={registry.address_change} />}
-          <ul className="client-registry">{connections.map(row => {
+          <div className="client-list-tools">
+            <label>查找应用<input type="search" value={query} placeholder="应用名称或连接编号" onChange={e=>setQuery(e.target.value)}/></label>
+            <label>显示范围<select value={filter} onChange={e=>setFilter(e.target.value)}><option value="current">未归档</option><option value="active">已授权且未归档</option><option value="disabled">已停用且未归档</option><option value="archived">已归档</option><option value="all">全部连接</option></select></label>
+            <small>找到 {matches.length} / {connections.length} 份连接</small></div>
+            {organizeError && <p role="alert">{organizeError}</p>}
+            {!matches.length && <p>没有符合条件的应用。可更换关键词或查看全部连接。</p>}
+            <ul className="client-registry">{matches.map(row => {
             const last = registry.latest_receipts?.[row.id];
             const budget = registry.budgets?.[row.id];
             return <li key={row.id}>
@@ -292,9 +328,15 @@ export function ClientConnections({ active, ...sources }: SourceProps & { active
                   registry.latest_receipts == null ? "最近回执暂不可读取" : "暂无已结算的消息回执"}</span></div>
               {budget ? <ClientUsageSummary report={budget} /> : <span className="muted">用量暂不可读取</span>}
               <button className="ghost" onClick={() => setEditing({ id: row.id, name: row.name, request: last?.request_id })}>{last ? "查看连接与最近回执" : "查看连接"}</button>
+              <details><summary>整理连接</summary><p className="muted">归档只影响此设备的列表显示，授权、历史和限额保持原状。</p>
+                {row.kind==="generic" && <button className="ghost" onClick={()=>{setRenaming(row);setDraftName(row.name);setOrganizeError("")}}>修改名称</button>}
+                <button className="ghost" onClick={()=>void archive(row)}>{row.archived?"取消归档":"归档此连接"}</button></details>
             </li>;
           })}</ul><button className="ghost" onClick={() => setRefresh(n => n + 1)}>刷新连接状态</button></>}
       </>}
+    {active && renaming && <Dialog label="修改应用名称" busy={savingName} onClose={()=>setRenaming(null)}><div className="modal-header"><h2>修改应用名称</h2></div><div className="modal-body">
+      <p>连接编号 <code>{renaming.id}</code>。改名会保留原凭据、用量和限额。</p><label>新名称<input maxLength={80} value={draftName} onChange={e=>setDraftName(e.target.value)}/></label></div>
+      <div className="modal-actions"><button disabled={savingName} onClick={()=>setRenaming(null)}>取消</button><button className="button-primary" disabled={savingName||!draftName.trim()} onClick={()=>void rename()}>保存名称</button></div></Dialog>}
     {active && migration && <ConnectionMigration settings={sources.settings} onChanged={refreshAccess}
       onClose={() => { setMigration(false); refreshAccess(); }}
       onConnect={() => { setMigration(false); create(); }} />}
