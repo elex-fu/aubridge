@@ -57,6 +57,10 @@ fn wide(path: &Path) -> io::Result<Vec<u16>> {
     Ok(value)
 }
 
+fn at(operation: &'static str) -> impl FnOnce(io::Error) -> io::Error {
+    move |error| io::Error::new(error.kind(), format!("{operation}: {error}"))
+}
+
 // Relative security descriptors are DWORD-aligned. Read owner and group as well as the DACL
 // so a replacement cannot silently acquire a different owner or different inheritance rules.
 fn security(file: &File) -> io::Result<Vec<u32>> {
@@ -84,15 +88,15 @@ fn security(file: &File) -> io::Result<Vec<u32>> {
 }
 
 fn copy_permissions(source: &File, staged: &File) -> io::Result<()> {
-    let mut descriptor = security(source)?;
-    if security(staged)? == descriptor {
+    let mut descriptor = security(source).map_err(at("read project file permissions"))?;
+    if security(staged).map_err(at("read staged file permissions"))? == descriptor {
         return Ok(());
     }
     let sd = descriptor.as_mut_ptr().cast();
     let (mut control, mut version) = (0, 0);
     // The self-relative descriptor remains owned and live for both calls.
     if unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut version) } == 0 {
-        return Err(io::Error::last_os_error());
+        return Err(at("read permission inheritance")(io::Error::last_os_error()));
     }
     let protection = if control & SE_DACL_PROTECTED != 0 {
         PROTECTED_DACL_SECURITY_INFORMATION
@@ -107,9 +111,9 @@ fn copy_permissions(source: &File, staged: &File) -> io::Result<()> {
         )
     } == 0
     {
-        return Err(io::Error::last_os_error());
+        return Err(at("set staged file permissions")(io::Error::last_os_error()));
     }
-    if security(staged)? != descriptor {
+    if security(staged).map_err(at("verify staged file permissions"))? != descriptor {
         return Err(conflict());
     }
     Ok(())
@@ -153,7 +157,8 @@ pub(super) fn private_stage(path: &Path, target: &Path) -> io::Result<File> {
         .create_new(true)
         .access_mode(GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC)
         .share_mode(0)
-        .open(path)?;
+        .open(path)
+        .map_err(at("create private project file"))?;
     let prepare = || {
         let attributes = |file: &File| -> io::Result<_> {
             Ok(file.metadata()?.file_attributes()
@@ -173,14 +178,19 @@ pub(super) fn private_stage(path: &Path, target: &Path) -> io::Result<File> {
 }
 
 pub(super) fn replace(target: &Path, prepared: &Path) -> io::Result<()> {
-    let (original, _) = open(target, false)?;
-    let (staged, _) = open(prepared, false)?;
-    if security(&original)? != security(&staged)? {
-        return Err(conflict());
+    {
+        let (original, _) = open(target, false)?;
+        let (staged, _) = open(prepared, false)?;
+        if security(&original).map_err(at("recheck project file permissions"))?
+            != security(&staged).map_err(at("recheck staged file permissions"))?
+        {
+            return Err(conflict());
+        }
     }
     single_data_stream(target)?;
     let target = wide(target)?;
     let prepared = wide(prepared)?;
+    // Close verification handles first: Windows can refuse replacing an open destination.
     // A same-directory rename keeps the verified ACL. ReplaceFileW would merge inherited ACEs.
     if unsafe {
         MoveFileExW(
@@ -190,7 +200,7 @@ pub(super) fn replace(target: &Path, prepared: &Path) -> io::Result<()> {
         )
     } == 0
     {
-        Err(io::Error::last_os_error())
+        Err(at("replace project file")(io::Error::last_os_error()))
     } else {
         Ok(())
     }

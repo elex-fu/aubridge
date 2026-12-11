@@ -39,6 +39,8 @@ jobs:
             target/release/.fingerprint
           key: windows-msvc-release-1.97.1-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: windows-msvc-release-1.97.1-${{ hashFiles('Cargo.lock') }}-
+      - name: Check Windows project file permissions and undo before packaging
+        run: cargo test --locked --release -p agents --lib project_env::tests
       - name: Build the x64 per-user installer
         working-directory: crates/smoke
         shell: pwsh
