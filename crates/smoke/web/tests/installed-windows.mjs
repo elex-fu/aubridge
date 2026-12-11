@@ -17,6 +17,7 @@ const evidence = fs.realpathSync(process.env.AUBRIDGE_UI_EVIDENCE_DIR);
 const app = fs.realpathSync(process.env.AUBRIDGE_DESKTOP_BIN);
 const picker = fileURLToPath(new URL("../../../../scripts/windows/file-dialog.ps1", import.meta.url));
 const statusScript = fileURLToPath(new URL("../../../../scripts/windows/desktop-status.ps1", import.meta.url));
+const webviewProfile = fileURLToPath(new URL("../../../../scripts/windows/webview-profile.ps1", import.meta.url));
 const children = [];
 const current = { backend: "installed WebView2", client: "Cherry Studio 2.2.7 x64", upstream: "offline CLI fixture" };
 const button = (scope, name) => scope.getByRole("button", { name, exact: true });
@@ -77,12 +78,16 @@ async function desktop(label) {
   fs.mkdirSync(provider, { recursive: true });
   const webview = path.join(profile, "webview");
   fs.mkdirSync(webview);
-  const child = startProcess(app, [], {
+  const port = await freePort();
+  const args = "--remote-debugging-port=" + port + " --remote-debugging-address=127.0.0.1";
+  const profileOptions = action => exec("powershell.exe", ["-NoProfile", "-File", webviewProfile, "-Action", action, "-Folder", webview, "-Port", String(port)]);
+  await profileOptions("Set");
+  const child = startProcess(app, ["--edge-webview-switches=" + args], {
     ...process.env,
     PLUGINS_DIR: path.join(data, "plugins"),
     CLAUDE_CONFIG_DIR: provider,
     WEBVIEW2_USER_DATA_FOLDER: webview,
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=0",
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: args,
   }, profile);
   const sessionPath = path.join(data, "gateway-session.json");
   await until(() => {
@@ -106,25 +111,17 @@ async function desktop(label) {
   assert.equal(build.pid, child.pid);
   assert.equal(build.source_verified, true);
   record(label + "_build", { commit: build.git_revision, tree: build.git_tree, installed_pid_matched: true });
-  const endpoint = () => {
-    for (const dir of [path.join(webview, "EBWebView"), webview]) {
-      const file = path.join(dir, "DevToolsActivePort");
-      if (!fs.existsSync(file)) continue;
-      const [port, socket] = fs.readFileSync(file, "utf8").trim().split(/\r?\n/);
-      if (/^[1-9]\d{0,4}$/.test(port)) {
-        return /^\/devtools\/browser\/[\da-f-]+$/i.test(socket) ? "ws://127.0.0.1:" + port + socket : "http://127.0.0.1:" + port;
-      }
-    }
-  };
   let view;
   try {
-    view = await attach(endpoint, value => /^https?:\/\/tauri\.localhost(?:\/|$)/.test(value), child, 35000);
+    view = await attach(() => "http://127.0.0.1:" + port, value => /^https?:\/\/tauri\.localhost(?:\/|$)/.test(value), child, 35000);
     await button(view.page, "连接其他应用").waitFor();
     assert.equal(await view.page.evaluate(async () => (await window.__TAURI__.core.invoke("gateway_access")).endpoint), session.endpoint);
   } catch (error) {
     const status = await exec("powershell.exe", ["-NoProfile", "-File", statusScript, "-OwnerPid", String(child.pid)], { timeout: 20000 });
     record(label + "_window", JSON.parse(status.stdout));
     throw error;
+  } finally {
+    await profileOptions("Clear");
   }
   const { browser, page } = view;
   const counter = path.join(provider, "test-dispatches");

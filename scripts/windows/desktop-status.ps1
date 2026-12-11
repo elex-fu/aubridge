@@ -9,12 +9,23 @@ do {
 $app = Get-Process -Id $OwnerPid -ErrorAction SilentlyContinue
 $views = @($all | Where-Object { $_.ProcessId -in $ids -and $_.Name -eq 'msedgewebview2.exe' })
 $ports = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.OwningProcess -in $ids })
+$buttons = @()
+if ($app -and $app.MainWindowHandle -ne [IntPtr]::Zero) {
+    Add-Type -AssemblyName UIAutomationClient
+    Add-Type -AssemblyName UIAutomationTypes
+    $window = [Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+    $condition = New-Object Windows.Automation.PropertyCondition(
+        [Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button)
+    $buttons = @($window.FindAll([Windows.Automation.TreeScope]::Descendants,$condition) |
+        ForEach-Object { $_.Current.Name } | Select-Object -First 20)
+}
 [ordered]@{
     owner = $OwnerPid
     session = $app.SessionId
     responding = $app.Responding
     has_window = $null -ne $app -and $app.MainWindowHandle -ne [IntPtr]::Zero
     webview_processes = $views.Count
+    native_buttons = $buttons
     debug_switches = @($views | ForEach-Object {
         if ($_.CommandLine -match '--remote-debugging-port=(\d+)') { $Matches[1] }
     })
