@@ -54,7 +54,7 @@ function startProcess(exe, args, env, cwd) {
   children.push(child);
   return child;
 }
-function windowsProfile(profile) {
+function windowsProfile(profile, shellFolders = ["Desktop", "Documents", "Downloads"]) {
   const env = {};
   for (const name of ["SystemRoot", "SystemDrive", "WINDIR", "COMSPEC", "PATH", "PATHEXT", "TEMP", "TMP",
     "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "PUBLIC", "USERNAME", "USERDOMAIN", "OS", "PROCESSOR_ARCHITECTURE"]) {
@@ -64,7 +64,7 @@ function windowsProfile(profile) {
   env.APPDATA = path.join(profile, "AppData", "Roaming");
   env.LOCALAPPDATA = path.join(profile, "AppData", "Local");
   // A new Windows account has these shell folders before a native picker opens.
-  for (const folder of [env.APPDATA, env.LOCALAPPDATA, ...["Desktop", "Documents", "Downloads"].map(name => path.join(profile, name))]) {
+  for (const folder of [env.APPDATA, env.LOCALAPPDATA, ...shellFolders.map(name => path.join(profile, name))]) {
     fs.mkdirSync(folder, { recursive: true });
   }
   return env;
@@ -110,7 +110,8 @@ async function desktop(label) {
 }
 async function openInstalledWindow({ label, data, profile, provider, webview, port, args }) {
   const child = startProcess(app, ["--edge-webview-switches=" + args], {
-    ...windowsProfile(profile),
+    // Exercise recovery when the destination account has no Desktop or Downloads.
+    ...windowsProfile(profile, label === "target" ? ["Documents"] : undefined),
     AUBRIDGE_CLAUDE_BIN: process.env.AUBRIDGE_CLAUDE_BIN,
     CLAUDE_CONFIG_DIR: provider,
     WEBVIEW2_USER_DATA_FOLDER: webview,

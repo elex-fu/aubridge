@@ -169,8 +169,14 @@ async fn choose_work_config_file(
     let mut picker = rfd::AsyncFileDialog::new()
         .set_parent(&webview)
         .add_filter("Aubridge 工作配置", &["json"]);
-    if let Some(downloads) = webview.path().download_dir().ok().filter(|p| p.is_dir()) {
-        picker = picker.set_directory(downloads);
+    let folders = webview.path();
+    let existing_dir =
+        |folder: tauri::Result<std::path::PathBuf>| folder.ok().filter(|p| p.is_dir());
+    let initial_folder = existing_dir(folders.download_dir())
+        .or_else(|| existing_dir(folders.document_dir()))
+        .or_else(|| existing_dir(folders.home_dir()));
+    if let Some(folder) = initial_folder {
+        picker = picker.set_directory(folder);
     }
     let file = if save {
         picker
