@@ -205,3 +205,33 @@ pub(super) fn replace(target: &Path, prepared: &Path) -> io::Result<()> {
         Ok(())
     }
 }
+
+// Query the final named file independently of the handle-based staging implementation.
+#[cfg(test)]
+pub(super) fn file_permissions(path: &Path) -> (bool, Vec<u32>) {
+    use windows_sys::Win32::Security::GetFileSecurityW;
+    let name = wide(path).unwrap();
+    let flags = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let mut size = 0;
+    unsafe { GetFileSecurityW(name.as_ptr(), flags, ptr::null_mut(), 0, &mut size) };
+    assert!(
+        size > 0,
+        "read file security size: {}",
+        io::Error::last_os_error()
+    );
+    let mut descriptor = vec![0u32; (size as usize).div_ceil(size_of::<u32>())];
+    let sd = descriptor.as_mut_ptr().cast();
+    // The path and DWORD-aligned descriptor remain valid throughout both API calls.
+    assert_ne!(
+        unsafe { GetFileSecurityW(name.as_ptr(), flags, sd, size, &mut size) },
+        0,
+        "read named file security: {}",
+        io::Error::last_os_error()
+    );
+    let (mut control, mut revision) = (0, 0);
+    assert_ne!(
+        unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) },
+        0
+    );
+    (control & SE_DACL_PROTECTED != 0, descriptor)
+}

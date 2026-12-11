@@ -962,26 +962,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_nested_dotenv_keeps_its_acl_and_rejects_linked_files() {
-        fn acl(path: &Path) -> String {
-            let command = "$a=Get-Acl -LiteralPath $env:AUBRIDGE_FIXTURE_FILE -ErrorAction Stop; $a.AreAccessRulesProtected; $a.Sddl";
-            let result = std::process::Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-Command", command])
-                .env("AUBRIDGE_FIXTURE_FILE", path)
-                .output()
-                .unwrap();
-            assert!(
-                result.status.success(),
-                "Get-Acl: {}",
-                String::from_utf8_lossy(&result.stderr)
-            );
-            String::from_utf8(result.stdout).unwrap()
-        }
         let f = fixture(b"LOCAL=unchanged\r\n");
         let dir = f.project.join(".gemini");
         std::fs::create_dir(&dir).unwrap();
         let target = dir.join(".env");
         std::fs::write(&target, b"LOCAL=unchanged\r\n").unwrap();
-        // PowerShell's filesystem provider uses a normal DOS path for this temporary fixture.
+        // Give icacls a DOS path for this temporary fixture.
         let shell_path = std::env::temp_dir()
             .join(f.root.file_name().unwrap())
             .join("project/.gemini/.env");
@@ -998,18 +984,15 @@ mod tests {
                     String::from_utf8_lossy(&change.stderr)
                 );
             }
-            let original_acl = acl(&shell_path);
-            assert_eq!(
-                original_acl.lines().next(),
-                Some(if protect { "True" } else { "False" })
-            );
+            let original_acl = windows::file_permissions(&target);
+            assert_eq!(original_acl.0, protect);
             let add = preview_add(&f.paths, &f.project, &target).unwrap();
             apply(&f.paths, &add).unwrap();
-            assert_eq!(acl(&shell_path), original_acl);
+            assert_eq!(windows::file_permissions(&target), original_acl);
             let undo = preview_undo(&f.paths, &f.project).unwrap();
             apply(&f.paths, &undo).unwrap();
             assert_eq!(std::fs::read(&target).unwrap(), b"LOCAL=unchanged\r\n");
-            assert_eq!(acl(&shell_path), original_acl);
+            assert_eq!(windows::file_permissions(&target), original_acl);
         }
         let named_stream = format!("{}:fixture", target.display());
         std::fs::write(&named_stream, b"preserve").unwrap();
