@@ -166,21 +166,22 @@ async function editConnection(page, name) {
 async function chatInCherry(label, host, key) {
   const dir = path.join(area, label);
   fs.mkdirSync(dir);
-  // Each portable executable gets its own adjacent data directory as well as its Chromium profile.
-  const portable = path.join(dir, "Cherry Studio.exe");
-  fs.copyFileSync(process.env.AUBRIDGE_CHERRY_EXE, portable);
   const port = await freePort();
-  const child = startProcess(portable, [
+  const child = startProcess(process.env.AUBRIDGE_CHERRY_EXE, [
     "--user-data-dir=" + path.join(dir, "profile"), "--remote-debugging-port=" + port,
     "--remote-debugging-address=127.0.0.1", "--lang=en-US",
     "--proxy-server=http://127.0.0.1:1", "--proxy-bypass-list=localhost;127.0.0.1", "--disable-background-networking",
-  ], process.env, dir);
+  ], { ...process.env, APPDATA: dir }, dir);
   try {
     const { page } = await attach(() => "http://127.0.0.1:" + port, value => value.includes("/windows/main/"), child, 120000);
     await connectCherry(page, host.endpoint, key);
     await sendCherryMessage(page, "Reply with the single English greeting in uppercase.");
     await page.getByRole("region", { name: "Messages" }).getByText("HELLO", { exact: true }).first().waitFor();
     await page.screenshot({ path: path.join(evidence, label + ".png") });
+  } catch (error) {
+    const status = await exec("powershell.exe", ["-NoProfile", "-File", statusScript, "-OwnerPid", String(child.pid)], { timeout: 20000 });
+    record(label + "_window", JSON.parse(status.stdout));
+    throw error;
   } finally { await stop(child); }
 }
 async function openBackup(page, task) {

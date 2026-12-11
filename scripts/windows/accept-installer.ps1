@@ -44,15 +44,20 @@ try {
     Save-Receipt
     if ($receipt.installed_executable_sha256 -ne $package.executable_sha256) { throw 'Installed executable digest mismatch' }
 
-    $client = Join-Path $area 'Cherry-Studio-2.2.7-win-x64-portable.exe'
-    $url = 'https://github.com/CherryHQ/cherry-studio/releases/download/v2.2.7/Cherry-Studio-2.2.7-win-x64-portable.exe'
+    $client = Join-Path $area 'Cherry-Studio-2.2.7-win-x64-setup.exe'
+    $url = 'https://github.com/CherryHQ/cherry-studio/releases/download/v2.2.7/Cherry-Studio-2.2.7-win-x64-setup.exe'
     curl.exe -fsSL --retry 3 --output $client $url
     if ($LASTEXITCODE -ne 0) { throw 'Could not download the pinned Windows chat client' }
-    if ((Get-FileHash $client).Hash -ne 'd0247e463a8918bb2311dabdcaa9c2438d915f9029135d915a84cfa00f3f17bc') {
+    if ((Get-FileHash $client).Hash -ne 'e960301531c978eaf324c157f8389e2c15cf4702bc2cfd1387ecf19b251ca355') {
         throw 'Cherry Studio digest mismatch'
     }
+    $clientDir = Join-Path $area 'Cherry'
+    $clientSetup = Start-Process $client -ArgumentList "/S /currentuser /D=$clientDir" -Wait -PassThru
+    if ($clientSetup.ExitCode -ne 0) { throw "Cherry Studio installation exited with $($clientSetup.ExitCode)" }
+    $clientExe = Get-Item -LiteralPath (Join-Path $clientDir 'Cherry Studio.exe')
     $receipt.cherry_version = '2.2.7'
     $receipt.cherry_sha256 = (Get-FileHash $client).Hash
+    $receipt.cherry_executable_sha256 = (Get-FileHash $clientExe).Hash
     Save-Receipt
 
     $fixture = Join-Path $area 'offline-cli.exe'
@@ -78,10 +83,14 @@ try {
     $env:AUBRIDGE_WINDOWS_UNC = $unc
     $env:AUBRIDGE_UI_EVIDENCE_DIR = (Resolve-Path $EvidenceDirectory).Path
     $env:AUBRIDGE_CLAUDE_BIN = $fixture
-    $env:AUBRIDGE_CHERRY_EXE = $client
+    $env:AUBRIDGE_CHERRY_EXE = $clientExe.FullName
     node (Join-Path $repo 'crates/smoke/web/tests/installed-windows.mjs')
     if ($LASTEXITCODE -ne 0) { throw 'The installed application acceptance failed' }
 } finally {
+    if ($clientDir) {
+        $clientRemove = Get-Item -LiteralPath (Join-Path $clientDir 'Uninstall Cherry Studio.exe') -ErrorAction SilentlyContinue
+        if ($clientRemove) { Start-Process $clientRemove.FullName -ArgumentList '/S /currentuser' -Wait }
+    }
     if ($share) { Remove-SmbShare -Name $share.Name -Force }
     if ($uninstaller) {
         $remove = Start-Process $uninstaller.FullName -ArgumentList '/S' -Wait -PassThru
