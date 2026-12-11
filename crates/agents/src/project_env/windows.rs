@@ -7,8 +7,9 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr;
 use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
-    GetKernelObjectSecurity, GetSecurityDescriptorControl, SetKernelObjectSecurity,
+    GetKernelObjectSecurity, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
     DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
     PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
@@ -103,18 +104,37 @@ fn copy_permissions(source: &File, staged: &File) -> io::Result<()> {
     } else {
         UNPROTECTED_DACL_SECURITY_INFORMATION
     };
-    if unsafe {
-        SetKernelObjectSecurity(
-            staged.as_raw_handle(),
-            DACL_SECURITY_INFORMATION | protection,
-            sd,
-        )
-    } == 0
-    {
-        return Err(at("set staged file permissions")(io::Error::last_os_error()));
+    let (mut present, mut defaulted, mut dacl) = (0, 0, ptr::null_mut());
+    if unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) } == 0 {
+        return Err(at("read file access rules")(io::Error::last_os_error()));
     }
-    if security(staged).map_err(at("verify staged file permissions"))? != descriptor {
-        return Err(conflict());
+    if present == 0 || dacl.is_null() {
+        return Err(at("copy file access rules")(conflict()));
+    }
+    // Use the file-specific inheritance semantics while the verified descriptor still owns the ACL.
+    let status = unsafe {
+        SetSecurityInfo(
+            staged.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | protection,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null_mut(),
+        )
+    };
+    if status != 0 {
+        return Err(at("set staged file permissions")(
+            io::Error::from_raw_os_error(status as i32),
+        ));
+    }
+    let applied = security(staged).map_err(at("verify staged file permissions"))?;
+    if applied != descriptor {
+        #[cfg(test)]
+        eprintln!("File security verification differs at DWORD {:?}, descriptor lengths {}/{}, control {:#x}/{:#x}",
+            descriptor.iter().zip(&applied).position(|(a, b)| a != b),
+            descriptor.len(), applied.len(), descriptor[0] >> 16, applied[0] >> 16);
+        return Err(at("verify staged file permissions")(conflict()));
     }
     Ok(())
 }
