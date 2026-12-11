@@ -19,6 +19,7 @@ const picker = fileURLToPath(new URL("../../../../scripts/windows/file-dialog.ps
 const statusScript = fileURLToPath(new URL("../../../../scripts/windows/desktop-status.ps1", import.meta.url));
 const webviewProfile = fileURLToPath(new URL("../../../../scripts/windows/webview-profile.ps1", import.meta.url));
 const children = [];
+const chatFailures = [];
 const current = { backend: "installed WebView2", client: "Cherry Studio 2.2.7 x64", upstream: "offline CLI fixture" };
 const button = (scope, name) => scope.getByRole("button", { name, exact: true });
 let stage = "starting";
@@ -47,8 +48,8 @@ async function freePort() {
   await new Promise(resolve => server.close(resolve));
   return port;
 }
-function startProcess(exe, args, env, cwd) {
-  const child = spawn(exe, args, { env, cwd, stdio: "ignore", windowsHide: false });
+function startProcess(exe, args, env, cwd, captureStderr = false) {
+  const child = spawn(exe, args, { env, cwd, stdio: ["ignore", "ignore", captureStderr ? "pipe" : "ignore"], windowsHide: false });
   children.push(child);
   return child;
 }
@@ -60,13 +61,16 @@ async function stop(child) {
   }
 }
 async function attach(endpoint, match, child, timeout) {
+  let lastError = "";
   const browser = await until(async () => {
     assert.equal(child.exitCode, null, "desktop exited before its webview was ready");
     const url = endpoint();
     if (!url) return null;
-    try { return await chromium.connectOverCDP(url, { timeout: 2500 }); }
-    catch { return null; }
-  }, "desktop debugging endpoint", timeout);
+    try { return await chromium.connectOverCDP(url, { timeout: 10000 }); }
+    catch (error) { lastError = String(error.message).split("\n")[0]; return null; }
+  }, "desktop debugging endpoint", timeout).catch(error => {
+    throw new Error(error.message + (lastError ? " (" + lastError + ")" : ""));
+  });
   const page = await until(() => browser.contexts().flatMap(ctx => ctx.pages()).find(page => match(page.url())), "application window", timeout);
   page.setDefaultTimeout(20000);
   return { browser, page };
@@ -81,7 +85,14 @@ async function desktop(label) {
   const port = await freePort();
   const args = "--remote-debugging-port=" + port + " --remote-debugging-address=127.0.0.1";
   const profileOptions = action => exec("powershell.exe", ["-NoProfile", "-File", webviewProfile, "-Action", action, "-Folder", webview, "-Port", String(port)]);
-  await profileOptions("Set");
+  try {
+    await profileOptions("Set");
+    return await openInstalledWindow({ label, data, profile, provider, webview, port, args });
+  } finally {
+    await profileOptions("Clear");
+  }
+}
+async function openInstalledWindow({ label, data, profile, provider, webview, port, args }) {
   const child = startProcess(app, ["--edge-webview-switches=" + args], {
     ...process.env,
     PLUGINS_DIR: path.join(data, "plugins"),
@@ -120,8 +131,6 @@ async function desktop(label) {
     const status = await exec("powershell.exe", ["-NoProfile", "-File", statusScript, "-OwnerPid", String(child.pid)], { timeout: 20000 });
     record(label + "_window", JSON.parse(status.stdout));
     throw error;
-  } finally {
-    await profileOptions("Clear");
   }
   const { browser, page } = view;
   const counter = path.join(provider, "test-dispatches");
@@ -166,22 +175,41 @@ async function editConnection(page, name) {
 async function chatInCherry(label, host, key) {
   const dir = path.join(area, label);
   fs.mkdirSync(dir);
-  const port = await freePort();
+  const profile = path.join(dir, "profile");
+  const activePort = path.join(profile, "DevToolsActivePort");
+  let socket;
   const child = startProcess(process.env.AUBRIDGE_CHERRY_EXE, [
-    "--user-data-dir=" + path.join(dir, "profile"), "--remote-debugging-port=" + port,
+    "--user-data-dir=" + profile, "--remote-debugging-port=0", "--disable-gpu", "--force-renderer-accessibility",
     "--remote-debugging-address=127.0.0.1", "--lang=en-US",
     "--proxy-server=http://127.0.0.1:1", "--proxy-bypass-list=localhost;127.0.0.1", "--disable-background-networking",
-  ], { ...process.env, APPDATA: dir }, dir);
+  ], { ...process.env, APPDATA: dir }, dir, true);
+  // Accept only the loopback DevTools address printed by this disposable client.
+  child.stderr.setEncoding("utf8").on("data", data => {
+    const published = data.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[a-f\d-]+)/i);
+    if (published) socket = published[1];
+  });
+  const endpoint = () => {
+    if (socket) return socket;
+    if (!fs.existsSync(activePort)) return null;
+    const [port, suffix] = fs.readFileSync(activePort, "utf8").trim().split(/\r?\n/);
+    if (/^[1-9]\d{0,4}$/.test(port) && /^\/devtools\/browser\/[a-f\d-]+$/i.test(suffix))
+      return "ws://127.0.0.1:" + port + suffix;
+    return null;
+  };
   try {
-    const { page } = await attach(() => "http://127.0.0.1:" + port, value => value.includes("/windows/main/"), child, 120000);
+    const { page } = await attach(endpoint, value => value.includes("/windows/main/"), child, 65000);
     await connectCherry(page, host.endpoint, key);
     await sendCherryMessage(page, "Reply with the single English greeting in uppercase.");
     await page.getByRole("region", { name: "Messages" }).getByText("HELLO", { exact: true }).first().waitFor();
     await page.screenshot({ path: path.join(evidence, label + ".png") });
+    return true;
   } catch (error) {
     const status = await exec("powershell.exe", ["-NoProfile", "-File", statusScript, "-OwnerPid", String(child.pid)], { timeout: 20000 });
-    record(label + "_window", JSON.parse(status.stdout));
-    throw error;
+    record(label + "_window", { ...JSON.parse(status.stdout), published_socket: Boolean(socket), profile_port_file: fs.existsSync(activePort) });
+    const reason = String(error.message).split("\n")[0].replace(/abk1_[\w-]+/g, "[redacted]");
+    record(label + "_failure", reason);
+    chatFailures.push(label);
+    return false;
   } finally { await stop(child); }
 }
 async function openBackup(page, task) {
@@ -218,12 +246,14 @@ try {
   await button(dialog, "关闭").click();
   record("registered", { installed_webview: true, independent_app_key: true, daily_cap: cap });
   entering("Configure the source Windows Cherry Studio and send a message");
-  await chatInCherry("source-chat", source, oldKey);
+  const sourceChat = await chatInCherry("source-chat", source, oldKey);
   const history = "gateway?client_id=" + encodeURIComponent(id) + "&limit=20";
   const budget = "client-connections/" + encodeURIComponent(id) + "/budget";
-  await until(async () => (await source.admin(history)).requests.some(row => row.outcome === "ok"), "source receipt");
-  const initial = await source.admin(budget);
-  record("source_chat", { reply: "HELLO", accounted_calls: initial.day.calls, tokens: initial.day.tokens });
+  if (sourceChat) {
+    await until(async () => (await source.admin(history)).requests.some(row => row.outcome === "ok"), "source receipt");
+    const initial = await source.admin(budget);
+    record("source_chat", { reply: "HELLO", accounted_calls: initial.day.calls, tokens: initial.day.tokens });
+  }
 
   entering("Export via native Save dialog to a Windows drive path");
   const filename = "应用备份 Windows.json";
@@ -298,8 +328,11 @@ try {
   await approveCost(editor);
   await until(async () => (await target.admin("settings")).cost_intent === "free_then_subscription", "new local cost authorization");
   await button(editor, "关闭").click();
-  await chatInCherry("restored-chat", target, freshKey);
-  await until(async () => (await target.admin(history)).requests.some(row => row.client_id === id && row.outcome === "ok"), "restored receipt");
+  const restoredChat = await chatInCherry("restored-chat", target, freshKey);
+  if (restoredChat) {
+    await until(async () => (await target.admin(history)).requests.some(row => row.client_id === id && row.outcome === "ok"), "restored receipt");
+    record("reconnected_chat", { reply: "HELLO" });
+  }
   for (let attempt = 0; attempt <= cap; attempt++) {
     const response = await target.request("/v1/chat/completions", freshKey, message);
     await response.arrayBuffer();
@@ -316,7 +349,8 @@ try {
   assert.equal(denied.status, 429);
   assert.equal((await denied.json()).error.code, "client-call-limit");
   assert.equal(target.dispatches(), dispatches);
-  record("reconnected_chat", { reply: "HELLO", settled_calls: settled.day.calls, cap_refusal: 429, denied_dispatches: 0 });
+  record("restored_limit", { settled_calls: settled.day.calls, cap_refusal: 429, denied_dispatches: 0 });
+  if (chatFailures.length) throw new Error("Cherry Studio chat failed: " + chatFailures.join(", "));
   record("passed", true);
 } catch (error) {
   // No form values, request bodies, profiles or Playwright traces are persisted.

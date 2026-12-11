@@ -19,16 +19,23 @@ $receipt = [ordered]@{ commit=$commit; test_commit=$testCommit; arch=$package.ar
     installer_signature=$package.signature; os=[Environment]::OSVersion.VersionString }
 $reportFile = Join-Path $EvidenceDirectory 'install.json'
 function Save-Receipt { $receipt | ConvertTo-Json | Set-Content -LiteralPath $reportFile -Encoding utf8 }
-function Find-Installation {
+function Invoke-Setup([string]$Executable, [string]$Arguments) {
+    $process = Start-Process -FilePath $Executable -ArgumentList $Arguments -PassThru
+    # An installer can launch an application that should outlive the installer.
+    if (-not $process.WaitForExit(120000)) { throw "Installer timed out: $([IO.Path]::GetFileName($Executable))" }
+    return $process.ExitCode
+}
+function Find-Installation([string]$Name = 'aubridge') {
     $roots = @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
         'HKCU:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*')
-    @(Get-ItemProperty $roots -ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'aubridge')
+    @(Get-ItemProperty $roots -ErrorAction SilentlyContinue | Where-Object DisplayName -eq $Name)
 }
 $appPath = $null
 $uninstaller = $null
 $share = $null
 try {
     if (@(Find-Installation).Count -ne 0) { throw 'An existing Aubridge installation is present' }
+    if (@(Find-Installation 'Cherry Studio').Count -ne 0) { throw 'An existing Cherry Studio installation is present' }
     $setup = Start-Process -FilePath $installer.FullName -ArgumentList '/S' -Wait -PassThru
     if ($setup.ExitCode -ne 0) { throw "Installer exited with $($setup.ExitCode)" }
     $entries = @(Find-Installation)
@@ -51,12 +58,13 @@ try {
     if ((Get-FileHash $client).Hash -ne 'e960301531c978eaf324c157f8389e2c15cf4702bc2cfd1387ecf19b251ca355') {
         throw 'Cherry Studio digest mismatch'
     }
-    $clientDir = Join-Path $area 'Cherry'
-    $clientSetup = Start-Process $client -ArgumentList "/S /currentuser /D=$clientDir" -Wait -PassThru
-    if ($clientSetup.ExitCode -ne 0) { throw "Cherry Studio installation exited with $($clientSetup.ExitCode)" }
-    $clientExe = Get-Item -LiteralPath (Join-Path $clientDir 'Cherry Studio.exe')
     $receipt.cherry_version = '2.2.7'
     $receipt.cherry_sha256 = (Get-FileHash $client).Hash
+    Save-Receipt
+    $clientDir = Join-Path $area 'Cherry'
+    $clientExit = Invoke-Setup $client "/S /currentuser /D=$clientDir"
+    if ($clientExit -ne 0) { throw "Cherry Studio installation exited with $clientExit" }
+    $clientExe = Get-Item -LiteralPath (Join-Path $clientDir 'Cherry Studio.exe')
     $receipt.cherry_executable_sha256 = (Get-FileHash $clientExe).Hash
     Save-Receipt
 
@@ -89,7 +97,7 @@ try {
 } finally {
     if ($clientDir) {
         $clientRemove = Get-Item -LiteralPath (Join-Path $clientDir 'Uninstall Cherry Studio.exe') -ErrorAction SilentlyContinue
-        if ($clientRemove) { Start-Process $clientRemove.FullName -ArgumentList '/S /currentuser' -Wait }
+        if ($clientRemove) { $receipt.cherry_uninstaller_exit = Invoke-Setup $clientRemove.FullName '/S /currentuser' }
     }
     if ($share) { Remove-SmbShare -Name $share.Name -Force }
     if ($uninstaller) {

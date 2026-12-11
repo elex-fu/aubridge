@@ -17,7 +17,7 @@ foreach ($pair in $values.GetEnumerator()) {
     $existing = if ($key) { $key.GetValue('aubridge.exe') }
     if ($Action -eq 'Set') {
         if ($null -ne $existing) { throw "Existing WebView2 app setting: $($pair.Key)" }
-        New-Item -Path $path -Force | Out-Null
+        if (-not $key) { New-Item -Path $path -Force | Out-Null }
         New-ItemProperty -LiteralPath $path -Name 'aubridge.exe' -PropertyType String -Value $pair.Value | Out-Null
     } elseif ($existing -eq $pair.Value) {
         Remove-ItemProperty -LiteralPath $path -Name 'aubridge.exe'
