@@ -24,6 +24,18 @@ public static class CommonDialog {
   [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
   [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
   [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, IntPtr param, IntPtr data);
+  [DllImport("user32.dll", EntryPoint="SendMessageW", CharSet=CharSet.Unicode)] private static extern IntPtr WriteText(IntPtr window, uint message, IntPtr length, string text);
+  [DllImport("user32.dll", EntryPoint="SendMessageW", CharSet=CharSet.Unicode)] private static extern IntPtr ReadText(IntPtr window, uint message, IntPtr length, StringBuilder text);
+  public static bool FillEdit(IntPtr edit, string filename) {
+    if (edit == IntPtr.Zero) return false;
+    WriteText(edit, 0x000C, IntPtr.Zero, filename);
+    var value = new StringBuilder(filename.Length + 2);
+    ReadText(edit, 0x000D, new IntPtr(value.Capacity), value);
+    return value.ToString() == filename;
+  }
+  public static bool ClickButton(IntPtr button) {
+    return button != IntPtr.Zero && PostMessage(button, 0x00f5, IntPtr.Zero, IntPtr.Zero);
+  }
   public static bool Command(IntPtr dialog, int command) {
     return PostMessage(dialog, 0x0111, new IntPtr(command), IntPtr.Zero);
   }
@@ -81,7 +93,8 @@ if ($Action -eq 'Select') {
     do {
         $elements = @($dialog.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition))
         $candidates = @($elements | Where-Object {
-            $_.Current.AutomationId -in @('1001','1148','FileNameControlHost') -or $_.Current.Name -like 'File name*'
+            ($_.Current.AutomationId -eq '1001' -and $_.Current.ClassName -eq 'Edit') -or
+            $_.Current.AutomationId -in @('1148','FileNameControlHost')
         })
         foreach ($candidate in $candidates) {
             $pattern = $null
@@ -89,6 +102,8 @@ if ($Action -eq 'Select') {
                 $pattern.SetValue($Filename)
                 if ($pattern.Current.Value -ceq $Filename) { $filled = $true; break }
             }
+            if ($candidate.Current.ClassName -eq 'Edit' -and
+                [CommonDialog]::FillEdit([IntPtr]$candidate.Current.NativeWindowHandle, $Filename)) { $filled = $true; break }
         }
         if ($filled) { break }
         if (([DateTime]::UtcNow - $start).TotalSeconds -gt 1 -and [CommonDialog]::Activate($window)) {
@@ -102,7 +117,7 @@ if ($Action -eq 'Select') {
             $pattern = $null
             if ($focused.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$pattern)) {
                 $filled = $pattern.Current.Value -ceq $Filename
-            } else { $filled = $true }
+            }
         }
         if (-not $filled) { Start-Sleep -Milliseconds 150 }
     } while (-not $filled -and [DateTime]::UtcNow -lt $deadline)
@@ -120,9 +135,10 @@ do {
         $nameTest = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$caption)
         $button = $dialog.FindFirst([Windows.Automation.TreeScope]::Descendants,$nameTest)
     }
-    if ($button -and $button.Current.IsEnabled) {
-        $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-    } else {
+    $invoke = $null
+    if ($button -and $button.Current.IsEnabled -and $button.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)) {
+        $invoke.Invoke()
+    } elseif (-not ($button -and $button.Current.ClassName -eq 'Button' -and [CommonDialog]::ClickButton([IntPtr]$button.Current.NativeWindowHandle))) {
         [void][CommonDialog]::Command($window,$buttonId)
     }
     Start-Sleep -Milliseconds 200

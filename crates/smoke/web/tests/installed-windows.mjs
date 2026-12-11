@@ -63,7 +63,10 @@ function windowsProfile(profile) {
   env.USERPROFILE = profile;
   env.APPDATA = path.join(profile, "AppData", "Roaming");
   env.LOCALAPPDATA = path.join(profile, "AppData", "Local");
-  for (const folder of [env.APPDATA, env.LOCALAPPDATA]) fs.mkdirSync(folder, { recursive: true });
+  // A new Windows account has these shell folders before a native picker opens.
+  for (const folder of [env.APPDATA, env.LOCALAPPDATA, ...["Desktop", "Documents", "Downloads"].map(name => path.join(profile, name))]) {
+    fs.mkdirSync(folder, { recursive: true });
+  }
   return env;
 }
 async function stop(child) {
