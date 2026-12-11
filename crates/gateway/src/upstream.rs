@@ -332,8 +332,9 @@ async fn forward_input(
             None => Some(ClientError::Budget("client-budget-unavailable", 3)),
         };
         if let Some(error) = refusal {
+            let response = error.response_for_request(input, log.decision.request_id.as_deref());
             log.finish(error.code());
-            return error.response(input);
+            return response;
         }
     }
     let request_media = translate::media::has_media(req)
@@ -2547,13 +2548,17 @@ impl ClientError {
     }
 
     fn response(self, input: Input<'_>) -> Response<Body> {
+        self.response_for_request(input, None)
+    }
+
+    fn response_for_request(self, input: Input<'_>, request_id: Option<&str>) -> Response<Body> {
         let (status, kind, message) = match self {
             Self::Budget(code, _) => (
                 if code == "client-budget-unavailable" { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::TOO_MANY_REQUESTS },
                 "application_budget",
                 match code {
-                    "client-token-limit" => "Aubridge app token threshold reached. 此应用已达到 token 提醒值。请在 Aubridge 的「此应用的用量保护」查看恢复时间或调整提醒值。",
-                    "client-call-limit" => "Aubridge app request limit reached. 此应用已达到请求次数上限。请在 Aubridge 的「此应用的用量保护」查看恢复时间或调整次数上限。",
+                    "client-token-limit" => "Aubridge app token threshold reached. 此应用已达到 token 提醒值。",
+                    "client-call-limit" => "Aubridge app request limit reached. 此应用已达到请求次数上限。",
                     "client-usage-unknown" => "Aubridge could not confirm previous usage. 上一条请求的用量不完整。请在 Aubridge 的「此应用的用量保护」查看恢复时间或调整设置。",
                     "client-usage-pending" => "Aubridge is waiting for usage. 上一条请求尚未结算，请稍后再试。可在 Aubridge 的「此应用的用量保护」查看进度。",
                     _ => "Aubridge could not read its usage ledger. 本次未发往厂商。请打开 Aubridge 检查用量记录后重试。",
@@ -2627,12 +2632,25 @@ impl ClientError {
                 "Gateway response deadline exceeded",
             ),
         };
+        let mut message = Cow::Borrowed(message);
+        if matches!(
+            self,
+            Self::Budget("client-call-limit" | "client-token-limit", _)
+        ) {
+            let guide = message.to_mut();
+            if let Some(id) = request_id {
+                guide.push_str(" 请求 ID ");
+                guide.push_str(id);
+                guide.push('。');
+            }
+            guide.push_str(" 在 Aubridge「应用」打开「查看连接与最近回执」，按请求 ID 查找，可查看重置时间或点「调整此应用上限」。保存后用原 Key 重发。");
+        }
         let message = match (self, input) {
             (
                 Self::CostPolicy(reason) | Self::Budget(reason, _),
                 Input::Messages(_) | Input::Gemini(_),
             ) => Cow::Owned(format!("{message} ({reason})")),
-            _ => Cow::Borrowed(message),
+            _ => message,
         };
         let mut response = match input {
             Input::Gemini(_) => crate::gemini::error_response(status, &message),

@@ -31,9 +31,9 @@ function outcomeLabel(outcome: string) {
   return outcome === "failed" ? "失败" : fmtRouteReason(outcome);
 }
 
-export function ReceiptDetail({ client, requestId, disabled = false, onSources, onAppCosts, onObserve, budgetRevision, onBudgetSaved }: {
+export function ReceiptDetail({ client, requestId, focusVersion = 0, disabled = false, onSources, onAppCosts, onObserve, budgetRevision, onBudgetSaved }: {
   client: string; requestId: string; onSources?: () => void; onAppCosts?: () => void;
-  disabled?: boolean; onObserve: () => void; budgetRevision?: number; onBudgetSaved?: () => void;
+  disabled?: boolean; onObserve: () => void; budgetRevision?: number; onBudgetSaved?: () => void; focusVersion?: number;
 }) {
   const [detail, setDetail] = useState<History | null>(null);
   const [error, setError] = useState(false);
@@ -49,7 +49,7 @@ export function ReceiptDetail({ client, requestId, disabled = false, onSources, 
   }, [client, requestId, revision]);
   useEffect(() => {
     title.current?.focus(); title.current?.scrollIntoView({block:"start"});
-  }, [client, requestId]);
+  }, [client, requestId, focusVersion]);
   const row = detail?.requests?.[0];
   const appFreeOnly = row?.outcome === "cost-client-free-only";
   const guidance = appFreeOnly ? "这次请求受此应用的免费限制。可在此应用的费用范围核对设置和候选。" :
@@ -96,6 +96,11 @@ export function ClientReceipts({ client, name, disabled, onSources, onAppCosts, 
   const [message, setMessage] = useState("");
   const [newIds, setNewIds] = useState<Set<string>>(new Set());
   const [selected, setSelected] = useState(readPlan.observe ? "" : initialRequest ?? "");
+  const [focusVersion, setFocusVersion] = useState(0);
+  function showRequest(id: string) {
+    setSelected(id);
+    setFocusVersion(version => version + 1);
+  }
   const [lookup, setLookup] = useState("");
   const loadMore = useRef<AbortController | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -191,16 +196,16 @@ export function ClientReceipts({ client, name, disabled, onSources, onAppCosts, 
     {status === "error" && <p className="alert error" role="alert">调用历史暂不可读取，请重新刷新。</p>}
     {!rows.length && status === "ready" && <p>尚未找到这份连接的调用回执。只读取模型列表不会产生消息回执。若应用显示 401，请核对应用专属凭据。若发消息失败，请先查看模型检查结果，再刷新回执。</p>}
     {!!rows.length && <ul className="client-receipts">{rows.map(row => <li key={row.request_id}>
-      <button className="ghost" aria-pressed={selected === row.request_id} onClick={() => setSelected(row.request_id!)}>
+      <button className="ghost" aria-pressed={selected === row.request_id} onClick={() => showRequest(row.request_id!)}>
         {newIds.has(row.request_id!) && <strong>新回执 · </strong>}{fmtTime(row.ts)} · {outcomeLabel(row.outcome)} · {row.provider || "来源未记录"} <code>{row.request_id}</code>
       </button>
     </li>)}</ul>}
     {before && <button className="ghost" disabled={watching || status === "loading"} onClick={() => void older()}>读取更早的回执</button>}
-    <form className="client-lookup" onSubmit={event => { event.preventDefault(); setSelected(lookup.trim()); }}>
+    <form className="client-lookup" onSubmit={event => { event.preventDefault(); showRequest(lookup.trim()); }}>
       <label>按请求 ID 查找<input value={lookup} onChange={event => setLookup(event.target.value)} placeholder="x-aubridge-request-id" /></label>
       <button type="submit" className="ghost" disabled={!lookup.trim()}>查找</button>
     </form>
-    {selected && <ReceiptDetail key={selected} client={client} requestId={selected} disabled={disabled} onSources={onSources} onAppCosts={onAppCosts}
+    {selected && <ReceiptDetail key={selected} client={client} requestId={selected} focusVersion={focusVersion} disabled={disabled} onSources={onSources} onAppCosts={onAppCosts}
       onObserve={() => setReadPlan({observe:true})} budgetRevision={budgetRevision} onBudgetSaved={onBudgetSaved} />}
   </section>;
 }

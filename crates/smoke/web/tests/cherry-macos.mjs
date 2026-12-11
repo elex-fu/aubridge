@@ -108,8 +108,11 @@ try {
   const current=await admin(budget);await admin(budget,{expected_revision:current.revision,policy:{...current.policy,daily_calls:current.day.calls}});
   const oldDispatches=dispatches(),seen=new Set((await history()).requests.map(r=>r.request_id));
   await chat("Test the configured daily limit.");
-  const denial=await until(async()=>(await history()).requests.find(r=>r.client_id===id && !seen.has(r.request_id) && r.outcome==="client-call-limit"),"scoped denial");
-  await messages.getByText(/此应用的用量保护/).first().waitFor();await capture("cherry-limit");
+  const explanation=await messages.getByText(/此应用已达到请求次数上限.*调整此应用上限/).first().innerText();
+  const receiptId=explanation.match(/请求 ID (req_[a-z0-9_]+)/)?.[1];
+  assert.ok(receiptId && !seen.has(receiptId),"Cherry must display this refusal's request ID");
+  const denial=await until(async()=>(await history()).requests.find(r=>r.client_id===id && r.request_id===receiptId && r.outcome==="client-call-limit"),"scoped denial");
+  await capture("cherry-limit");
   const saved=(await admin(budget)).day;
   assert.equal(dispatches(),oldDispatches);assert.equal(saved.calls,accounted.calls);assert.equal(saved.tokens,accounted.tokens);
   report.rejected_next_message={client_reported_recovery_path:true,scoped_reason:denial.outcome,no_new_dispatch:true,calls:saved.calls,tokens:saved.tokens};
