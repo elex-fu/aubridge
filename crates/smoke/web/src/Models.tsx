@@ -164,8 +164,9 @@ function GroupForm({
   );
 }
 
-export function RoutePreviewResult({ name, tools, clientAccess, clientId }: {
+export function RoutePreviewResult({ name, tools, clientAccess, clientId, onReady }: {
   name: string; tools: boolean; clientAccess?: "registered"; clientId?: string;
+  onReady?: (available: boolean | null) => void;
 }) {
   const [result, setResult] = useState<ModelGroupPreview | { error: string } | null>(null);
   const [revision, setRevision] = useState(0);
@@ -193,6 +194,9 @@ export function RoutePreviewResult({ name, tools, clientAccess, clientId }: {
   const candidateLabel = ({ id, model, kind }: ModelGroupPreview["candidates"][number]) =>
     `${id} / ${model} · ${kind === "subscription" ? "订阅" : kind === "free_tier" ? "免费档" : "类别未知"}`;
   const plan = result && !("error" in result) ? result : null;
+  useEffect(() => {
+    onReady?.(plan ? plan.serving === true && !plan.cost_policy_issue && plan.candidates.length > 0 : null);
+  }, [plan, onReady]);
   const reasons = new Set(plan?.skipped.map(entry => entry.reason));
 
   return (

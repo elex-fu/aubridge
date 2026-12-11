@@ -181,7 +181,7 @@ async function readKey(dialog) {
   await button(dialog, "显示凭据").click();
   const secret = await field.innerText();
   assert.ok(secret.startsWith("abk1_"), "application credential was issued");
-  await button(dialog, "已保存，结束显示").click();
+  await button(dialog, "我已填入应用").click();
   return secret;
 }
 async function editConnection(page, name) {

@@ -1,8 +1,7 @@
 import { useEffect, useState } from "react";
 import { fetchJson, gatewayEndpoint, postJson } from "./api";
-import { CopyBtn } from "./CopyButton";
 import { Dialog } from "./Dialog";
-import { IssuedCredential } from "./IssuedCredential";
+import { IssuedCredentialDialog } from "./IssuedCredential";
 import type { ClientBudgetReport } from "./ClientBudget";
 
 export type ManualApp = { id: string; name: string; disabled: boolean; archived?: boolean; allowed_models?:string[]|null; free_only: boolean; policy: ClientBudgetReport["policy"] };
@@ -57,17 +56,15 @@ export function ManualReconnect({ apps, revision, onOpenAgents, onReload }: { ap
         {here ? <p>{here.disabled_at!=null ? "本机已有同编号连接，已停用" : local?.latest_receipts?.[a.id]?.outcome==="ok" ? "本机已有同编号连接，最近一次请求成功" : "本机已有同编号连接，请在应用页查看回执"}。保留本机现有设置。</p> :
           a.disabled ? <p>原机已停用，不签发凭据。</p> : <button disabled={!local || busy} onClick={()=>{setSelected(a);setConfirmed(false);setError("")}}>核对并重连 {a.name}</button>}
       </li>})}</ul><button className="ghost" onClick={onOpenAgents}>去应用页查看连接与回执</button>
-    {selected && <Dialog label="核对手工应用重连" busy={busy} onClose={close}><div className="modal-header"><h2>{selected.name}</h2></div>
+    {selected && issued && <IssuedCredentialDialog name={selected.name} model={selected.allowed_models?.[0]} secret={issued.key} endpoint={issued.endpoint}
+      notice="原保护已保存。请在原应用更新连接信息。" onClose={close} onComplete={close}/>}
+    {selected && !issued && <Dialog label="核对手工应用重连" busy={busy} onClose={close}><div className="modal-header"><h2>{selected.name}</h2></div>
       <div className="modal-body"><p>连接编号 <code>{selected.id}</code></p><p>{rules(selected)}</p>
       {error && <div role="alert"><p>{error}</p><button disabled={busy} onClick={reload}>重新读取清单</button></div>}
-      {issued ? <><p>原保护已保存。将以下三项填回原应用，再从该应用发一条消息。</p>
-        <p>API 地址 <code>{issued.endpoint}/v1</code> <CopyBtn text={issued.endpoint+"/v1"} label="复制 API 地址"/></p>
-        <p>模型名 <code>{selected.allowed_models?.[0] ?? "aubridge"}</code> <CopyBtn text={selected.allowed_models?.[0] ?? "aubridge"} label="复制模型名"/></p>
-        <IssuedCredential model={selected.allowed_models?.[0]} secret={issued.key} endpoint={issued.endpoint} onForget={close}/></> :
-        <><p>新设备从 0 次请求和 0 个 token 开始。两台设备分别计数。撤销工作配置会保留已签发的凭据，可在应用页停用。</p>
-        <label className="check"><input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/>我已核对原限额，允许本机重新计数并签发</label></>}
-      </div><div className="modal-actions"><button disabled={busy} onClick={close}>{issued ? "关闭" : "取消"}</button>
-      {!issued && <button className="button-primary" disabled={!confirmed||busy||!local||local.connections.some(x=>x.id===selected.id)} onClick={()=>void issue()}>保留限额并签发新凭据</button>}</div>
+      <p>新设备从 0 次请求和 0 个 token 开始。两台设备分别计数。撤销工作配置会保留已签发的凭据，可在应用页停用。</p>
+      <label className="check"><input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/>我已核对原限额，允许本机重新计数并签发</label>
+      </div><div className="modal-actions"><button disabled={busy} onClick={close}>取消</button>
+      <button className="button-primary" disabled={!confirmed||busy||!local||local.connections.some(x=>x.id===selected.id)} onClick={()=>void issue()}>保留限额并签发新凭据</button></div>
     </Dialog>}
   </section>;
 }

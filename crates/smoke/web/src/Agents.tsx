@@ -207,18 +207,22 @@ export function Agents({
   const [usageRange, setUsageRange] = useState<AnalyticsRange | undefined>();
   const [usageEntry, setUsageEntry] = useState(0);
   const usageTrigger = useRef<HTMLButtonElement>(null);
+  const appUsageTrigger = useRef<HTMLButtonElement>(null);
+  const [appUsageEntry,setAppUsageEntry] = useState(false);
   const reportTrigger = useRef<HTMLElement | null>(null);
   const [connectionBusy, setConnectionBusy] = useState(false);
   const connectionPending = useRef(false);
   const [disconnect, setDisconnect] = useState<{ agent: AgentRow; preview: DisconnectPreview } | null>(null);
   const [disconnectBusy, setDisconnectBusy] = useState(false);
-  const openUsage = (range?: AnalyticsRange) => {
+  const openUsage = (range?: AnalyticsRange, apps = false) => {
     reportTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : usageTrigger.current;
-    setUsageRange(range); setUsageEntry(current => current + 1); setUsageVisited(true); setUsageKind("report"); setUsageView(true);
+    const scroll = reportTrigger.current?.closest(".app-main");
+    setAppUsageEntry(apps); setUsageRange(range); setUsageEntry(current => current + 1); setUsageVisited(true); setUsageKind("report"); setUsageView(true);
+    if (apps) window.requestAnimationFrame(() => scroll?.scrollTo({top:0}));
   };
   const closeUsage = () => {
     setUsageView(false);
-    window.requestAnimationFrame(() => (reportTrigger.current?.isConnected ? reportTrigger.current : usageTrigger.current)?.focus({ preventScroll: true }));
+    window.requestAnimationFrame(() => (reportTrigger.current?.isConnected ? reportTrigger.current : appUsageEntry ? appUsageTrigger.current : usageTrigger.current)?.focus());
   };
 
   const loadPage = (sampleDashboard: boolean) => {
@@ -333,7 +337,8 @@ export function Agents({
     <div className="agents-page">
       <section className="task-workspace-pane" hidden={usageView}>
       {!usageView && !editing && !connectionFailed && provs && <SourceAttention data={provs} onOpen={onOpenSource} />}
-      {!usageView && !editing && <ClientConnections active={active} providers={connectionFailed ? null : provs?.providers ?? null} settings={connectionFailed ? null : costSettings} onSources={startAdding => onPrerequisites ? onPrerequisites(undefined, startAdding) : go("providers")} onRefresh={load} />}
+      {!usageView && !editing && <ClientConnections active={active} providers={connectionFailed ? null : provs?.providers ?? null} settings={connectionFailed ? null : costSettings} onSources={startAdding => onPrerequisites ? onPrerequisites(undefined, startAdding) : go("providers")} onRefresh={load}
+        usageButtonRef={appUsageTrigger} onViewUsage={() => openUsage(undefined, true)}/>}
       {dashboardReadAt && <p className="muted">下方统计读取于 {dashboardReadAt}，刚结算的请求可能先出现在应用回执中。</p>}
       <dl className="usage-key-metrics" aria-label="使用统计关键值">
         <div>
@@ -380,7 +385,8 @@ export function Agents({
       <AnalyticsOverview onOpenAnalytics={openUsage} />
       </section>
       {usageVisited && <section className="task-workspace-pane" hidden={!usageView || usageKind !== "report"}>
-        <Analytics initialRange={usageRange} entryKey={usageEntry} backLabel="返回工具概览" onOpenRequests={onOpenRequests} onBack={closeUsage} />
+        <Analytics key={appUsageEntry ? usageEntry : "report"} applicationsToday={appUsageEntry} initialRange={usageRange} entryKey={usageEntry}
+          backLabel={appUsageEntry ? "返回应用连接" : "返回工具概览"} onOpenRequests={onOpenRequests} onBack={closeUsage} />
       </section>}
       {usageView && usageKind === "snapshot" && <TaskView title="本月快照与分享" backLabel="返回工具概览" onBack={closeUsage}>
         <p className="muted">金额与计价覆盖为本月至今快照；成功来源分布仅对应最近返回的请求样本。本机就绪按凭据可读取、已启用、未暂停、未休息及熔断关闭等状态计算，不等于上游实测成功，也不代表费用范围已授权。{dashboardReadAt ? `本页上次读取：${dashboardReadAt}。` : "尚未取得快照。"}此处保留已有快照，不随所选日期报表变化。</p>

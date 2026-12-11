@@ -180,7 +180,7 @@ const dimensions: { id: Dimension; label: string }[] = [{ id: "applications", la
 function groupLabel(group: AnalyticsGroup): string { return group.other ? "其余分组" : group.key == null ? "未记录 / 未确认" : group.key; }
 function Groups({ report, dimension, onChange, onSelect }: { report: AnalyticsReport; dimension: Dimension; onChange: (dimension: Dimension) => void; onSelect: (index: number) => void }) {
   const groups = dimension === "applications" ? [] : report.groups[dimension];
-  return <section className="panel analytics-groups"><div className="section-head"><h3>独立分组</h3><nav className="task-workspace-nav" aria-label="统计分组维度">
+  return <section className="panel analytics-groups"><div className="section-head"><h3>{dimension === "applications" ? "应用用量" : "分组用量"}</h3><nav className="task-workspace-nav" aria-label="统计分组维度">
     {dimensions.map(item => <button key={item.id} className="ghost" aria-pressed={dimension === item.id} onClick={() => onChange(item.id)}>{item.label}</button>)}
   </nav></div>{dimension === "applications" ? <AppReceiptAnalytics key={report.window.start+"-"+report.window.end} report={report}/> : <><p className="muted">请求按网关记录的选中来源 / 服务模型归组（型号可能回退到发出模型）；用量按每次调用所报告的来源 / 模型独立归组。同名行也不是一一关联。</p>
     {groups.length ? <table><thead><tr><th scope="col">{dimensions.find(item => item.id === dimension)?.label}</th><th scope="col">请求记录</th><th scope="col">独立用量记录</th><th scope="col">说明</th></tr></thead>
@@ -209,12 +209,14 @@ export interface AnalyticsProps {
   onOpenRequests?: (range: AnalyticsRange) => void;
   initialRange?: AnalyticsRange;
   entryKey?: number;
+  applicationsToday?: boolean;
 }
-export function Analytics({ onBack, backLabel = "返回请求记录", onOpenRequests, initialRange, entryKey }: AnalyticsProps) {
-  const firstRange = useRef(initialRange || presetRange("7")).current;
+export function Analytics({ onBack, backLabel = "返回请求记录", onOpenRequests, initialRange, entryKey, applicationsToday = false }: AnalyticsProps) {
+  const firstPreset = applicationsToday ? "today" : "7";
+  const firstRange = useRef(initialRange || presetRange(firstPreset)).current;
   const [range, setRange] = useState<AnalyticsRange>(firstRange);
   const [draft, setDraft] = useState<AnalyticsRange>(firstRange);
-  const [preset, setPreset] = useState<AnalyticsPreset | "custom">(initialRange ? "custom" : "7");
+  const [preset, setPreset] = useState<AnalyticsPreset | "custom">(initialRange ? "custom" : firstPreset);
   const [compare, setCompare] = useState(false);
   const [rangeError, setRangeError] = useState("");
   const [downloadNote, setDownloadNote] = useState("");
@@ -229,6 +231,20 @@ export function Analytics({ onBack, backLabel = "返回请求记录", onOpenRequ
     setRange(initialRange); setDraft(initialRange); setPreset("custom"); setCompare(false); setRangeError("");
   }, [entryKey, initialRange?.start, initialRange?.end]);
   useEffect(() => { setSelectedGroup(null); setDownloadNote(""); }, [query]);
+  useEffect(() => {
+    if (preset === "custom") return;
+    const syncDate = () => {
+      const next = presetRange(preset);
+      if (next.start === range.start && next.end === range.end) return;
+      setRange(next);
+      setDraft(current => current.start === range.start && current.end === range.end ? next : current);
+    };
+    const midnight = new Date();
+    midnight.setHours(24, 0, 0, 0);
+    const timer = window.setTimeout(syncDate, Math.max(1, midnight.getTime() - Date.now()));
+    window.addEventListener("focus", syncDate);
+    return () => { window.clearTimeout(timer); window.removeEventListener("focus", syncDate); };
+  }, [preset, range.start, range.end]);
   const choose = (next: AnalyticsPreset) => {
     const value = presetRange(next); setRange(value); setDraft(value); setPreset(next); setRangeError("");
   };
@@ -263,6 +279,8 @@ export function Analytics({ onBack, backLabel = "返回请求记录", onOpenRequ
     <div className="analytics-range-presets" aria-label="统计本地日期范围">{([
       ["today", "今日"], ["7", "最近 7 天"], ["30", "最近 30 天"], ["complete7", "上一个完整 7 日"],
     ] as const).map(([id, label]) => <button key={id} className="ghost" aria-pressed={preset === id} onClick={() => choose(id)}>{label}</button>)}</div>
+    <ReadingState {...observed} />
+    {report && <Groups report={report} dimension={dimension} onChange={value => { setDimension(value); setSelectedGroup(null); }} onSelect={index => { groupScroll.current = reportRoot.current?.closest(".app-main")?.scrollTop || 0; setSelectedGroup(index); }} />}
     <form className="analytics-range-form" onSubmit={event => { event.preventDefault(); apply(); }}>
       <label className="field">开始日期（包含）<input type="date" value={draft.start} onChange={event => setDraft(value => ({ ...value, start: event.target.value }))} /></label>
       <label className="field">结束日期（不含）<input type="date" value={draft.end} onChange={event => setDraft(value => ({ ...value, end: event.target.value }))} /></label>
@@ -274,11 +292,9 @@ export function Analytics({ onBack, backLabel = "返回请求记录", onOpenRequ
       <button className="ghost" disabled={observed.loading} onClick={observed.retry}>重新读取</button>
       <button className="ghost" disabled={!report || observed.loading || Boolean(observed.error) || Boolean(rangeError)} onClick={exportCsv}>导出日汇总 CSV</button>
     </div>
-    <ReadingState {...observed} />
     {report && <>
       <p className="analytics-retention" role="status">{report.window.in_progress ? "含未结束的自然日，当前结果仍在变化。" : "所选自然日已结束。"}仅统计已保存的本地记录；清理过的历史和缺失报告不会补记。观测时间：{new Date(report.window.observed_at * 1000).toLocaleString()}。</p>
       <MetricSummary metrics={report.summary} /><ReportCharts report={report} onOpenRequests={onOpenRequests} /><PriceTable metrics={report.summary} /><Comparison report={report} />
-      <Groups report={report} dimension={dimension} onChange={value => { setDimension(value); setSelectedGroup(null); }} onSelect={index => { groupScroll.current = reportRoot.current?.closest(".app-main")?.scrollTop || 0; setSelectedGroup(index); }} />
     </>}
     <p className="analytics-footnote">CSV 仅含当前成功读取范围的每日固定汇总列：日期、计数、用量质量、覆盖和金额；未知留空、已知零为 0。success_rate 为 0–1 比例，金额单位 USD；文件结束日期不含。无请求 / 会话 ID、工具 / 来源 / 模型名、路径、账号、正文或凭据。</p>
     {downloadNote && <p role="status">{downloadNote}</p>}

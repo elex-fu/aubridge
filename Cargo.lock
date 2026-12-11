@@ -3998,6 +3998,8 @@ name = "smoke"
 version = "0.1.0"
 dependencies = [
  "gateway",
+ "objc2-app-kit",
+ "objc2-foundation",
  "rfd",
  "tauri",
  "tauri-build",

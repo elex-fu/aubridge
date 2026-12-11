@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type Ref } from "react";
-import { fetchJson, type DecisionRow, type ValueEstimate } from "./api";
+import { cherryStudio, fetchJson, type DecisionRow, type ValueEstimate } from "./api";
 import { fmtRouteReason, fmtTime } from "./format";
 import { RequestTrace } from "./Proxy";
+import { ClientBudget } from "./ClientBudget";
 
 type ClientDecision = DecisionRow & { client_id: string };
 type Usage = {
@@ -30,12 +31,14 @@ function outcomeLabel(outcome: string) {
   return outcome === "failed" ? "失败" : fmtRouteReason(outcome);
 }
 
-export function ReceiptDetail({ client, requestId, onSources, onAppCosts }: {
+export function ReceiptDetail({ client, requestId, disabled = false, onSources, onAppCosts, onObserve, budgetRevision, onBudgetSaved }: {
   client: string; requestId: string; onSources?: () => void; onAppCosts?: () => void;
+  disabled?: boolean; onObserve: () => void; budgetRevision?: number; onBudgetSaved?: () => void;
 }) {
   const [detail, setDetail] = useState<History | null>(null);
   const [error, setError] = useState(false);
   const [revision, setRevision] = useState(0);
+  const title = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
     const request = new AbortController();
     setError(false); setDetail(null);
@@ -44,6 +47,9 @@ export function ReceiptDetail({ client, requestId, onSources, onAppCosts }: {
       .catch(() => { if (!request.signal.aborted) setError(true); });
     return () => request.abort();
   }, [client, requestId, revision]);
+  useEffect(() => {
+    title.current?.focus(); title.current?.scrollIntoView({block:"start"});
+  }, [client, requestId]);
   const row = detail?.requests?.[0];
   const appFreeOnly = row?.outcome === "cost-client-free-only";
   const guidance = appFreeOnly ? "这次请求受此应用的免费限制。可在此应用的费用范围核对设置和候选。" :
@@ -53,13 +59,15 @@ export function ReceiptDetail({ client, requestId, onSources, onAppCosts }: {
       "费用保护已阻止调用。请在模型源核对并明确保存全局费用范围。" :
     row?.outcome === "rate-limited" ? "来源当时受到限流。可检查额度与重试时间，再决定何时重新发送。" : null;
   return <section className="client-detail" aria-label="本次调用详情">
-    <div className="panel-heading"><h4>本次调用</h4><button className="ghost" onClick={() => setRevision(value => value + 1)}>重新读取详情</button></div>
+    <div className="panel-heading"><h4 ref={title} tabIndex={-1}>本次调用</h4><button className="ghost" onClick={() => setRevision(value => value + 1)}>重新读取详情</button></div>
     <p>请求 ID <code>{requestId}</code></p>
     {error ? <p role="alert">回执暂不可读取，请稍后重试。</p> : !detail ? <p role="status">正在读取回执…</p> : !row ?
       <p role="status">这份连接下没有找到该请求。请核对请求 ID，已清除的历史无法再关联。</p> :
       <>
         <p>{fmtTime(row.ts)} · {outcomeLabel(row.outcome)} · 网关记录的来源 {row.provider || "未记录"} · 请求模型 {row.model || "未记录"} · 服务模型 {row.served_model || "未记录"}</p>
-        {["client-token-limit","client-call-limit"].includes(row.outcome) && <p className="alert">请核对此应用的用量保护和重置时间。其他应用的授权不受影响。</p>}
+        {(row.outcome === "client-token-limit" || row.outcome === "client-call-limit") &&
+          <ClientBudget id={client} disabled={disabled} receiptLimit={row.outcome} onObserve={onObserve}
+            refreshRevision={budgetRevision} onSaved={onBudgetSaved}/>}
         {row.outcome === "client-model-denied" && <p className="alert">这个应用没有获准使用请求中的模型。请在应用连接设置中核对允许的模型，把其中一个模型 ID 填回原应用。</p>}
         {guidance && <div className="alert">这次请求已到达本机网关。{guidance}
           {(appFreeOnly ? onAppCosts : onSources) && <button className="ghost" onClick={appFreeOnly ? onAppCosts : onSources}>{appFreeOnly ? "查看此应用费用范围" : "查看模型源与费用"}</button>}
@@ -76,10 +84,10 @@ export function ReceiptDetail({ client, requestId, onSources, onAppCosts }: {
   </section>;
 }
 
-export function ClientReceipts({ client, disabled, onSources, onAppCosts, initialRequest, sectionRef, readPlan, setReadPlan }: {
-  client: string; disabled: boolean; onSources: () => void; initialRequest?: string;
-  onAppCosts: () => void;
-  sectionRef: Ref<HTMLElement>; readPlan: { observe: boolean }; setReadPlan: (plan: { observe: boolean }) => void;
+export function ClientReceipts({ client, name, disabled, onSources, onAppCosts, initialRequest, sectionRef, readPlan, setReadPlan, budgetRevision, onBudgetSaved }: {
+  client: string; name: string; disabled: boolean; onSources?: () => void; initialRequest?: string;
+  onAppCosts?: () => void; budgetRevision?: number; onBudgetSaved?: () => void;
+  sectionRef?: Ref<HTMLElement>; readPlan: { observe: boolean }; setReadPlan: (plan: { observe: boolean }) => void;
 }) {
   const [rows, setRows] = useState<ClientDecision[]>([]);
   const [before, setBefore] = useState<string | null>(null);
@@ -87,9 +95,27 @@ export function ClientReceipts({ client, disabled, onSources, onAppCosts, initia
   const [watching, setWatching] = useState(false);
   const [message, setMessage] = useState("");
   const [newIds, setNewIds] = useState<Set<string>>(new Set());
-  const [selected, setSelected] = useState(initialRequest ?? "");
+  const [selected, setSelected] = useState(readPlan.observe ? "" : initialRequest ?? "");
   const [lookup, setLookup] = useState("");
   const loadMore = useRef<AbortController | null>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const [canOpen, setCanOpen] = useState(false);
+  const [openError, setOpenError] = useState("");
+  const knownCherry = /^cherry\s*studio$/i.test(name.trim());
+  useEffect(() => {
+    let active = true;
+    setCanOpen(false); setOpenError("");
+    if (!knownCherry || disabled) return;
+    const detect = () => { cherryStudio(false).then(found => { if (active) setCanOpen(found); }).catch(() => {}); };
+    detect(); window.addEventListener("focus", detect);
+    return () => { active = false; window.removeEventListener("focus", detect); };
+  }, [knownCherry, disabled]);
+  async function openClient() {
+    setOpenError("");
+    try {
+      if (!await cherryStudio(true)) { setCanOpen(false); setOpenError("未找到 Cherry Studio，请手动打开应用发送消息。"); }
+    } catch { setOpenError("未能打开 Cherry Studio，请手动打开应用发送消息。"); }
+  }
 
   useEffect(() => {
     const request = new AbortController();
@@ -97,10 +123,13 @@ export function ClientReceipts({ client, disabled, onSources, onAppCosts, initia
     let baseline: Set<string> | undefined;
     const deadline = Date.now() + 60_000;
     let ended = false;
+    let received = false;
     const observe = readPlan.observe && !disabled;
     setWatching(observe);
     setNewIds(new Set());
-    if (observe) { setSelected(""); setMessage("正在读取观察起点…"); } else setMessage("");
+    if (observe) {
+      setSelected(""); setMessage("正在读取观察起点…"); heading.current?.focus(); heading.current?.scrollIntoView({block:"start"});
+    } else setMessage("");
     setStatus("loading"); setRows([]); setBefore(null);
     async function read() {
       try {
@@ -111,13 +140,15 @@ export function ClientReceipts({ client, disabled, onSources, onAppCosts, initia
         const ids = page.requests.map(row => row.request_id!);
         if (!baseline) {
           baseline = new Set(ids);
-          setMessage("现在请到应用发送消息。正在等待这份连接的新回执…");
+          setMessage(`请切到「${name}」发一条消息。正在等待这份连接的新回执…`);
         } else {
           const fresh = ids.filter(id => !baseline!.has(id));
           if (fresh.length) {
+            received = true;
             setNewIds(prior => new Set([...prior, ...fresh]));
             fresh.forEach(id => baseline!.add(id));
-            setMessage("已收到新回执。应用可能另发标题等请求，请选择对应记录。");
+            const latest = page.requests.find(row => row.request_id === fresh[0])!;
+            setMessage(`已收到新回执，最近一次结果为「${outcomeLabel(latest.outcome)}」。请选择对应记录核对。`);
           }
         }
         if (Date.now() < deadline) timer = window.setTimeout(read, Math.min(2000, deadline - Date.now()));
@@ -130,10 +161,10 @@ export function ClientReceipts({ client, disabled, onSources, onAppCosts, initia
       if (ended) return;
       ended = true; setWatching(false); request.abort();
       if (!baseline) setStatus("error");
-      setMessage("观察已结束。如未找到本次调用，请核对应用内显示的地址、凭据和模型，再刷新回执；长回复可能稍后入账。");
+      if (!received) setMessage(`等候已结束，尚未看到新回执。请核对「${name}」中的地址、凭据和模型，或在长回复结束后刷新。`);
     }, 60_000) : undefined;
     return () => { request.abort(); loadMore.current?.abort(); window.clearTimeout(timer); window.clearTimeout(end); };
-  }, [client, readPlan, disabled]);
+  }, [client, name, readPlan, disabled]);
 
   const older = async () => {
     if (!before || loadMore.current) return;
@@ -151,8 +182,10 @@ export function ClientReceipts({ client, disabled, onSources, onAppCosts, initia
     finally { if (loadMore.current === request) loadMore.current = null; }
   };
   return <section ref={sectionRef} tabIndex={-1} className="client-section" aria-label="应用调用回执">
-    <div className="panel-heading"><h3>调用回执</h3><button className="ghost" disabled={watching} onClick={() => setReadPlan({ observe: false })}>刷新回执</button></div>
-    {!disabled && <button className="ghost" disabled={watching || status !== "ready"} onClick={() => setReadPlan({ observe: true })}>去应用发一条消息</button>}
+    <div className="panel-heading"><h3 ref={heading} tabIndex={-1}>调用回执</h3><button className="ghost" disabled={watching} onClick={() => setReadPlan({ observe: false })}>刷新回执</button></div>
+    {!disabled && <div className="actions"><button className="ghost" disabled={watching || status !== "ready"} onClick={() => setReadPlan({ observe: true })}>{watching ? "正在等待回执" : "开始等待回执"}</button>
+      {canOpen && <button className="ghost" onClick={() => void openClient()}>打开 Cherry Studio</button>}</div>}
+    {openError && <p role="alert">{openError}</p>}
     {message && <p role="status">{message}</p>}
     {status === "loading" && <p role="status">正在读取回执…</p>}
     {status === "error" && <p className="alert error" role="alert">调用历史暂不可读取，请重新刷新。</p>}
@@ -167,6 +200,7 @@ export function ClientReceipts({ client, disabled, onSources, onAppCosts, initia
       <label>按请求 ID 查找<input value={lookup} onChange={event => setLookup(event.target.value)} placeholder="x-aubridge-request-id" /></label>
       <button type="submit" className="ghost" disabled={!lookup.trim()}>查找</button>
     </form>
-    {selected && <ReceiptDetail key={selected} client={client} requestId={selected} onSources={onSources} onAppCosts={onAppCosts} />}
+    {selected && <ReceiptDetail key={selected} client={client} requestId={selected} disabled={disabled} onSources={onSources} onAppCosts={onAppCosts}
+      onObserve={() => setReadPlan({observe:true})} budgetRevision={budgetRevision} onBudgetSaved={onBudgetSaved} />}
   </section>;
 }

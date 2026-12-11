@@ -209,14 +209,27 @@ try {
     }
     await d.getByText("当前没有能接收消息的模型", { exact: true }).waitFor();
     await button(d, "创建应用访问凭据").click();
+    await d.getByText(/发消息前请先配好模型源|当前还不能发送消息/).waitFor();
     return readIssued();
   }
   async function readIssued() {
     const field = d.locator(".client-field").filter({ hasText: "应用访问凭据" }).locator("code");
     await field.waitFor(); assert.equal(await field.innerText(), "••••••••");
+    for (const label of ["复制地址", "复制访问凭据", "复制模型"]) {
+      assert.ok(await button(d,label).evaluate(el => {
+        const body=el.closest(".modal-body").getBoundingClientRect(), rect=el.getBoundingClientRect();
+        return rect.top >= body.top && rect.bottom <= body.bottom;
+      }), label + " must be visible immediately after issuance");
+    }
+    await page.keyboard.press("Escape");
+    const warning=page.getByRole("alertdialog",{name:"尚未确认填入应用"});
+    await button(warning,"返回继续填写").click();
+    await button(d,"关闭").click();await warning.waitFor();await page.keyboard.press("Escape");
+    assert.equal(await field.innerText(), "••••••••");
+    await capture("issued-visible-fields");
     await button(d, "检查本机凭据").click(); await d.getByText(/本机网关已接受这份凭据/).waitFor();
     await button(d, "显示凭据").click(); const key = await field.innerText(); assert.ok(key.startsWith("abk1_"));
-    await button(d, "已保存，结束显示").click(); assert.ok(!(await d.innerText()).includes(key));
+    await button(d, "我已填入应用").click(); assert.ok(!(await d.innerText()).includes(key));
     await button(d, "关闭").click(); return key;
   }
   const a = await issue("本机应用 A", true), b = await issue("本机应用 B", false);

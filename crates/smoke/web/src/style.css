@@ -606,3 +606,5 @@ button.analytics-day:hover:not(:disabled) { background: var(--surface-soft); }
 .client-registry summary { cursor:pointer; }
 .client-first-message { line-height:1.55; }
 .analytics-groups small { display:block; overflow-wrap:anywhere; }
+.app-usage-row { cursor: pointer; }
+.app-usage-row:hover, .app-usage-row:focus-within { background: var(--surface-soft); }

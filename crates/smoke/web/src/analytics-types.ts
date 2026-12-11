@@ -33,11 +33,15 @@ export interface AnalyticsMetrics { requests: RequestMetrics; usage: UsageMetric
 export interface AnalyticsDay { date: string; metrics: AnalyticsMetrics }
 export interface AnalyticsGroup extends AnalyticsMetrics { key: string | null; other: boolean }
 export interface AnalyticsChange { rate: number | null; reason: string | null }
+export interface ApplicationReceipts {
+  id: string; name: string | null; requests: number; ok: number;
+  input: number | null; output: number | null; missing_tokens: number;
+}
 export interface AnalyticsReport {
   window: AnalyticsWindow;
   summary: AnalyticsMetrics;
   days: AnalyticsDay[];
-  applications: {id:string;name:string|null;requests:number;ok:number;input:number|null;output:number|null;missing_tokens:number}[];
+  applications: ApplicationReceipts[];
   groups: { agents: AnalyticsGroup[]; providers: AnalyticsGroup[]; models: AnalyticsGroup[] };
   comparison: null | {
     window: AnalyticsWindow; summary: AnalyticsMetrics;

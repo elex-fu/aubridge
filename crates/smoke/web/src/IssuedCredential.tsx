@@ -1,8 +1,21 @@
 import { useEffect, useRef, useState } from "react";
 import { CopyBtn } from "./CopyButton";
+import { Dialog } from "./Dialog";
 
-export function IssuedCredential({ secret, endpoint, onForget, model="aubridge" }: { model?: string; secret: string; endpoint: string; onForget: () => void }) {
+export function ClientSetupHelp({model}: {model: string}) {
+  return <details><summary>Cherry Studio 和 Magpie 的填写位置</summary>
+    <p><strong>Cherry Studio 2.2</strong> 在首次设置或模型服务页点「添加服务商」，选择 OpenAI 兼容接口，填写本应用的 API Key 和完整地址。保存后勾选 <code>{model}</code>，添加并启用。首次设置时将它选为默认助手模型，再进入聊天。</p>
+    <p><strong>Magpie</strong> 在「供应商」添加自定义 OpenAI 兼容源，填入这三项，保存后选用该来源的 <code>{model}</code>。</p>
+    <p>其他 OpenAI 兼容客户端也使用相同三项。模型验证和自动生成标题可能各产生额外请求。</p>
+  </details>;
+}
+
+export function IssuedCredentialDialog({ name, secret, endpoint, model = "aubridge", notice, onComplete, onClose }: {
+  name: string; secret: string; endpoint: string; model?: string; notice?: string;
+  onComplete: () => void; onClose: () => void;
+}) {
   const [visible, setVisible] = useState(false);
+  const [confirmClose, setConfirmClose] = useState(false);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const pending = useRef<AbortController | null>(null);
@@ -31,16 +44,31 @@ export function IssuedCredential({ secret, endpoint, onForget, model="aubridge" 
       if (pending.current === request) { pending.current = null; setBusy(false); }
     }
   };
-  return <>
+  const requestClose = () => { setVisible(false); setConfirmClose(true); };
+  if (confirmClose) return <Dialog key="confirm" role="alertdialog" label="尚未确认填入应用" onClose={() => setConfirmClose(false)}>
+    <div className="modal-header"><h2>尚未确认填入应用</h2></div>
+    <div className="modal-body"><p>现在关闭将结束本次 Key 显示。下次需要重新复制时，须换发凭据。</p></div>
+    <div className="modal-actions"><button className="button-primary" onClick={() => setConfirmClose(false)}>返回继续填写</button>
+      <button onClick={onClose}>结束显示并关闭</button></div>
+  </Dialog>;
+  return <Dialog key="issued" className="modal-wide" label={`填写 ${name} 的连接信息`} onClose={requestClose}>
+    <div className="modal-header"><h2>填写 {name} 的连接信息</h2></div>
+    <div className="modal-body">
+    <p>在应用的 OpenAI 兼容服务中填入这三项。Key 仅在本次签发时可复制。</p>
+    {notice && <p className="alert">{notice}</p>}
+    <div className="client-field"><span>API 地址（Base URL）</span><code>{endpoint}/v1</code><CopyBtn text={endpoint + "/v1"} label="复制地址" /></div>
     <div className="client-field"><span>应用访问凭据（API Key）</span>
       <code>{visible ? secret : "••••••••"}</code>
       <button className="ghost" aria-pressed={visible} onClick={() => setVisible(!visible)}>{visible ? "隐藏凭据" : "显示凭据"}</button>
       <CopyBtn text={secret} label="复制访问凭据" />
     </div>
-    <p>只在本次签发时可复制。请填入目标应用的 API Key 栏，保管好这份凭据。</p>
-    <div className="actions"><button className="ghost" disabled={busy} onClick={() => void check()}>{busy ? "检查中…" : "检查本机凭据"}</button>
-      <button className="ghost" onClick={onForget}>已保存，结束显示</button></div>
-    <p className="muted">检查仅读取本机模型列表，不发送消息或消耗模型额度。</p>
+    <div className="client-field"><span>模型 ID</span><code>{model}</code><CopyBtn text={model} label="复制模型" /></div>
+    <ClientSetupHelp model={model}/>
+    <button className="ghost" disabled={busy} onClick={() => void check()}>{busy ? "检查中…" : "检查本机凭据"}</button>
+    <p className="muted">凭据检查仅读取本机模型列表。</p>
     {message && <p role="status">{message}</p>}
-  </>;
+    </div>
+    <div className="modal-actions"><button onClick={requestClose}>关闭</button>
+      <button className="button-primary" onClick={onComplete}>我已填入应用</button></div>
+  </Dialog>;
 }

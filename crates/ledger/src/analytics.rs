@@ -150,6 +150,11 @@ pub struct AppReceipts {
     pub missing_tokens: u64,
 }
 #[derive(Debug, Serialize)]
+pub struct LocalApplicationUsage {
+    pub today: Vec<AppReceipts>,
+    pub month: Vec<AppReceipts>,
+}
+#[derive(Debug, Serialize)]
 pub struct AnalyticsReport {
     pub window: AnalyticsWindow,
     pub summary: Metrics,
@@ -455,7 +460,7 @@ impl Ledger {
         } else {
             None
         };
-        let applications = self.application_receipts(&window)?;
+        let applications = self.application_receipts(window.start_ts, window.end_ts)?;
         transaction.commit()?;
         Ok(AnalyticsReport {
             applications,
@@ -466,12 +471,30 @@ impl Ledger {
             comparison,
         })
     }
-    fn application_receipts(&self, window: &AnalyticsWindow) -> rusqlite::Result<Vec<AppReceipts>> {
+    pub fn local_application_usage(&self, now: u64) -> rusqlite::Result<LocalApplicationUsage> {
+        // Convert each local midnight separately so a clock change does not shift the window.
+        let (month, today, tomorrow): (u64, u64, u64) = self.conn.query_row(
+            "SELECT unixepoch(?1,'unixepoch','localtime','start of month','utc'),
+                    unixepoch(?1,'unixepoch','localtime','start of day','utc'),
+                    unixepoch(?1,'unixepoch','localtime','start of day','+1 day','utc')",
+            [now],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok(LocalApplicationUsage {
+            today: self.application_receipts(today, tomorrow)?,
+            month: self.application_receipts(month, tomorrow)?,
+        })
+    }
+    fn application_receipts(
+        &self,
+        start_ts: u64,
+        end_ts: u64,
+    ) -> rusqlite::Result<Vec<AppReceipts>> {
         let mut stmt=self.conn.prepare("SELECT d.client_id,c.name,COUNT(*),SUM(CASE WHEN d.outcome='ok' THEN 1 ELSE 0 END),
              SUM(d.input_tokens),SUM(d.output_tokens),SUM(CASE WHEN d.input_tokens IS NULL OR d.output_tokens IS NULL THEN 1 ELSE 0 END)
              FROM decisions d LEFT JOIN client_connections c ON c.id=d.client_id
              WHERE d.ts>=?1 AND d.ts<?2 AND d.client_id IS NOT NULL GROUP BY d.client_id,c.name ORDER BY COUNT(*) DESC,d.client_id")?;
-        let rows = stmt.query_map(params![window.start_ts, window.end_ts], |r| {
+        let rows = stmt.query_map(params![start_ts, end_ts], |r| {
             Ok(AppReceipts {
                 id: r.get(0)?,
                 name: r.get(1)?,
@@ -708,6 +731,52 @@ mod tests {
             retention_since: 0,
             pending_timestamps: &[],
             active_inference: false,
+        }
+    }
+
+    #[test]
+    fn application_calendar_and_quota_keep_their_own_day_and_month_boundaries() {
+        let mut db = Ledger::open_personal(":memory:").unwrap();
+        let may = db
+            .analytics_window("2024-05-01", "2024-05-02", NOW)
+            .unwrap()
+            .start_ts;
+        db.create_client("notes", "Notes", &"1".repeat(64), may as i64 - 86_400)
+            .unwrap();
+        let mut sent = Vec::new();
+        for (offset, outcome, calendar_calls) in [
+            (-1, "ok", 1),
+            (0, "ok", 1),
+            (3 * 3600, "ok", 2),
+            (8 * 3600 - 1, "client-call-limit", 3),
+            (8 * 3600, "ok", 4),
+            (86_400, "ok", 1),
+        ] {
+            let ts = (may as i64 + offset) as u64;
+            let id = format!("request-{ts}");
+            if outcome == "ok" {
+                db.begin_client_request("notes", &id, ts).unwrap();
+                db.settle_client_budget(&id, true, false, &[]).unwrap();
+                sent.push(ts);
+            }
+            db.conn.execute("INSERT INTO decisions(ts,client_id,request_id,outcome,input_tokens,output_tokens)
+                VALUES(?1,'notes',?2,?3,?4,?5)", params![ts,id,outcome,(outcome=="ok").then_some(11),(outcome=="ok").then_some(3)]).unwrap();
+            let usage = db.local_application_usage(ts).unwrap();
+            let today = &usage.today[0];
+            assert_eq!(today.requests, calendar_calls);
+            let denied = u64::from((8 * 3600 - 1..86_400).contains(&offset));
+            assert_eq!(today.ok, calendar_calls - denied);
+            assert_eq!(today.input, Some(today.ok * 11));
+            assert_eq!(today.missing_tokens, denied);
+            assert_eq!(
+                usage.month[0].requests,
+                if offset == 86_400 { 5 } else { calendar_calls }
+            );
+            let budget = db.client_budget("notes", ts).unwrap();
+            assert_eq!(
+                budget.day.calls,
+                sent.iter().filter(|&&t| t / 86_400 == ts / 86_400).count() as u64
+            );
         }
     }
 

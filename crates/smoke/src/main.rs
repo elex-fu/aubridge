@@ -159,6 +159,36 @@ fn gateway_test_token(
     Ok(state.desktop_test_token().to_owned())
 }
 
+#[cfg(target_os = "macos")]
+#[tauri::command]
+fn cherry_studio(webview: WebviewWindow, open: bool) -> Result<bool, String> {
+    use objc2_app_kit::{NSRunningApplication, NSWorkspace};
+    use objc2_foundation::NSString;
+
+    require_main_window(&webview)?;
+    let workspace = NSWorkspace::sharedWorkspace();
+    let id = NSString::from_str("com.kangfenmao.CherryStudio");
+    // A running copy may be translocated by Gatekeeper or differ from the registered install.
+    let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(&id);
+    let Some(url) = running
+        .firstObject()
+        .and_then(|app| app.bundleURL())
+        .or_else(|| workspace.URLForApplicationWithBundleIdentifier(&id))
+    else {
+        return Ok(false);
+    };
+    if !url
+        .path()
+        .is_some_and(|p| std::path::Path::new(&p.to_string()).is_dir())
+    {
+        return Ok(false);
+    }
+    if open && !workspace.openURL(&url) {
+        return Err("macOS 未能打开 Cherry Studio，请手动打开。".into());
+    }
+    Ok(true)
+}
+
 /// The picker only returns the chosen path. The gateway still validates and performs the operation.
 #[tauri::command]
 async fn choose_work_config_file(
@@ -328,6 +358,7 @@ fn main() {
     let builder = builder.invoke_handler(tauri::generate_handler![
         gateway_access,
         gateway_test_token,
+        cherry_studio,
         choose_work_config_file,
         update_commands::update_status,
         update_commands::check_update,

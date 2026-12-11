@@ -1,16 +1,17 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type Ref } from "react";
 import { fetchJson, gatewayEndpoint, postJson, resetGatewayAccess, type CostSettings, type HealthProvider } from "./api";
 import { ClientBudget, ClientUsageSummary, budgetNotice, type ClientBudgetReport } from "./ClientBudget";
 import { AppModelScope } from "./AppModelScope";
 import { ClientReceipts } from "./ClientReceipts";
 import { ConnectionMigration } from "./ConnectionMigration";
-import { IssuedCredential } from "./IssuedCredential";
+import { ClientSetupHelp, IssuedCredentialDialog } from "./IssuedCredential";
 import { sourceName } from "./SourcePicker";
 import { CopyBtn } from "./CopyButton";
 import { CostIntentEditor } from "./CostIntent";
 import { Dialog } from "./Dialog";
 import { fmtRouteReason, fmtTime } from "./format";
 import { RoutePreviewResult } from "./Models";
+import type { ApplicationReceipts } from "./analytics-types";
 
 type Connection = {
   id: string; name: string; kind: string; revision: number;
@@ -23,6 +24,7 @@ type AddressChange = { previous: string; current: string };
 type Registry = {
   mode: "registered" | "compat"; connections: Connection[];
   budgets?: Record<string, ClientBudgetReport> | null; latest_receipts?: Record<string, LastReceipt> | null;
+  calendar_usage?: { today: ApplicationReceipts[]; month: ApplicationReceipts[] } | null;
   address_change?: AddressChange | null;
   literal_models?: string[];
 };
@@ -65,7 +67,10 @@ function ClientEditor({ id, initialName, initialRequest, registry, endpoint, pro
   const [costBusy, setCostBusy] = useState(false);
   const [editingCost, setEditingCost] = useState(Boolean(settings && !settings.cost_intent && !row));
   const [previewRevision, setPreviewRevision] = useState(0);
+  const [routeReady, setRouteReady] = useState<boolean | null>(null);
   const [receiptPlan, setReceiptPlan] = useState({ observe: false });
+  const [budgetRevision, setBudgetRevision] = useState(0);
+  const budgetSaved = () => setBudgetRevision(value => value + 1);
   const receipts = useRef<HTMLElement>(null);
   const appCosts = useRef<HTMLElement>(null);
   const [scopeDraft, setScopeDraft] = useState<boolean | null>(null);
@@ -121,6 +126,10 @@ function ClientEditor({ id, initialName, initialRequest, registry, endpoint, pro
   }
 
   const close = () => { if (!blocked) onClose(); };
+  if (secret && row) return <IssuedCredentialDialog name={row.name} model={clientModel} secret={secret} endpoint={endpoint}
+    notice={readySources?.length === 0 ? "发消息前请先配好模型源。填好这三项后，到「模型源」添加或检查账号和厂商 Key。" :
+      routeReady === false ? "当前还不能发送消息。填好后，请按「发消息前检查」的提示处理。" : undefined}
+    onComplete={() => { setIssued(null); if (routeReady) setReceiptPlan({observe:true}); }} onClose={onClose} />;
   return <Dialog className="modal-wide client-editor" labelledBy="client-editor-title" busy={blocked} onClose={close}>
     <div className="modal-header"><h2 id="client-editor-title">{row ? row.name : "连接其他应用"}</h2></div>
     <div className="modal-body">
@@ -132,7 +141,6 @@ function ClientEditor({ id, initialName, initialRequest, registry, endpoint, pro
       <section className="client-section">
         <div className="panel-heading"><h3>账号和厂商 Key</h3><button className="ghost" disabled={blocked} onClick={() => { onKeepName(name); onSources(providers != null && !providers.some(hasCredential)); }}>添加或查看来源</button></div>
         <p>{!readySources ? "来源状态暂未确认。" : readySources.length ? `可读取本机凭据的来源有 ${readySources.map(source => sourceName(source.id)).join("、")}。能否发消息还取决于费用范围和模型状态。` : "还没有就绪的来源。可以添加自己的厂商 Key、核对已有登录或恢复已暂停的来源。"}</p>
-        {secret && <p className="muted">前往模型源前，请先复制下方的应用凭据。</p>}
       </section>
       <section className="client-section">
         <div className="panel-heading"><h3>全局费用范围</h3><button className="ghost" aria-expanded={editingCost} disabled={blocked || !settings || !providers} onClick={() => setEditingCost(!editingCost)}>{editingCost ? "收起费用设置" : "选择费用范围"}</button></div>
@@ -168,7 +176,7 @@ function ClientEditor({ id, initialName, initialRequest, registry, endpoint, pro
         </>}
         {authorized && !disabled && <div className="client-preview"><h3>发消息前检查</h3><p className="muted">按这份应用凭据的费用规则预览普通文本请求。检查不会调用厂商。</p>
           <RoutePreviewResult key={JSON.stringify([previewRevision, row?.free_only, settings.cost_intent, settings.subscription_authorizations, readySources?.map(p => p.id)])}
-            name={clientModel} tools={false} clientAccess="registered" clientId={row?.id} />
+            name={clientModel} tools={false} clientAccess="registered" clientId={row?.id} onReady={setRouteReady} />
         </div>}
       </section>}
       {!row ? <form className="client-section" onSubmit={event => { event.preventDefault(); if (authorized && name.trim()) void change({ action: "create" }); }}>
@@ -185,21 +193,18 @@ function ClientEditor({ id, initialName, initialRequest, registry, endpoint, pro
             {managed ? <p>迁移时，专属凭据已写入此工具的受管配置。重新打开工具后，可发送消息核对下方回执。</p> : <>
             <p>在本机聊天应用中选择 OpenAI 兼容接口，将以下三项填入它的服务商设置。</p>
             <p className="client-first-message"><strong>接通到哪一步了？</strong> 已签发本机应用 Key。{registry.latest_receipts?.[id]?.outcome==="ok" ? "已收到这个连接的成功回执，请核对原应用是否显示回复。" : "还需在原应用发一条消息并核对回复。能读取模型列表只说明本机接受了凭据。"} 厂商 Key 保留在「模型源」。</p>
-            <details><summary>Cherry Studio 和 Magpie 的填写位置</summary><p><strong>通用 OpenAI 兼容客户端</strong> 选择 OpenAI 兼容服务，复制下方完整地址（含 /v1）、本应用 Key 和模型 ID，再到聊天页发一条短消息。</p><p><strong>Cherry Studio 2.2</strong> 在首次设置或模型服务页点「添加服务商」（Add Provider），填入服务商名称、本应用的 API Key，并将下方完整地址填在 OpenAI 地址栏。保存后勾选 <code>{clientModel}</code>，添加所选模型，等验证和启用完成。首次设置再将它选为默认助手模型，进入「聊天」（Chat）发送消息。</p>
-              <p><strong>Magpie</strong> 在供应商页面添加自定义 OpenAI 兼容源，填写下方三项，保存后选择该源下的 <code>{clientModel}</code>。</p>
-              <p>发送一条短消息，回到此页刷新回执。客户端验证模型、自动生成标题也可能发出请求。设置很小的次数上限前，可先完成接入，再查看已用次数。</p></details>
+            <ClientSetupHelp model={clientModel}/>
             {registry.address_change ? <AddressChangeNotice change={registry.address_change} onObserve={observeReceipts} /> :
               <div className="client-field"><span>API 地址（Base URL）</span><code>{endpoint}/v1</code><CopyBtn text={`${endpoint}/v1`} label="复制地址" /></div>}
             <div className="client-field"><span>模型 ID</span><code>{clientModel}</code><CopyBtn text={clientModel} label="复制模型" /></div>
-            {secret ? <IssuedCredential key={row.revision} model={clientModel} secret={secret} endpoint={endpoint} onForget={() => setIssued(null)} /> :
-              <div className="client-field"><span>应用访问凭据（API Key）</span><span>已签发。需要新值时可换发。</span></div>}
+            <div className="client-field"><span>应用访问凭据（API Key）</span><span>已签发。需要新值时可换发。</span></div>
             {row.rotated_at != null && <p>此连接在 {fmtTime(row.rotated_at)} 换发过凭据。若原应用仍使用旧 Key，请更新这个连接的 API Key。</p>}
             <details><summary>原应用连不上，怎么恢复？</summary>
               <p><strong>连接超时或被拒绝</strong>　先确认 Aubridge 正在运行，再对照上方完整 API 地址。若端口已变化，只更新原应用中的地址，保留现有 Key。</p>
               <p><strong>提示 401 或无效 Key</strong>　先核对地址和所选服务商。若刚换发过凭据，请把新领的应用 Key 填回原应用，保留厂商 Key。</p>
               <p><strong>提示 429 或已达上限</strong>　查看下方「此应用的用量保护」。若是 Magpie 自己的密钥上限，请在 Magpie 核对该密钥的用量。若是厂商限流，请等到它给出的重试时间。</p>
               <p>已调高 Aubridge 的上限，但 Magpie 仍提示原来的上限时，打开 Magpie「供应商」中的对应来源，点「立即重试」。</p>
-              <p>修正后点下方「去应用发一条消息」，再去原应用发送。没有新回执时，Aubridge 无法判定是哪一个应用遇到了错误。</p>
+              <p>修正后点下方「开始等待回执」，再切到 {row.name} 发送消息。</p>
             </details>
             </>}
             {confirm ? <div className="client-confirm"><p>{confirm.action === "rotate" ? "换发后，旧凭据立即失效，需要在应用内更新。" : "停用将拒绝这份凭据的新请求；已准入的请求可以完成，其他授权单独保留。"}</p>
@@ -212,9 +217,9 @@ function ClientEditor({ id, initialName, initialRequest, registry, endpoint, pro
           setIssued(current=>current?.revision===row.revision ? {...current,revision:next.revision}:null);
           onUpdate(next);setPreviewRevision(v=>v+1);
         }}/>}
-        <ClientBudget id={id} disabled={disabled} onObserve={observeReceipts} />
-        <ClientReceipts key={id} client={id} initialRequest={initialRequest} disabled={disabled}
-          sectionRef={receipts} readPlan={receiptPlan} setReadPlan={setReceiptPlan}
+        <ClientBudget id={id} disabled={disabled} onObserve={observeReceipts} refreshRevision={budgetRevision} onSaved={budgetSaved}/>
+        <ClientReceipts key={id} client={id} name={row.name} initialRequest={initialRequest} disabled={disabled}
+          sectionRef={receipts} readPlan={receiptPlan} setReadPlan={setReceiptPlan} budgetRevision={budgetRevision} onBudgetSaved={budgetSaved}
           onAppCosts={() => appCosts.current?.focus()}
           onSources={() => { if (!blocked) { onKeepName(name); onSources(); } }} />
       </>}
@@ -223,7 +228,9 @@ function ClientEditor({ id, initialName, initialRequest, registry, endpoint, pro
   </Dialog>;
 }
 
-export function ClientConnections({ active, ...sources }: SourceProps & { active: boolean }) {
+export function ClientConnections({ active, onViewUsage, usageButtonRef, ...sources }: SourceProps & {
+  active: boolean; onViewUsage: () => void; usageButtonRef: Ref<HTMLButtonElement>;
+}) {
   const [registry, setRegistry] = useState<Registry | null>(null);
   const [endpoint, setEndpoint] = useState("");
   const [error, setError] = useState(false);
@@ -233,7 +240,7 @@ export function ClientConnections({ active, ...sources }: SourceProps & { active
   const generation = useRef(0);
   async function read(signal?: AbortSignal) {
     const version = ++generation.current;
-    const [next, address] = await Promise.all([fetchJson<Registry>(path, { signal, cache: "no-store" }), gatewayEndpoint(signal)]);
+    const [next, address] = await Promise.all([fetchJson<Registry>(path + "?calendar=true", { signal, cache: "no-store" }), gatewayEndpoint(signal)]);
     if (version === generation.current && !signal?.aborted) {
       setRegistry(next); setEndpoint(address.replace(/\/$/, "")); setError(false);
     }
@@ -248,8 +255,10 @@ export function ClientConnections({ active, ...sources }: SourceProps & { active
   const hasBudget = !!registry?.budgets && Object.keys(registry.budgets).length > 0;
   useEffect(() => {
     if (!active || !hasBudget || editing) return;
-    const timer = window.setInterval(() => { if (!document.hidden) setRefresh(n => n+1); }, 10000);
-    return () => window.clearInterval(timer);
+    const reload = () => { if (!document.hidden) setRefresh(n => n + 1); };
+    const timer = window.setInterval(reload, 10000);
+    window.addEventListener("focus", reload);
+    return () => { window.clearInterval(timer); window.removeEventListener("focus", reload); };
   }, [active, hasBudget, editing]);
   async function reconcile() {
     resetGatewayAccess();
@@ -259,6 +268,9 @@ export function ClientConnections({ active, ...sources }: SourceProps & { active
   }
   const create = (name = "") => setEditing({ id: crypto.randomUUID(), name });
   const connections = registry?.connections ?? [];
+  const calendar = registry?.calendar_usage;
+  const today = new Map(calendar?.today.map(usage => [usage.id, usage]));
+  const month = new Map(calendar?.month.map(usage => [usage.id, usage]));
   const [query,setQuery] = useState(""), [filter,setFilter] = useState("current");
   const [organizeError,setOrganizeError]=useState(""), [renaming,setRenaming]=useState<Connection | null>(null), [draftName,setDraftName]=useState(""), [savingName,setSavingName]=useState(false);
   const archive = async (row:Connection) => {
@@ -294,7 +306,9 @@ export function ClientConnections({ active, ...sources }: SourceProps & { active
   const hasSource = sources.providers?.some(hasCredential);
   const refreshAccess = () => { setRefresh(value => value + 1); sources.onRefresh(); };
   return <section className="panel client-connections" aria-label="应用连接">
-    <div className="panel-heading"><h2>应用连接</h2><button className={needsSource ? "ghost" : "button-primary"} disabled={error || !registry} onClick={() => create()}>连接其他应用</button></div>
+    <div className="panel-heading"><h2>应用连接</h2><div className="actions">
+      <button className="ghost" ref={usageButtonRef} onClick={onViewUsage}>按应用看用量</button>
+      <button className={needsSource ? "ghost" : "button-primary"} disabled={error || !registry} onClick={() => create()}>连接其他应用</button></div></div>
     {error ? <div role="alert">暂时无法读取应用连接。 <button className="ghost" onClick={() => { resetGatewayAccess(); setRefresh(value => value + 1); }}>重新读取</button></div> :
       !registry ? <p role="status">正在读取应用连接…</p> : <>
         {registry.mode === "compat" && <div className="panel-heading"><p className="muted">当前兼容旧接入。单独停用只影响应用专属凭据，旧凭据在切换严格模式后失效。</p>
@@ -326,7 +340,8 @@ export function ClientConnections({ active, ...sources }: SourceProps & { active
                 {budget && budgetNotice(budget) && <span className="budget-alert">{budgetNotice(budget)}</span>}
                 <span>{last ? `最近回执 · ${fmtTime(last.ts)} · ${fmtRouteReason(last.outcome)}${[last.provider, last.served_model].filter(Boolean).map(v => " · " + v).join("")}` :
                   registry.latest_receipts == null ? "最近回执暂不可读取" : "暂无已结算的消息回执"}</span></div>
-              {budget ? <ClientUsageSummary report={budget} /> : <span className="muted">用量暂不可读取</span>}
+              <ClientUsageSummary report={budget} today={calendar ? today.get(row.id) ?? null : undefined}
+                month={calendar ? month.get(row.id) ?? null : undefined}/>
               <button className="ghost" onClick={() => setEditing({ id: row.id, name: row.name, request: last?.request_id })}>{last ? "查看连接与最近回执" : "查看连接"}</button>
               <details><summary>整理连接</summary><p className="muted">归档只影响此设备的列表显示，授权、历史和限额保持原状。</p>
                 {row.kind==="generic" && <button className="ghost" onClick={()=>{setRenaming(row);setDraftName(row.name);setOrganizeError("")}}>修改名称</button>}

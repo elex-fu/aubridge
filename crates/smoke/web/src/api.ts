@@ -18,6 +18,11 @@ interface TauriCore {
   invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
 }
 
+export async function cherryStudio(open: boolean): Promise<boolean> {
+  const core = (window as Window & { __TAURI__?: { core: TauriCore } }).__TAURI__?.core;
+  return core ? core.invoke<boolean>("cherry_studio", { open }) : false;
+}
+
 export function readableActionError(error: unknown, fallback?: string): string {
   const message = error instanceof Error ? error.message : String(error);
   if (message.includes("update-maintenance-active")) return "正在准备更新，请稍后再试。";

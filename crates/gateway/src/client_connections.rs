@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
@@ -330,7 +330,16 @@ fn unavailable() -> Response {
     )
 }
 
-async fn list(State(state): State<Arc<GatewayState>>) -> Response {
+#[derive(Default, Deserialize)]
+struct ListOptions {
+    #[serde(default)]
+    calendar: bool,
+}
+
+async fn list(
+    State(state): State<Arc<GatewayState>>,
+    Query(options): Query<ListOptions>,
+) -> Response {
     let (mode, connections) = {
         let Ok(registry) = state.client_connections.read() else {
             return unavailable();
@@ -357,11 +366,16 @@ async fn list(State(state): State<Arc<GatewayState>>) -> Response {
     });
     // Never hold the admission registry while reading SQLite. A history failure
     // leaves the grants manageable and must not look like an empty history.
-    let (latest, budgets) = tokio::task::spawn_blocking(move || {
+    let (latest, budgets, calendar) = tokio::task::spawn_blocking(move || {
         let db = state.ledger.as_ref()?.lock().ok()?;
+        let now = crate::upstream::unix_now();
         Some((
             db.latest_client_receipts().ok(),
-            db.client_budgets(crate::upstream::unix_now()).ok(),
+            db.client_budgets(now).ok(),
+            options
+                .calendar
+                .then(|| db.local_application_usage(now).ok())
+                .flatten(),
         ))
     })
     .await
@@ -376,6 +390,7 @@ async fn list(State(state): State<Arc<GatewayState>>) -> Response {
             "connections": connections,
             "latest_receipts": latest,
             "budgets": budgets,
+            "calendar_usage": calendar,
             "address_change": address_change,
         })),
     )
@@ -674,7 +689,7 @@ mod tests {
         assert_eq!(caller.agent, "external-app");
         assert!(!state.is_valid_admin_key(Some(secret)));
 
-        let listing = list(State(state.clone())).await;
+        let listing = list(State(state.clone()), Query(ListOptions { calendar: true })).await;
         let raw = to_bytes(listing.into_body(), 4096).await.unwrap();
         let text = std::str::from_utf8(&raw).unwrap();
         assert!(text.contains(id));

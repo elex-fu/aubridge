@@ -5,6 +5,13 @@ pub(super) async fn read(
     State(state): State<Arc<GatewayState>>,
     Path(id): Path<String>,
 ) -> Response {
+    let editable = match state.client_connections.read() {
+        Ok(registry) => registry
+            .connections
+            .get(&id)
+            .is_some_and(|c| c.disabled_at.is_none()),
+        Err(_) => return unavailable(),
+    };
     let Some(ledger) = state.ledger.as_ref() else {
         return unavailable();
     };
@@ -12,7 +19,19 @@ pub(super) async fn read(
         return unavailable();
     };
     match db.client_budget(&id, crate::upstream::unix_now()) {
-        Ok(data) => ([("cache-control", "no-store")], Json(data)).into_response(),
+        Ok(report) => {
+            #[derive(serde::Serialize)]
+            struct BudgetView {
+                #[serde(flatten)]
+                report: ledger::client_budget::Report,
+                editable: bool,
+            }
+            (
+                [("cache-control", "no-store")],
+                Json(BudgetView { report, editable }),
+            )
+                .into_response()
+        }
         Err(_) => unavailable(),
     }
 }
