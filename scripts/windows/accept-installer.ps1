@@ -1,19 +1,21 @@
 param(
     [Parameter(Mandatory)][string]$PackageDirectory,
-    [Parameter(Mandatory)][string]$EvidenceDirectory
+    [Parameter(Mandatory)][string]$EvidenceDirectory,
+    [string]$PackageCommit
 )
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $package = Get-Content -Raw (Join-Path $PackageDirectory 'package.json') | ConvertFrom-Json
 $installer = Get-Item -LiteralPath (Join-Path $PackageDirectory $package.installer)
-$commit = (git -C $repo rev-parse HEAD)
+$testCommit = (git -C $repo rev-parse HEAD)
+$commit = if ($PackageCommit) { $PackageCommit } else { $testCommit }
 if ($package.commit -ne $commit -or (Get-FileHash $installer).Hash -ne $package.installer_sha256) {
     throw 'Installer digest or source commit mismatch'
 }
 $area = Join-Path ([IO.Path]::GetTempPath()) ('aubridge-windows-' + [guid]::NewGuid().ToString('N'))
 $transfer = Join-Path $area 'backup transfer'
 New-Item -ItemType Directory -Force -Path $transfer,$EvidenceDirectory | Out-Null
-$receipt = [ordered]@{ commit=$commit; arch=$package.architecture; installer_sha256=$package.installer_sha256;
+$receipt = [ordered]@{ commit=$commit; test_commit=$testCommit; arch=$package.architecture; installer_sha256=$package.installer_sha256;
     installer_signature=$package.signature; os=[Environment]::OSVersion.VersionString }
 $reportFile = Join-Path $EvidenceDirectory 'install.json'
 function Save-Receipt { $receipt | ConvertTo-Json | Set-Content -LiteralPath $reportFile -Encoding utf8 }

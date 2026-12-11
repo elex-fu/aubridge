@@ -1,0 +1,22 @@
+param([Parameter(Mandatory)][int]$OwnerPid)
+$ErrorActionPreference = 'Stop'
+$all = @(Get-CimInstance Win32_Process)
+$ids = @($OwnerPid)
+do {
+    $next = @($all | Where-Object { $_.ParentProcessId -in $ids -and $_.ProcessId -notin $ids })
+    $ids += @($next | ForEach-Object { $_.ProcessId })
+} while ($next.Count)
+$app = Get-Process -Id $OwnerPid -ErrorAction SilentlyContinue
+$views = @($all | Where-Object { $_.ProcessId -in $ids -and $_.Name -eq 'msedgewebview2.exe' })
+$ports = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.OwningProcess -in $ids })
+[ordered]@{
+    owner = $OwnerPid
+    session = $app.SessionId
+    responding = $app.Responding
+    has_window = $null -ne $app -and $app.MainWindowHandle -ne [IntPtr]::Zero
+    webview_processes = $views.Count
+    debug_switches = @($views | ForEach-Object {
+        if ($_.CommandLine -match '--remote-debugging-port=(\d+)') { $Matches[1] }
+    })
+    loopback_listeners = @($ports | Where-Object LocalAddress -in @('127.0.0.1','::1') | ForEach-Object { $_.LocalPort })
+} | ConvertTo-Json -Compress

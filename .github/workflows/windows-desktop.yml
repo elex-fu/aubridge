@@ -2,12 +2,19 @@ name: Windows desktop
 
 on:
   workflow_dispatch:
+    inputs:
+      installer_run:
+        description: 'Retest an existing Windows desktop installer run (leave empty to build this commit)'
+        type: string
+        required: false
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   installer:
+    if: inputs.installer_run == ''
     runs-on: windows-2025
     timeout-minutes: 45
     steps:
@@ -75,6 +82,7 @@ jobs:
 
   installed-client-and-restore:
     needs: installer
+    if: ${{ !cancelled() && (needs.installer.result == 'success' || (inputs.installer_run != '' && needs.installer.result == 'skipped')) }}
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -85,14 +93,36 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
+      - name: Select the installer receipt
+        id: package
+        shell: pwsh
+        env:
+          PRIOR_RUN: ${{ inputs.installer_run }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $run = $env:GITHUB_RUN_ID
+          $sha = $env:GITHUB_SHA
+          if ($env:PRIOR_RUN) {
+            if ($env:PRIOR_RUN -notmatch '^[0-9]+$') { throw 'Invalid build run number' }
+            $prior = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:PRIOR_RUN" | ConvertFrom-Json
+            if ($prior.path -ne '.github/workflows/windows-desktop.yml' -or $prior.event -ne 'workflow_dispatch' -or $prior.head_repository.full_name -ne $env:GITHUB_REPOSITORY -or $prior.head_branch -ne 'main') { throw 'Expected an installer built from this repository on main' }
+            $run = $prior.id
+            $sha = $prior.head_sha
+          }
+          "run=$run" >> $env:GITHUB_OUTPUT
+          "sha=$sha" >> $env:GITHUB_OUTPUT
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
-          name: aubridge-windows-x64-${{ github.sha }}
+          run-id: ${{ steps.package.outputs.run }}
+          github-token: ${{ github.token }}
+          name: aubridge-windows-x64-${{ steps.package.outputs.sha }}
           path: windows-package
       - run: npm ci --prefix crates/smoke/web
       - name: Install, connect Cherry Studio, restore, reconnect and uninstall
         shell: pwsh
-        run: ./scripts/windows/accept-installer.ps1 -PackageDirectory windows-package -EvidenceDirectory windows-evidence
+        env:
+          PACKAGE_COMMIT: ${{ steps.package.outputs.sha }}
+        run: ./scripts/windows/accept-installer.ps1 -PackageDirectory windows-package -EvidenceDirectory windows-evidence -PackageCommit $env:PACKAGE_COMMIT
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

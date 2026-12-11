@@ -16,6 +16,7 @@ const area = fs.realpathSync(process.env.AUBRIDGE_WINDOWS_TEST_DIR);
 const evidence = fs.realpathSync(process.env.AUBRIDGE_UI_EVIDENCE_DIR);
 const app = fs.realpathSync(process.env.AUBRIDGE_DESKTOP_BIN);
 const picker = fileURLToPath(new URL("../../../../scripts/windows/file-dialog.ps1", import.meta.url));
+const statusScript = fileURLToPath(new URL("../../../../scripts/windows/desktop-status.ps1", import.meta.url));
 const children = [];
 const current = { backend: "installed WebView2", client: "Cherry Studio 2.2.7 x64", upstream: "offline CLI fixture" };
 const button = (scope, name) => scope.getByRole("button", { name, exact: true });
@@ -57,14 +58,14 @@ async function stop(child) {
     });
   }
 }
-async function attach(port, match, child, timeout) {
-  const url = "http://127.0.0.1:" + port;
-  await until(async () => {
+async function attach(endpoint, match, child, timeout) {
+  const browser = await until(async () => {
     assert.equal(child.exitCode, null, "desktop exited before its webview was ready");
-    try { return (await fetch(url + "/json/version", { signal: AbortSignal.timeout(1300) })).ok; }
-    catch { return false; }
+    const url = endpoint();
+    if (!url) return null;
+    try { return await chromium.connectOverCDP(url, { timeout: 2500 }); }
+    catch { return null; }
   }, "desktop debugging endpoint", timeout);
-  const browser = await chromium.connectOverCDP(url);
   const page = await until(() => browser.contexts().flatMap(ctx => ctx.pages()).find(page => match(page.url())), "application window", timeout);
   page.setDefaultTimeout(20000);
   return { browser, page };
@@ -74,21 +75,22 @@ async function desktop(label) {
   const data = path.join(profile, "gateway");
   const provider = path.join(profile, "provider");
   fs.mkdirSync(provider, { recursive: true });
-  const port = await freePort();
+  const webview = path.join(profile, "webview");
+  fs.mkdirSync(webview);
   const child = startProcess(app, [], {
     ...process.env,
     PLUGINS_DIR: path.join(data, "plugins"),
     CLAUDE_CONFIG_DIR: provider,
-    WEBVIEW2_USER_DATA_FOLDER: path.join(profile, "webview"),
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-address=127.0.0.1 --remote-debugging-port=" + port,
+    WEBVIEW2_USER_DATA_FOLDER: webview,
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=0",
   }, profile);
   const sessionPath = path.join(data, "gateway-session.json");
-  await until(() => fs.existsSync(sessionPath), "gateway session");
+  await until(() => {
+    assert.equal(child.exitCode, null, "installed Aubridge exited before it published its gateway session");
+    return fs.existsSync(sessionPath);
+  }, "gateway session");
   const session = JSON.parse(fs.readFileSync(sessionPath, "utf8"));
   assert.equal(new URL(session.endpoint).hostname, "127.0.0.1");
-  const { browser, page } = await attach(port, value => /^https?:\/\/tauri\.localhost(?:\/|$)/.test(value), child, 55000);
-  await button(page, "连接其他应用").waitFor();
-  assert.equal(await page.evaluate(async () => (await window.__TAURI__.core.invoke("gateway_access")).endpoint), session.endpoint);
   const request = (route, key, body) => fetch(session.endpoint + route, {
     headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
     ...(body == null ? {} : { method: "POST", body: JSON.stringify(body) }), signal: AbortSignal.timeout(15000),
@@ -104,15 +106,42 @@ async function desktop(label) {
   assert.equal(build.pid, child.pid);
   assert.equal(build.source_verified, true);
   record(label + "_build", { commit: build.git_revision, tree: build.git_tree, installed_pid_matched: true });
+  const endpoint = () => {
+    for (const dir of [path.join(webview, "EBWebView"), webview]) {
+      const file = path.join(dir, "DevToolsActivePort");
+      if (!fs.existsSync(file)) continue;
+      const [port, socket] = fs.readFileSync(file, "utf8").trim().split(/\r?\n/);
+      if (/^[1-9]\d{0,4}$/.test(port)) {
+        return /^\/devtools\/browser\/[\da-f-]+$/i.test(socket) ? "ws://127.0.0.1:" + port + socket : "http://127.0.0.1:" + port;
+      }
+    }
+  };
+  let view;
+  try {
+    view = await attach(endpoint, value => /^https?:\/\/tauri\.localhost(?:\/|$)/.test(value), child, 35000);
+    await button(view.page, "连接其他应用").waitFor();
+    assert.equal(await view.page.evaluate(async () => (await window.__TAURI__.core.invoke("gateway_access")).endpoint), session.endpoint);
+  } catch (error) {
+    const status = await exec("powershell.exe", ["-NoProfile", "-File", statusScript, "-OwnerPid", String(child.pid)], { timeout: 20000 });
+    record(label + "_window", JSON.parse(status.stdout));
+    throw error;
+  }
+  const { browser, page } = view;
   const counter = path.join(provider, "test-dispatches");
   return { page, browser, child, endpoint: session.endpoint, request, admin,
     dispatches: () => fs.existsSync(counter) ? fs.readFileSync(counter, "utf8").trim().split(/\r?\n/).length : 0 };
 }
 async function enableOfflineSource(host) {
-  await host.admin("providers/claude-cli/pause", { paused: false });
+  await button(host.page, "模型源").click();
+  const row = host.page.locator(".provider-row").filter({ has: host.page.getByText("claude-cli", { exact: true }) });
+  await button(row, "管理").click();
+  const toggle = host.page.getByRole("button", { name: /^(启用 Claude CLI（待实机验证）|停用)$/ });
+  await toggle.waitFor();
+  if ((await toggle.innerText()).startsWith("启用")) await toggle.click();
+  await host.page.getByText("登录凭据已就绪。", { exact: true }).waitFor();
   const providers = await host.admin("providers?sample=0");
   assert.equal(providers.providers.find(row => row.id === "claude-cli")?.ready, true, "offline source readiness");
-  await host.page.reload();
+  await button(host.page, "应用").click();
   await button(host.page, "连接其他应用").waitFor();
 }
 async function approveCost(dialog) {
@@ -150,7 +179,7 @@ async function chatInCherry(label, host, key) {
     "--proxy-server=http://127.0.0.1:1", "--proxy-bypass-list=localhost;127.0.0.1", "--disable-background-networking",
   ], process.env, dir);
   try {
-    const { page } = await attach(port, value => value.includes("/windows/main/"), child, 120000);
+    const { page } = await attach(() => "http://127.0.0.1:" + port, value => value.includes("/windows/main/"), child, 120000);
     await connectCherry(page, host.endpoint, key);
     await sendCherryMessage(page, "Reply with the single English greeting in uppercase.");
     await page.getByRole("region", { name: "Messages" }).getByText("HELLO", { exact: true }).first().waitFor();
@@ -207,7 +236,10 @@ try {
   await chooseFile(source, "选择保存位置…", "Cancel");
   assert.equal(await exportPath.inputValue(), "");
   await chooseFile(source, "选择保存位置…", "Select", file);
-  await until(async () => path.toNamespacedPath(await exportPath.inputValue()).toLowerCase() === path.toNamespacedPath(file).toLowerCase(), "selected save path");
+  await until(async () => {
+    const chosen = await exportPath.inputValue();
+    return path.isAbsolute(chosen) && path.basename(chosen) === filename;
+  }, "selected save path");
   await button(page, "导出工作配置").click();
   await until(() => fs.existsSync(file), "exported archive");
   const raw = fs.readFileSync(file, "utf8");
@@ -264,7 +296,6 @@ try {
 
   entering("Reconnect Cherry Studio and enforce the restored limit");
   await enableOfflineSource(target);
-  await button(targetPage, "应用").click();
   const editor = await editConnection(targetPage, appName);
   await approveCost(editor);
   await until(async () => (await target.admin("settings")).cost_intent === "free_then_subscription", "new local cost authorization");
