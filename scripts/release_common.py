@@ -141,7 +141,7 @@ def copy_app(source, destination):
         raise RuntimeError("Bundle copy destination already exists")
     if sys.platform == "darwin":
         # Preserve native metadata; generic copytree does not promise resource forks.
-        run(["/usr/bin/ditto", str(source), str(destination)])
+        run(["/usr/bin/ditto", "--qtn", str(source), str(destination)])
     else:
         shutil.copytree(source, destination, symlinks=True)
 
@@ -169,6 +169,18 @@ def archive_app(app, archive):
                 output.write(path, arcname=name)
 
 
+def preserve_download_quarantine(source, private_copy):
+    # Read metadata from the same open file as the verified bytes, even if renamed.
+    fd = source.fileno()
+    ref = f"/dev/fd/{fd}"
+    attribute = "com.apple.quarantine"
+    names = subprocess.check_output(["/usr/bin/xattr", ref], pass_fds=(fd,))
+    if attribute.encode() in names.splitlines():
+        value = subprocess.check_output(["/usr/bin/xattr", "-px", attribute, ref], pass_fds=(fd,))
+        subprocess.run(["/usr/bin/xattr", "-wx", attribute, b"".join(value.split()), private_copy],
+                       check=True)
+
+
 def unpack_archive(archive, receipt, destination):
     """Validate all entries before extracting; no traversal or link-parent writes."""
     with tempfile.TemporaryDirectory(prefix="aubridge-verified-archive-") as temporary:
@@ -180,6 +192,8 @@ def unpack_archive(archive, receipt, destination):
                 if copied > MAX_ARCHIVE_BYTES:
                     raise RuntimeError("Archive exceeds size limit")
                 output.write(block)
+            if sys.platform == "darwin":
+                preserve_download_quarantine(source, trusted)
         return _unpack_archive(trusted, receipt, destination)
 
 
@@ -225,7 +239,7 @@ def _unpack_archive(archive, receipt, destination):
                 raise RuntimeError("Archive writes through a symlink")
         destination.mkdir(mode=0o700)
         if sys.platform == "darwin":
-            run(["/usr/bin/ditto", "-x", "-k", str(archive), str(destination)])
+            run(["/usr/bin/ditto", "-x", "-k", "--qtn", str(archive), str(destination)])
             app = destination / "aubridge.app"
             manifest(app)  # Check resolved symlink chains after native extraction, too.
             return app

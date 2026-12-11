@@ -30,6 +30,13 @@ coding agent 使用:
 用量保留缓存读取/创建的报告状态，界面展示计价覆盖率、缓存命中率与 API 等值估算。
 未知价格保持空金额，订阅费未扣除。代理页可按本机请求 ID 查找并复制脱敏诊断。
 
+## macOS 下载安装
+
+1. 打开 [Aubridge 正式发行页](https://github.com/elex-fu/aubridge/releases)，在对应版本的附件中选择以 `-distribution.zip` 结尾的包。「关于本机」显示 Apple 芯片时选 `aarch64-apple-darwin`，显示 Intel 时选 `x86_64-apple-darwin`。若页面为空或没有匹配的附件，该版本暂未向你的 Mac 提供正式下载。
+2. 在访达中双击 ZIP，把解压出的 `aubridge.app` 拖入「应用程序」。只为当前用户安装时，可以在个人文件夹中创建 `Applications` 文件夹，再将应用拖进去。
+3. 从安装位置打开 Aubridge。若 macOS 询问是否打开从互联网下载的应用，请核对来源后点「打开」。若提示无法验证开发者或无法检查恶意软件，请点「完成」并回发行页核对版本。[Apple 对首次打开提示的说明](https://support.apple.com/zh-cn/102445)
+4. 进入「应用」，选择账号或厂商 Key，点「连接其他应用」，为 Cherry Studio 单独领取凭据。在 Cherry Studio 新增 OpenAI 兼容服务，填入 Aubridge 显示的地址、应用凭据和模型 ID。发出第一条消息后，回到 Aubridge 查看这次请求的模型和用量。
+
 ## Windows 安装
 
 在 Windows x64 上，从一次成功的 Windows desktop 验收记录下载 `aubridge-windows-x64-…` 附件，解压后运行 `aubridge_…_x64-setup.exe`。安装范围为当前 Windows 用户。打开 aubridge 后，在「应用」页选择来源并连接聊天软件。开发构建的签名状态和 SHA-256 记录在附件的 `package.json` 中。[Windows 安装包与验收记录](https://github.com/elex-fu/aubridge/actions/workflows/windows-desktop.yml)
@@ -156,10 +163,10 @@ python3 scripts/release-macos.py verify .local/releases/<build>/receipt.json --a
 python3 scripts/release-macos.py recover
 ```
 
-`--mode distribution` 要求 Developer ID、固定 Team 和实际公证验证，缺环境
-明确失败。本机尚无正式证书；先完成流程，证书随后接入。GitHub 已有三平台
-源码 CI 和手动 macOS 打包 workflow 定义，执行状态需单独确认。三平台公开
-发行、自动更新与零断流交接仍待交付。完整接入与恢复步骤见
-[发行说明](docs/releasing.md)。
+`--mode distribution` 要求 Developer ID、指定 Team、Apple 公证票据与 Gatekeeper 验证。
+维护者可先运行 `python3 scripts/release-macos.py preflight` 检查签名环境，再从手动打包工作流选择 `distribution`。
+公开发放时，将成功构建的正式 ZIP 和同批 `SHA256SUMS` 上传至 Releases。开发模式产物供本机调试。[macOS 打包工作流](https://github.com/elex-fu/aubridge/actions/workflows/release-macos.yml)
+
+三平台公开发行、自动更新与零断流交接仍待交付。
 首次安装依赖需要 npm registry 可达；受限网络下可为本次命令设置
 `npm_config_https_proxy` 指向已有代理。构建回执保留失败日志，锁文件不随重试改变。

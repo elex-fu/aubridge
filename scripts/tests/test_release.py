@@ -102,6 +102,20 @@ class PackageTests(unittest.TestCase):
             common.unpack_archive(archive, receipt, self.root / "tampered")
         self.assertFalse((self.root / "tampered").exists())
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS download quarantine")
+    def test_download_quarantine_reaches_the_installed_app(self):
+        _, archive, receipt = self.archived()
+        attribute = "com.apple.quarantine"
+        subprocess.run(["/usr/bin/xattr", "-w", attribute, "0081;60000000;BrowserFixture;",
+                        archive], check=True)
+        unpacked = common.unpack_archive(archive, receipt, self.root / "unpacked")
+        installed = self.root / "installed.app"
+        common.copy_app(unpacked, installed)
+        for path in (unpacked, installed):
+            with self.subTest(path=path):
+                value = subprocess.check_output(["/usr/bin/xattr", "-p", attribute, path])
+                self.assertTrue(int(value.split(b";")[0], 16) & 0x01)
+
     @unittest.skipUnless(sys.platform == "darwin", "Native macOS archive metadata")
     def test_native_metadata_survives_copy_and_archive(self):
         source = bundle(self.root / "source.app", "candidate")

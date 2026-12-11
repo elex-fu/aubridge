@@ -70,14 +70,15 @@ def build(output_dir, *, mode="development", profile="release"):
         copy_app(Path(env["CARGO_TARGET_DIR"]) / profile / "bundle/macos/aubridge.app", app)
         verification = check_app(app, distribution=distribution,
                                 team_id=env.get("APPLE_TEAM_ID"), revision=revision)
-        archive = stage / f"aubridge-{config['version']}-{build_info['target']}-{mode}.zip"
+        archive_name = f"aubridge-{config['version']}-{build_info['target']}-{mode}.zip"
+        archive = stage / (archive_name + ".pending")
         archive_app(app, archive)
         receipt = {**build_info, "schema": 2, "app": "aubridge.app", "files": manifest(app),
                    "signing": "developer-id-notarized" if distribution else "local-ad-hoc",
                    "runtime_contract": ["request_limits", "value_summary", "build_identity"],
                    "team_id": env.get("APPLE_TEAM_ID") if distribution else None,
                    "verification": verification,
-                   "archive": {"name": archive.name, "size": archive.stat().st_size,
+                   "archive": {"name": archive_name, "size": archive.stat().st_size,
                                "sha256": digest(archive)}}
         # Verify the distributed bytes, including notarization, after an archive round trip.
         with tempfile.TemporaryDirectory(prefix="aubridge-archive-", dir=stage) as temporary:
@@ -86,7 +87,8 @@ def build(output_dir, *, mode="development", profile="release"):
                       team_id=receipt["team_id"], revision=revision)
         shutil.rmtree(stage / "target")
     write_json(stage / "receipt.json", receipt)
-    (stage / "SHA256SUMS").write_text(f"{digest(archive)}  {archive.name}\n")
+    (stage / "SHA256SUMS").write_text(f"{receipt['archive']['sha256']}  {archive_name}\n")
+    archive.rename(stage / archive_name)
     print(f"Built and verified {mode} package: {stage / 'receipt.json'}")
     return stage
 
