@@ -8,7 +8,6 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { chromium } from "playwright-core";
-import { connectCherry, sendCherryMessage } from "./cherry-client.mjs";
 
 assert.equal(process.platform, "win32");
 const exec = promisify(execFile);
@@ -18,6 +17,7 @@ const app = fs.realpathSync(process.env.AUBRIDGE_DESKTOP_BIN);
 const picker = fileURLToPath(new URL("../../../../scripts/windows/file-dialog.ps1", import.meta.url));
 const statusScript = fileURLToPath(new URL("../../../../scripts/windows/desktop-status.ps1", import.meta.url));
 const webviewProfile = fileURLToPath(new URL("../../../../scripts/windows/webview-profile.ps1", import.meta.url));
+const cherryUI = fileURLToPath(new URL("../../../../scripts/windows/cherry-chat.ps1", import.meta.url));
 const children = [];
 const chatFailures = [];
 const current = { backend: "installed WebView2", client: "Cherry Studio 2.2.7 x64", upstream: "offline CLI fixture" };
@@ -48,10 +48,22 @@ async function freePort() {
   await new Promise(resolve => server.close(resolve));
   return port;
 }
-function startProcess(exe, args, env, cwd, captureStderr = false) {
-  const child = spawn(exe, args, { env, cwd, stdio: ["ignore", "ignore", captureStderr ? "pipe" : "ignore"], windowsHide: false });
+function startProcess(exe, args, env, cwd) {
+  const child = spawn(exe, args, { env, cwd, stdio: "ignore", windowsHide: false });
   children.push(child);
   return child;
+}
+function windowsProfile(profile) {
+  const env = {};
+  for (const name of ["SystemRoot", "SystemDrive", "WINDIR", "COMSPEC", "PATH", "PATHEXT", "TEMP", "TMP",
+    "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "PUBLIC", "USERNAME", "USERDOMAIN", "OS", "PROCESSOR_ARCHITECTURE"]) {
+    if (process.env[name]) env[name] = process.env[name];
+  }
+  env.USERPROFILE = profile;
+  env.APPDATA = path.join(profile, "AppData", "Roaming");
+  env.LOCALAPPDATA = path.join(profile, "AppData", "Local");
+  for (const folder of [env.APPDATA, env.LOCALAPPDATA]) fs.mkdirSync(folder, { recursive: true });
+  return env;
 }
 async function stop(child) {
   if (child.exitCode === null && !child.signalCode) {
@@ -77,8 +89,8 @@ async function attach(endpoint, match, child, timeout) {
 }
 async function desktop(label) {
   const profile = path.join(area, label);
-  const data = path.join(profile, "gateway");
-  const provider = path.join(profile, "provider");
+  const data = path.join(profile, ".aubridge");
+  const provider = path.join(profile, ".claude");
   fs.mkdirSync(provider, { recursive: true });
   const webview = path.join(profile, "webview");
   fs.mkdirSync(webview);
@@ -94,8 +106,8 @@ async function desktop(label) {
 }
 async function openInstalledWindow({ label, data, profile, provider, webview, port, args }) {
   const child = startProcess(app, ["--edge-webview-switches=" + args], {
-    ...process.env,
-    PLUGINS_DIR: path.join(data, "plugins"),
+    ...windowsProfile(profile),
+    AUBRIDGE_CLAUDE_BIN: process.env.AUBRIDGE_CLAUDE_BIN,
     CLAUDE_CONFIG_DIR: provider,
     WEBVIEW2_USER_DATA_FOLDER: webview,
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: args,
@@ -121,7 +133,7 @@ async function openInstalledWindow({ label, data, profile, provider, webview, po
   assert.equal(build.git_tree, process.env.AUBRIDGE_WINDOWS_TEST_TREE);
   assert.equal(build.pid, child.pid);
   assert.equal(build.source_verified, true);
-  record(label + "_build", { commit: build.git_revision, tree: build.git_tree, installed_pid_matched: true });
+  record(label + "_build", { commit: build.git_revision, tree: build.git_tree, installed_pid_matched: true, default_windows_data_dir: true });
   let view;
   try {
     view = await attach(() => "http://127.0.0.1:" + port, value => /^https?:\/\/tauri\.localhost(?:\/|$)/.test(value), child, 35000);
@@ -176,37 +188,20 @@ async function chatInCherry(label, host, key) {
   const dir = path.join(area, label);
   fs.mkdirSync(dir);
   const profile = path.join(dir, "profile");
-  const activePort = path.join(profile, "DevToolsActivePort");
-  let socket;
   const child = startProcess(process.env.AUBRIDGE_CHERRY_EXE, [
-    "--user-data-dir=" + profile, "--remote-debugging-port=0", "--disable-gpu", "--force-renderer-accessibility",
-    "--remote-debugging-address=127.0.0.1", "--lang=en-US",
+    "--user-data-dir=" + profile, "--disable-gpu", "--force-renderer-accessibility", "--lang=en-US",
     "--proxy-server=http://127.0.0.1:1", "--proxy-bypass-list=localhost;127.0.0.1", "--disable-background-networking",
-  ], { ...process.env, APPDATA: dir }, dir, true);
-  // Accept only the loopback DevTools address printed by this disposable client.
-  child.stderr.setEncoding("utf8").on("data", data => {
-    const published = data.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[a-f\d-]+)/i);
-    if (published) socket = published[1];
-  });
-  const endpoint = () => {
-    if (socket) return socket;
-    if (!fs.existsSync(activePort)) return null;
-    const [port, suffix] = fs.readFileSync(activePort, "utf8").trim().split(/\r?\n/);
-    if (/^[1-9]\d{0,4}$/.test(port) && /^\/devtools\/browser\/[a-f\d-]+$/i.test(suffix))
-      return "ws://127.0.0.1:" + port + suffix;
-    return null;
-  };
+  ], windowsProfile(dir), dir);
   try {
-    const { page } = await attach(endpoint, value => value.includes("/windows/main/"), child, 65000);
-    await connectCherry(page, host.endpoint, key);
-    await sendCherryMessage(page, "Reply with the single English greeting in uppercase.");
-    await page.getByRole("region", { name: "Messages" }).getByText("HELLO", { exact: true }).first().waitFor();
-    await page.screenshot({ path: path.join(evidence, label + ".png") });
+    const interaction = exec("powershell.exe", ["-NoProfile", "-STA", "-File", cherryUI, "-OwnerPid", String(child.pid)], { timeout: 150000 });
+    interaction.child.stdin.end(JSON.stringify({ endpoint: host.endpoint, key, screenshot: path.join(evidence, label + ".png") }));
+    const { stdout } = await interaction;
+    assert.equal(stdout.trim(), "HELLO", "the installed client displayed the expected chat reply");
     return true;
   } catch (error) {
     const status = await exec("powershell.exe", ["-NoProfile", "-File", statusScript, "-OwnerPid", String(child.pid)], { timeout: 20000 });
-    record(label + "_window", { ...JSON.parse(status.stdout), published_socket: Boolean(socket), profile_port_file: fs.existsSync(activePort) });
-    const reason = String(error.message).split("\n")[0].replace(/abk1_[\w-]+/g, "[redacted]");
+    record(label + "_window", JSON.parse(status.stdout));
+    const reason = String(error.stderr || error.message).trim().split("\n")[0].replace(/abk1_[\w-]+/g, "[redacted]");
     record(label + "_failure", reason);
     chatFailures.push(label);
     return false;
