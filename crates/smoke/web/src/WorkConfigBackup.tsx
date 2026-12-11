@@ -167,12 +167,16 @@ export function WorkConfigBackup({ onChanged, onOpenSources, onOpenAgents, onBus
   });
   const promote = () => mutate(async () => {
     if (!view || !restoreId || !readyToPromote) return;
-    const result = await postJson<RestoredCost & { status: string }>("/admin/work-config/promote", { restore_id: restoreId, target_revision: view.target_revision });
+    const result = await postJson<RestoredCost & { status: string; openrouter_free_catalog?: "verified" | "needs_refresh" }>("/admin/work-config/promote", { restore_id: restoreId, target_revision: view.target_revision });
     if (result.status !== "configuration_restored" && result.status !== "restore_pending") throw new Error("配置生效回执未确认");
     const next = await read();
     if (alive.current) {
-      const recovery = next.pending ? "已恢复可生效的部分；仍有来源待完成，工作环境恢复尚未完成。" : `${next.dormant?.length ? "当前可启用的工作配置已恢复；另有休眠来源仅保留意图，不参与推理。" : "工作配置已恢复。"}CLI 连接仍需单独核对，并在原项目完成真实文件工具任务后，才算工作环境恢复完成。`;
-      setReceipt(`${recovery}请求费用策略：${requestedCostLabel(result)}；实际生效策略：${costLabel(result.effective_cost_intent)}。${costConfirmation(result)}`);
+      const recovery = next.pending ? "部分工作配置已恢复，请继续确认剩余来源。"
+        : next.dormant?.length ? "工作配置已恢复，休眠来源继续暂停。" : "工作配置已恢复。";
+      const prices = result.openrouter_free_catalog === "needs_refresh"
+        ? "本机尚未确认可用的 OpenRouter 免费模型。请在「模型源」打开 OpenRouter，点击「刷新免费模型目录」，再去聊天软件验证模型。"
+        : result.openrouter_free_catalog === "verified" ? "本机已核对 OpenRouter 免费模型目录。" : "";
+      setReceipt(`${recovery}${prices}请求费用策略：${requestedCostLabel(result)}；实际生效策略：${costLabel(result.effective_cost_intent)}。${costConfirmation(result)}`);
       closeTask(); onChanged();
     }
   });
@@ -203,9 +207,10 @@ export function WorkConfigBackup({ onChanged, onOpenSources, onOpenAgents, onBus
     <p className="muted">保存来源、模型、分组和连接意图到应用数据目录外。不包含凭据、登录写回授权、会话或账本；恢复后需确认本机凭据与真实工具任务。</p>
     {error && <p className="alert error" role="alert">{error}</p>}
     {receipt && <p role="status">{receipt}</p>}
-    {view && <p className="settings-backup-stage" role="status">当前阶段：{view.pending ? `归档已暂存 · 仍有 ${remainingSources} 个启用来源待确认` : restoreId ? "工作配置已应用 · CLI 连接与原项目任务仍需核对" : "尚未开始恢复 · 请选择导出或恢复目标"}</p>}
+    {view && <p className="settings-backup-stage" role="status">当前阶段：{view.pending ? `归档已暂存 · 仍有 ${remainingSources} 个启用来源待确认` : restoreId ? "工作配置已应用" : "尚未开始恢复 · 请选择导出或恢复目标"}</p>}
     {view && <p className="muted">当前费用策略：{costLabel(view.effective_cost_intent)}。{costConfirmation(view)}{view.needs_cost_confirmation && <button className="ghost" disabled={busy || loading} onClick={onOpenSources}>去模型源确认费用范围</button>}</p>}
-    {view && !view.pending && !!view.restored_client_wiring_intents?.length && <p className="muted">已恢复 {view.restored_client_wiring_intents.length} 个客户端连接意图，尚未自动应用。</p>}
+    {view && !view.pending && view.restored_client_wiring_intents?.some(intent => intent.enabled) &&
+      <p className="muted">请到应用页重新接入归档中启用的命令行工具，并在原项目验证一次文件任务。</p>}
     {loading && !view && <p role="status">正在读取恢复状态…</p>}
     {view?.pending && <><p role="status">恢复待完成。暂存来源不参与自动推理；已暂停的来源保持休眠。</p>{!restoreId && <p role="alert">当前恢复回执不可用，请重新读取；确认回执前不能提交恢复。</p>}</>}
     <div className="task-workspace-pane" hidden={task !== null}>
@@ -234,6 +239,8 @@ export function WorkConfigBackup({ onChanged, onOpenSources, onOpenAgents, onBus
         </div>;
       })}
       <p className="muted">支持 Key 的来源可在此处补齐；登录来源需在所选官方 CLI 登录后重新绑定。不会把环境变量当作钥匙串恢复回执。</p>
+      {view.sources.some(source => source.id === "openrouter" && !paused.includes(source.id)) &&
+        <p className="muted">应用配置时会核对本机的 OpenRouter 免费价格。如需更新，Aubridge 会读取官方公开目录。</p>}
       <div className="button-row"><button className="button-primary" disabled={busy || loading || !restoreId || !readyToPromote} onClick={() => void promote()}>一次应用已确认的工作配置</button><button disabled={busy || loading || !restoreId} onClick={() => setUndoing(true)}>取消本次恢复</button></div>
       <button className="ghost" disabled={busy || loading} onClick={() => openTask("pending")}>核对暂存内容与客户端意图</button>
     </div>}

@@ -155,7 +155,20 @@ pub(crate) async fn route(
         .map_err(err)
         .and_then(|request| state.work_config_action(&action, request));
     match result {
-        Ok(view) => ([("cache-control", "no-store")], Json(view)).into_response(),
+        Ok(mut view) => {
+            // Promotion has committed and released the restore/settings locks. A failed
+            // public price lookup must not roll back the configuration or authorize a call.
+            if action == "promote"
+                && view["openrouter_free_catalog"] == "needs_refresh"
+                && state
+                    .refresh_openrouter_catalog()
+                    .await
+                    .is_ok_and(|catalog| catalog.has_verified_free_models())
+            {
+                view["openrouter_free_catalog"] = json!("verified");
+            }
+            ([("cache-control", "no-store")], Json(view)).into_response()
+        }
         Err(message) => (StatusCode::CONFLICT, Json(json!({"error":message}))).into_response(),
     }
 }
@@ -379,6 +392,7 @@ impl GatewayState {
                     Some(pending.payload.cost_intent.is_some()),
                     false,
                 )?;
+                let restored_openrouter = bound_keys.contains_key("openrouter");
                 runtime.bound_keys = bound_keys;
                 let undo = io(backup::patch_if_revision(
                     config,
@@ -392,6 +406,16 @@ impl GatewayState {
                 self.apply_restore_runtime(runtime, &next);
                 receipt.revision = rev(&next)?;
                 let mut view = json!({"status":if next.get("pending_work_config_restore").is_some_and(|v|!v.is_null()) {"restore_pending"} else {"configuration_restored"},"restore_id":id,"target_revision":receipt.revision,"client_wiring":pending.payload.client_wiring,"client_wiring_status":"intent_only","workspace_status":"real_task_required"});
+                if restored_openrouter {
+                    let verified = self
+                        .openrouter_catalog()
+                        .is_some_and(|catalog| catalog.has_verified_free_models());
+                    view["openrouter_free_catalog"] = json!(if verified {
+                        "verified"
+                    } else {
+                        "needs_refresh"
+                    });
+                }
                 merge_view(&mut view, cost_view);
                 Ok(view)
             }
@@ -499,7 +523,26 @@ impl GatewayState {
             .get("pending_work_config_restore")
             .filter(|v| !v.is_null())
             .cloned();
-        let sources = pending.as_ref().map(|value| serde_json::from_value::<PendingRestore>(value.clone()).map_err(err)).transpose()?.map(|p| p.payload.sources.into_iter().map(|s| Ok(json!({"id":s.id,"base":s.base,"auth":s.auth,"protocol":s.protocol,"kind":s.kind,"expected_identity":io(s.identity())?,"credential_source":if s.id == "chatgpt" {"所选 CLI 的本机登录（只读）"}else{"Keychain · aubridge/provider-id"},"credential_status":"unconfirmed","can_supply_key":s.id != "chatgpt" && s.auth != "claude_cli"}))).collect::<Result<Vec<_>,String>>()).transpose()?.unwrap_or_default();
+        let mut sources = Vec::new();
+        if let Some(value) = &pending {
+            let restore: PendingRestore = serde_json::from_value(value.clone()).map_err(err)?;
+            for source in restore.payload.sources {
+                let can_supply_key = source.id != "chatgpt" && source.auth != "claude_cli";
+                let credential_source = if can_supply_key {
+                    format!("本机系统凭据库（服务 aubridge，账户 {}）", source.id)
+                } else if source.id == "chatgpt" {
+                    "所选 CLI 的本机登录（只读）".to_owned()
+                } else {
+                    "Claude CLI 的本机登录".to_owned()
+                };
+                sources.push(json!({
+                    "id":source.id, "base":source.base, "auth":source.auth, "protocol":source.protocol,
+                    "kind":source.kind, "expected_identity":io(source.identity())?,
+                    "credential_source":credential_source, "credential_status":"unconfirmed",
+                    "can_supply_key":can_supply_key
+                }));
+            }
+        }
         let intents: Vec<WiringIntent> = document
             .get("restored_client_wiring_intents")
             .map(|value| serde_json::from_value(value.clone()).map_err(err))

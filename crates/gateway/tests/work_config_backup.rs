@@ -253,3 +253,117 @@ async fn restored_source_requires_explicit_binding_and_undo_survives_restart() {
     task.abort();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn restored_openrouter_checks_public_prices_after_commit_and_preserves_offline_restores() {
+    use axum::{http::StatusCode, routing::get, Json, Router};
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let directory = Router::new().route(
+        "/models",
+        get(move |headers: axum::http::HeaderMap| {
+            let attempt = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                assert!(headers.get("authorization").is_none());
+                assert!(headers.get("x-api-key").is_none());
+                if attempt > 0 {
+                    return (StatusCode::SERVICE_UNAVAILABLE, Json(Value::Null));
+                }
+                let entry = json!({"id":"fixture/text:free","pricing":{"prompt":"0","completion":"0"},
+                    "architecture":{"input_modalities":["text"],"output_modalities":["text"]}});
+                (StatusCode::OK, Json(json!({"data":[entry]})))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let directory_url = format!("http://{}/models", listener.local_addr().unwrap());
+    let directory_task =
+        tokio::spawn(async move { axum::serve(listener, directory).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let run = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    for (case, expected) in ["verified", "needs_refresh", "paused"]
+        .into_iter()
+        .enumerate()
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "aubridge-restore-prices-{}-{run}-{case}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let preset = registry::openrouter();
+        let source = Source {
+            id: preset.id.clone(),
+            source: SourceKind::Preset,
+            base: preset.provider.base.clone(),
+            auth: "bearer".into(),
+            protocol: "chat".into(),
+            kind: "free_tier".into(),
+            models: preset.free_models.clone(),
+        };
+        let archive = dir.join("backup.json");
+        let mut data = payload();
+        data.sources = vec![source.clone()];
+        data.groups.clear();
+        data.cost_intent = Some(credentials::usage_policy::CostIntent::ConfirmedFreeOnly);
+        if expected == "paused" {
+            data.paused_providers.push(source.id.clone());
+        }
+        std::fs::write(&archive, Archive::encode(data).unwrap()).unwrap();
+        let state =
+            GatewayState::from_manifests(BTreeMap::from([(preset.id.clone(), preset)]), "fixture")
+                .with_client(client.clone())
+                .with_settings(dir.join("config.json"), dir.join("stash"))
+                .with_ledger(ledger::Ledger::open(":memory:").unwrap())
+                .with_key_store(Arc::new(credentials::MemoryStore::default()))
+                .with_openrouter_catalog_endpoint(directory_url.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let gateway = tokio::spawn(async move {
+            axum::serve(listener, gateway::app(Arc::new(state)))
+                .await
+                .unwrap()
+        });
+        let post = async |action: &str, body: Value| -> Value {
+            client
+                .post(format!("{base}/admin/work-config/{action}"))
+                .bearer_auth("fixture-admin")
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        };
+        let preview = post("preview", json!({"path":archive})).await;
+        let mut staged = post("stage", json!({"preview_id":preview["preview_id"]})).await;
+        if expected != "paused" {
+            staged = post("supply-key", json!({"restore_id":staged["restore_id"],"source_id":source.id,
+                "expected_identity":source.identity().unwrap(),"target_revision":staged["target_revision"],
+                "confirm_endpoint":true,"confirm_key_write":true,"key":"fixture-key"})).await;
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), case);
+        let result = post(
+            "promote",
+            json!({"restore_id":staged["restore_id"],"target_revision":staged["target_revision"]}),
+        )
+        .await;
+        assert_eq!(result["status"], "configuration_restored");
+        assert_eq!(result["effective_cost_intent"], "confirmed_free_only");
+        if expected == "paused" {
+            assert!(result.get("openrouter_free_catalog").is_none());
+            assert_eq!(reads.load(Ordering::SeqCst), case);
+        } else {
+            assert_eq!(result["openrouter_free_catalog"], expected);
+            assert_eq!(reads.load(Ordering::SeqCst), case + 1);
+        }
+        gateway.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    directory_task.abort();
+}

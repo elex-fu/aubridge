@@ -54,6 +54,12 @@ pub(crate) struct View {
     pub models: Vec<Model>,
 }
 
+impl View {
+    pub(crate) fn has_verified_free_models(&self) -> bool {
+        !self.stale && self.models.iter().any(|model| model.pricing_verified)
+    }
+}
+
 #[derive(Default)]
 struct Cache {
     snapshot: Option<Snapshot>,
