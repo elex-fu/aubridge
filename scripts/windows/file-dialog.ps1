@@ -8,6 +8,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Windows.Forms
+. (Join-Path $PSScriptRoot 'window-evidence.ps1')
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -71,6 +72,9 @@ function Find-DialogControl($automationId, $controlType) {
 }
 $buttonId = 2
 if ($Action -eq 'Select') {
+    $evidenceName = if ($Title -eq $env:AUBRIDGE_PICKER_SAVE_TITLE) { 'native-save' } else { 'native-open' }
+    Start-Sleep -Milliseconds 400
+    Save-WindowEvidence $dialog $evidenceName
     $filled = $false
     $observed = @()
     $start = [DateTime]::UtcNow
@@ -106,6 +110,7 @@ if ($Action -eq 'Select') {
         $observed = @($elements | ForEach-Object { $_.Current.ControlType.ProgrammaticName + '/' + $_.Current.AutomationId } | Select-Object -First 45)
         throw ("File name entry failed; controls " + ($observed -join ','))
     }
+    Save-WindowEvidence $dialog ($evidenceName + '-filled')
     $buttonId = 1
 }
 do {

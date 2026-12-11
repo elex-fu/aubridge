@@ -234,7 +234,7 @@ async function selectBackupPath(host, control, field, filename, label) {
     record(label + "_picker_failure", { reason, returned_filename: path.basename(value), absolute: path.isAbsolute(value) });
     pickerFailures.push(label);
     const title = control === "选择保存位置…" ? "选择备份保存位置" : "选择要恢复的备份文件";
-    if (error.stderr) {
+    if (error.stderr || await field.isDisabled()) {
       await exec("powershell.exe", ["-NoProfile", "-STA", "-File", picker, "-OwnerPid", String(host.child.pid), "-Title", title, "-Action", "Cancel"], { timeout: 30000 }).catch(() => {});
     }
     await field.fill(filename);

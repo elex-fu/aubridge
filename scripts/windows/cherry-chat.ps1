@@ -1,6 +1,7 @@
 param([Parameter(Mandatory)][int]$OwnerPid)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms,System.Drawing
+. (Join-Path $PSScriptRoot 'window-evidence.ps1')
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -83,13 +84,11 @@ function Fill-Edit($control, [string]$value) {
 function Send-ChatMessage {
     $prompt = 'Reply with the single English greeting in uppercase.'
     $send = Find-Control 'Send' $types::Button
-    $edit = Find-Control $null $types::Edit -Immediate -Last
-    if ($edit) { Fill-Edit $edit $prompt }
-    else {
+    Save-WindowEvidence $window 'chat-composer'
         # Chromium may expose the rich-text editor as a document. Its text row sits
         # immediately above the send toolbar in both the empty and populated chat.
         $r = $send.Current.BoundingRectangle
-        foreach ($offset in @(1.8,1.3,2.2)) {
+        foreach ($offset in @(1.3,0.85,1.8)) {
             [void][CherryWindow]::SetCursorPos([int]($r.Left - 2 * $r.Width), [int]($r.Top - $offset * $r.Height))
             [CherryWindow]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
             [CherryWindow]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
@@ -98,7 +97,6 @@ function Send-ChatMessage {
             Start-Sleep -Milliseconds 200
             $send = Find-Control 'Send' $types::Button
             if ($send.Current.IsEnabled) { break }
-        }
     }
     Click-Button 'Send'
     $messages = Find-Control 'Messages' $null
