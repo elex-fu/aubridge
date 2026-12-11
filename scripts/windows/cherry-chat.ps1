@@ -80,6 +80,36 @@ function Fill-Edit($control, [string]$value) {
         [System.Windows.Forms.SendKeys]::SendWait($value)
     }
 }
+function Send-ChatMessage {
+    $prompt = 'Reply with the single English greeting in uppercase.'
+    $send = Find-Control 'Send' $types::Button
+    $edit = Find-Control $null $types::Edit -Immediate -Last
+    if ($edit) { Fill-Edit $edit $prompt }
+    else {
+        # Chromium may expose the rich-text editor as a document. Its text row sits
+        # immediately above the send toolbar in both the empty and populated chat.
+        $r = $send.Current.BoundingRectangle
+        foreach ($offset in @(1.8,1.3,2.2)) {
+            [void][CherryWindow]::SetCursorPos([int]($r.Left - 2 * $r.Width), [int]($r.Top - $offset * $r.Height))
+            [CherryWindow]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+            [CherryWindow]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+            [Windows.Forms.Clipboard]::SetText($prompt)
+            [Windows.Forms.SendKeys]::SendWait('^v')
+            Start-Sleep -Milliseconds 200
+            $send = Find-Control 'Send' $types::Button
+            if ($send.Current.IsEnabled) { break }
+        }
+    }
+    Click-Button 'Send'
+    $messages = Find-Control 'Messages' $null
+    $reply = [Windows.Automation.PropertyCondition]::new($ui::NameProperty, 'HELLO')
+    $end = [DateTime]::UtcNow.AddSeconds(18)
+    do {
+        if ($messages.FindFirst($scope,$reply)) { return }
+        Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $end)
+    throw 'The Messages region did not display the expected reply'
+}
 
 $step = 'provider setup'
 try {
@@ -110,9 +140,7 @@ try {
     Click-Button 'Chat' -Last
     [void](Find-Control 'Selected models' $types::Button)
     $step = 'chat reply'
-    Fill-Edit (Find-Control $null $types::Edit -Last) 'Reply with the single English greeting in uppercase.'
-    Click-Button 'Send'
-    [void](Find-Control 'HELLO' $null)
+    Send-ChatMessage
     $rect = $window.Current.BoundingRectangle
     $screen = [Windows.Forms.SystemInformation]::VirtualScreen
     $clip = [Drawing.Rectangle]::Intersect($screen, [Drawing.Rectangle]::new([int]$rect.X,[int]$rect.Y,[int]$rect.Width,[int]$rect.Height))

@@ -71,40 +71,50 @@ function Find-DialogControl($automationId, $controlType) {
 }
 $buttonId = 2
 if ($Action -eq 'Select') {
-    $focused = $false
+    $filled = $false
+    $observed = @()
+    $start = [DateTime]::UtcNow
     do {
-        $edit = Find-DialogControl '1001' ([System.Windows.Automation.ControlType]::Edit)
-        if (-not $edit) {
-            $edits = [Windows.Automation.PropertyCondition]::new(
-                [Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Edit)
-            $edit = $dialog.FindAll([Windows.Automation.TreeScope]::Descendants,$edits) |
-                Where-Object { $_.Current.Name -like 'File name*' -and -not $_.Current.IsOffscreen } |
-                Select-Object -First 1
+        $elements = @($dialog.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition))
+        $candidates = @($elements | Where-Object {
+            $_.Current.AutomationId -in @('1001','1148','FileNameControlHost') -or $_.Current.Name -like 'File name*'
+        })
+        foreach ($candidate in $candidates) {
+            $pattern = $null
+            if ($candidate.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$pattern) -and -not $pattern.Current.IsReadOnly) {
+                $pattern.SetValue($Filename)
+                if ($pattern.Current.Value -ceq $Filename) { $filled = $true; break }
+            }
         }
-        [void][CommonDialog]::Activate($window)
-        if ($edit) { $edit.SetFocus() }
-        elseif ([CommonDialog]::Activate($window)) { [Windows.Forms.SendKeys]::SendWait('%n') }
-        $focused = [CommonDialog]::Activate($window) -and
-            [Windows.Automation.AutomationElement]::FocusedElement.Current.ControlType -eq [Windows.Automation.ControlType]::Edit
-        if (-not $focused) { Start-Sleep -Milliseconds 180 }
-    } while (-not $focused -and [DateTime]::UtcNow -lt $deadline)
-    if (-not $focused) { throw 'The file name editor did not receive focus' }
-    [Windows.Forms.SendKeys]::SendWait('^a')
-    [Windows.Forms.Clipboard]::SetText($Filename)
-    [Windows.Forms.SendKeys]::SendWait('^v')
-    Start-Sleep -Milliseconds 150
-    $edit = [Windows.Automation.AutomationElement]::FocusedElement
-    $value = $null
-    if ($edit.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$value) -and $value.Current.Value -cne $Filename) {
-        throw 'The native file name editor did not receive the complete path'
+        if ($filled) { break }
+        if (([DateTime]::UtcNow - $start).TotalSeconds -gt 1 -and [CommonDialog]::Activate($window)) {
+            [Windows.Forms.SendKeys]::SendWait('%n')
+            Start-Sleep -Milliseconds 150
+            [Windows.Forms.SendKeys]::SendWait('^a')
+            [Windows.Forms.Clipboard]::SetText($Filename)
+            [Windows.Forms.SendKeys]::SendWait('^v')
+            Start-Sleep -Milliseconds 200
+            $focused = [Windows.Automation.AutomationElement]::FocusedElement
+            $pattern = $null
+            if ($focused.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$pattern)) {
+                $filled = $pattern.Current.Value -ceq $Filename
+            } else { $filled = $true }
+        }
+        if (-not $filled) { Start-Sleep -Milliseconds 150 }
+    } while (-not $filled -and [DateTime]::UtcNow -lt $deadline)
+    if (-not $filled) {
+        $observed = @($elements | ForEach-Object { $_.Current.ControlType.ProgrammaticName + '/' + $_.Current.AutomationId } | Select-Object -First 45)
+        throw ("File name entry failed; controls " + ($observed -join ','))
     }
-    [Windows.Forms.SendKeys]::SendWait('{ENTER}')
-    Start-Sleep -Milliseconds 250
-    if ([CommonDialog]::Find($OwnerPid,$Title) -ne $window) { return }
     $buttonId = 1
 }
 do {
     $button = Find-DialogControl ([string]$buttonId) ([System.Windows.Automation.ControlType]::Button)
+    if (-not $button) {
+        $caption = if ($buttonId -eq 2) { 'Cancel' } elseif ($Title -eq $env:AUBRIDGE_PICKER_SAVE_TITLE) { 'Save' } else { 'Open' }
+        $nameTest = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$caption)
+        $button = $dialog.FindFirst([Windows.Automation.TreeScope]::Descendants,$nameTest)
+    }
     if ($button -and $button.Current.IsEnabled) {
         $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     } else {
