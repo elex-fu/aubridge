@@ -24,7 +24,7 @@ do {
 if ($process.MainWindowHandle -eq [IntPtr]::Zero) { throw 'Cherry Studio did not open its main window' }
 $window = $ui::FromHandle($process.MainWindowHandle)
 [void][CherryWindow]::SetForegroundWindow($process.MainWindowHandle)
-function Find-Control($name, $type, [switch]$Last, [switch]$Immediate) {
+function Find-Control($name, $type, [switch]$Last, [switch]$Immediate, [switch]$WithBounds) {
     $deadline = [DateTime]::UtcNow.AddSeconds(18)
     $conditions = @()
     if ($name) { $conditions += [Windows.Automation.PropertyCondition]::new($ui::NameProperty, $name) }
@@ -32,7 +32,9 @@ function Find-Control($name, $type, [switch]$Last, [switch]$Immediate) {
     $condition = $conditions[0]
     if ($conditions.Count -eq 2) { $condition = [Windows.Automation.AndCondition]::new($conditions[0],$conditions[1]) }
     do {
-        $controls = @($window.FindAll($scope,$condition) | Where-Object { -not $_.Current.IsOffscreen })
+        $controls = @($window.FindAll($scope,$condition) | Where-Object {
+            -not $_.Current.IsOffscreen -and (-not $WithBounds -or (Test-WindowBounds $_.Current.BoundingRectangle))
+        })
         if ($controls.Count) {
             if ($Last) { return $controls[-1] }
             return $controls[0]
@@ -83,22 +85,22 @@ function Fill-Edit($control, [string]$value) {
 }
 function Send-ChatMessage {
     $prompt = 'Reply with the single English greeting in uppercase.'
-    $send = Find-Control 'Send' $types::Button
     Save-WindowEvidence $window 'chat-composer'
-        # Chromium may expose the rich-text editor as a document. Its text row sits
-        # immediately above the send toolbar in both the empty and populated chat.
+    # Chromium may expose the rich-text editor as a document. Its text row sits
+    # immediately above the send toolbar in both the empty and populated chat.
+    foreach ($offset in @(1.3,0.85,1.8)) {
+        $send = Find-Control 'Send' $types::Button -WithBounds
         $r = $send.Current.BoundingRectangle
-        foreach ($offset in @(1.3,0.85,1.8)) {
-            [void][CherryWindow]::SetCursorPos([int]($r.Left - 2 * $r.Width), [int]($r.Top - $offset * $r.Height))
-            [CherryWindow]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
-            [CherryWindow]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
-            [Windows.Forms.Clipboard]::SetText($prompt)
-            [Windows.Forms.SendKeys]::SendWait('^v')
-            Start-Sleep -Milliseconds 200
-            $send = Find-Control 'Send' $types::Button
-            if ($send.Current.IsEnabled) { break }
+        [void][CherryWindow]::SetCursorPos([int]($r.Left - 2 * $r.Width), [int]($r.Top - $offset * $r.Height))
+        [CherryWindow]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+        [CherryWindow]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+        [Windows.Forms.Clipboard]::SetText($prompt)
+        [Windows.Forms.SendKeys]::SendWait('^v')
+        Start-Sleep -Milliseconds 200
+        $send = Find-Control 'Send' $types::Button -WithBounds
+        if ($send.Current.IsEnabled) { break }
     }
-    Click-Button 'Send'
+    Click-Control $send
     $messages = Find-Control 'Messages' $null
     $reply = [Windows.Automation.PropertyCondition]::new($ui::NameProperty, 'HELLO')
     $end = [DateTime]::UtcNow.AddSeconds(18)

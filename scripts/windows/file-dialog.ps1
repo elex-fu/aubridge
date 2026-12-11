@@ -20,28 +20,27 @@ public static class CommonDialog {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder name, int length);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder name, int length);
   [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint flag);
-  [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
   [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
-  [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, IntPtr param, IntPtr data);
-  [DllImport("user32.dll", EntryPoint="SendMessageW", CharSet=CharSet.Unicode)] private static extern IntPtr WriteText(IntPtr window, uint message, IntPtr length, string text);
+  [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] private static extern void mouse_event(uint flags, int x, int y, uint data, UIntPtr extra);
+  [StructLayout(LayoutKind.Sequential)] private struct Point { public int X, Y; }
+  [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
+  [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint flag);
   [DllImport("user32.dll", EntryPoint="SendMessageW", CharSet=CharSet.Unicode)] private static extern IntPtr ReadText(IntPtr window, uint message, IntPtr length, StringBuilder text);
-  public static bool FillEdit(IntPtr edit, string filename) {
+  public static bool HasText(IntPtr edit, string filename) {
     if (edit == IntPtr.Zero) return false;
-    WriteText(edit, 0x000C, IntPtr.Zero, filename);
     var value = new StringBuilder(filename.Length + 2);
     ReadText(edit, 0x000D, new IntPtr(value.Capacity), value);
     return value.ToString() == filename;
   }
-  public static bool ClickButton(IntPtr button) {
-    return button != IntPtr.Zero && PostMessage(button, 0x00f5, IntPtr.Zero, IntPtr.Zero);
-  }
-  public static bool Command(IntPtr dialog, int command) {
-    return PostMessage(dialog, 0x0111, new IntPtr(command), IntPtr.Zero);
-  }
-  public static bool Activate(IntPtr window) {
+  public static bool Click(IntPtr window, int x, int y) {
     SetForegroundWindow(window);
-    return GetForegroundWindow() == window;
+    if (GetAncestor(WindowFromPoint(new Point { X=x, Y=y }), 2) != window) return false;
+    SetCursorPos(x, y);
+    mouse_event(2, 0, 0, 0, UIntPtr.Zero);
+    mouse_event(4, 0, 0, 0, UIntPtr.Zero);
+    return true;
   }
   public static IntPtr Find(int owner, string title) {
     IntPtr found = IntPtr.Zero;
@@ -74,74 +73,47 @@ do {
 } while ([DateTime]::UtcNow -lt $deadline)
 if ($window -eq [IntPtr]::Zero) { throw 'The application did not open a native file dialog' }
 $dialog = [System.Windows.Automation.AutomationElement]::FromHandle($window)
-function Find-DialogControl($automationId, $controlType) {
-    $id = [System.Windows.Automation.PropertyCondition]::new(
-        [System.Windows.Automation.AutomationElement]::AutomationIdProperty, $automationId)
-    $type = [System.Windows.Automation.PropertyCondition]::new(
-        [System.Windows.Automation.AutomationElement]::ControlTypeProperty, $controlType)
-    $condition = [System.Windows.Automation.AndCondition]::new($id, $type)
-    return $dialog.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+function Wait-DialogControl([string]$automationId, [string]$className) {
+    $id = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,$automationId)
+    $class = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ClassNameProperty,$className)
+    $condition = [Windows.Automation.AndCondition]::new($id,$class)
+    do {
+        $control = $dialog.FindFirst([Windows.Automation.TreeScope]::Descendants,$condition)
+        if ($control -and $control.Current.IsEnabled -and (Test-WindowBounds $control.Current.BoundingRectangle)) {
+            return $control
+        }
+        Start-Sleep -Milliseconds 120
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "The file dialog did not expose an enabled $className ($automationId)"
 }
-$buttonId = 2
+function Click-DialogControl($control) {
+    $box = $control.Current.BoundingRectangle
+    if (-not [CommonDialog]::Click($window,[int]($box.X + $box.Width / 2),[int]($box.Y + $box.Height / 2))) {
+        throw 'The file dialog is blocked by another window'
+    }
+}
+$buttonId = '2'
 if ($Action -eq 'Select') {
     $evidenceName = if ($Title -eq $env:AUBRIDGE_PICKER_SAVE_TITLE) { 'native-save' } else { 'native-open' }
-    Start-Sleep -Milliseconds 400
+    $edit = Wait-DialogControl '1001' 'Edit'
     Save-WindowEvidence $dialog $evidenceName
-    $filled = $false
-    $observed = @()
-    $start = [DateTime]::UtcNow
+    Click-DialogControl $edit
+    Start-Sleep -Milliseconds 120
+    # Shell tracks user edits to the filename, separately from the text displayed by the Win32 control.
+    [Windows.Forms.Clipboard]::SetText($Filename)
+    [Windows.Forms.SendKeys]::SendWait('^a')
+    [Windows.Forms.SendKeys]::SendWait('^v')
     do {
-        $elements = @($dialog.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition))
-        $candidates = @($elements | Where-Object {
-            ($_.Current.AutomationId -eq '1001' -and $_.Current.ClassName -eq 'Edit') -or
-            $_.Current.AutomationId -in @('1148','FileNameControlHost')
-        })
-        foreach ($candidate in $candidates) {
-            $pattern = $null
-            if ($candidate.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$pattern) -and -not $pattern.Current.IsReadOnly) {
-                $pattern.SetValue($Filename)
-                if ($pattern.Current.Value -ceq $Filename) { $filled = $true; break }
-            }
-            if ($candidate.Current.ClassName -eq 'Edit' -and
-                [CommonDialog]::FillEdit([IntPtr]$candidate.Current.NativeWindowHandle, $Filename)) { $filled = $true; break }
-        }
-        if ($filled) { break }
-        if (([DateTime]::UtcNow - $start).TotalSeconds -gt 1 -and [CommonDialog]::Activate($window)) {
-            [Windows.Forms.SendKeys]::SendWait('%n')
-            Start-Sleep -Milliseconds 150
-            [Windows.Forms.SendKeys]::SendWait('^a')
-            [Windows.Forms.Clipboard]::SetText($Filename)
-            [Windows.Forms.SendKeys]::SendWait('^v')
-            Start-Sleep -Milliseconds 200
-            $focused = [Windows.Automation.AutomationElement]::FocusedElement
-            $pattern = $null
-            if ($focused.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$pattern)) {
-                $filled = $pattern.Current.Value -ceq $Filename
-            }
-        }
-        if (-not $filled) { Start-Sleep -Milliseconds 150 }
-    } while (-not $filled -and [DateTime]::UtcNow -lt $deadline)
-    if (-not $filled) {
-        $observed = @($elements | ForEach-Object { $_.Current.ControlType.ProgrammaticName + '/' + $_.Current.AutomationId } | Select-Object -First 45)
-        throw ("File name entry failed; controls " + ($observed -join ','))
-    }
+        if ([CommonDialog]::HasText([IntPtr]$edit.Current.NativeWindowHandle,$Filename)) { break }
+        Start-Sleep -Milliseconds 120
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if (-not [CommonDialog]::HasText([IntPtr]$edit.Current.NativeWindowHandle,$Filename)) { throw 'The filename editor did not receive the path' }
     Save-WindowEvidence $dialog ($evidenceName + '-filled')
-    $buttonId = 1
+    $buttonId = '1'
 }
+Click-DialogControl (Wait-DialogControl $buttonId 'Button')
 do {
-    $button = Find-DialogControl ([string]$buttonId) ([System.Windows.Automation.ControlType]::Button)
-    if (-not $button) {
-        $caption = if ($buttonId -eq 2) { 'Cancel' } elseif ($Title -eq $env:AUBRIDGE_PICKER_SAVE_TITLE) { 'Save' } else { 'Open' }
-        $nameTest = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$caption)
-        $button = $dialog.FindFirst([Windows.Automation.TreeScope]::Descendants,$nameTest)
-    }
-    $invoke = $null
-    if ($button -and $button.Current.IsEnabled -and $button.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)) {
-        $invoke.Invoke()
-    } elseif (-not ($button -and $button.Current.ClassName -eq 'Button' -and [CommonDialog]::ClickButton([IntPtr]$button.Current.NativeWindowHandle))) {
-        [void][CommonDialog]::Command($window,$buttonId)
-    }
-    Start-Sleep -Milliseconds 200
     if ([CommonDialog]::Find($OwnerPid,$Title) -ne $window) { return }
+    Start-Sleep -Milliseconds 120
 } while ([DateTime]::UtcNow -lt $deadline)
 throw 'The Windows file dialog did not accept the selected action'

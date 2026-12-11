@@ -1,11 +1,21 @@
+function Test-WindowBounds($rect) {
+    if ($rect.IsEmpty -or $rect.Width -le 0 -or $rect.Height -le 0) { return $false }
+    foreach ($value in @($rect.X, $rect.Y, $rect.Width, $rect.Height)) {
+        if ([double]::IsInfinity($value) -or [double]::IsNaN($value)) { return $false }
+    }
+    return $true
+}
+
 # Loaded only while a disposable file picker or the prepared chat is visible.
 function Save-WindowEvidence($window,[string]$prefix) {
     if (-not $env:AUBRIDGE_UI_EVIDENCE_DIR) { return }
     Add-Type -AssemblyName System.Drawing,System.Windows.Forms
     $rect = $window.Current.BoundingRectangle
-    $clip = [Drawing.Rectangle]::Intersect([Windows.Forms.SystemInformation]::VirtualScreen,
-        [Drawing.Rectangle]::new([int]$rect.X,[int]$rect.Y,[int]$rect.Width,[int]$rect.Height))
-    if ($clip.Width -gt 0 -and $clip.Height -gt 0) {
+    if (Test-WindowBounds $rect) {
+        $clip = [Drawing.Rectangle]::Intersect([Windows.Forms.SystemInformation]::VirtualScreen,
+            [Drawing.Rectangle]::new([int]$rect.X,[int]$rect.Y,[int]$rect.Width,[int]$rect.Height))
+    }
+    if ($clip -and $clip.Width -gt 0 -and $clip.Height -gt 0) {
         $image = [Drawing.Bitmap]::new($clip.Width,$clip.Height)
         $graphics = [Drawing.Graphics]::FromImage($image)
         try {
