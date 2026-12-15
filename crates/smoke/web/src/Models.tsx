@@ -164,9 +164,9 @@ function GroupForm({
   );
 }
 
-export function RoutePreviewResult({ name, tools, clientAccess, clientId, onReady }: {
-  name: string; tools: boolean; clientAccess?: "registered"; clientId?: string;
-  onReady?: (available: boolean | null) => void;
+export function RoutePreviewResult({ name, tools, clientAccess, clientId, onReady, compact }: {
+  name: string; tools: boolean; clientAccess?: "registered" | "registered_free_only"; clientId?: string;
+  compact?: boolean; onReady?: (available: boolean | null) => void;
 }) {
   const [result, setResult] = useState<ModelGroupPreview | { error: string } | null>(null);
   const [revision, setRevision] = useState(0);
@@ -198,6 +198,14 @@ export function RoutePreviewResult({ name, tools, clientAccess, clientId, onRead
     onReady?.(plan ? plan.serving === true && !plan.cost_policy_issue && plan.candidates.length > 0 : null);
   }, [plan, onReady]);
   const reasons = new Set(plan?.skipped.map(entry => entry.reason));
+  if (compact && !expanded && plan?.serving && !plan.cost_policy_issue && plan.candidates.length) {
+    return <div className="profile-route">
+      <div role="status"><strong>当前有可尝试的模型</strong>
+        <span>本机预检 · {candidateLabel(plan.candidates[0])} · 未发送消息</span>
+      </div>
+      <button className="ghost" onClick={() => setExpanded(true)}>查看候选与跳过原因</button>
+    </div>;
+  }
 
   return (
     <>

@@ -11,6 +11,7 @@
 //(字段已按 magpie internal/agent 核实)。
 
 mod advanced;
+pub mod magpie;
 pub mod native_sessions;
 pub mod probe_config;
 pub mod project_check;

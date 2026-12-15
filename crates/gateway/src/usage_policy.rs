@@ -26,7 +26,7 @@ pub(crate) struct UsagePolicy {
 #[derive(Clone, Copy)]
 pub(crate) enum CostAccess<'a> {
     Legacy,
-    UnissuedApplication,
+    UnissuedApplication { free_only: bool },
     Application(&'a str),
 }
 
@@ -144,7 +144,8 @@ impl GatewayState {
         };
         let scope = match access {
             CostAccess::Application(id) => self.client_free_only(id, false),
-            _ => Some(false),
+            CostAccess::UnissuedApplication { free_only } => Some(free_only),
+            CostAccess::Legacy => Some(false),
         };
         EffectiveCostPolicy {
             issue: global

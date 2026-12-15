@@ -1,3 +1,4 @@
+import { ReceiptDiagnosis } from "./ClientDiagnosis";
 import { useEffect, useRef, useState, type Ref } from "react";
 import { fetchJson, type DecisionRow, type ValueEstimate } from "./api";
 import { isCherryStudioName, OpenCherryStudio } from "./OpenCherryStudio";
@@ -51,8 +52,16 @@ export function ReceiptDetail({ client, requestId, focusVersion = 0, disabled = 
     return () => request.abort();
   }, [client, requestId, revision]);
   useEffect(() => {
-    title.current?.focus(); title.current?.scrollIntoView({block:"start"});
+    title.current?.focus({preventScroll:true});
+    title.current?.scrollIntoView({block:"start"});
   }, [client, requestId, focusVersion]);
+  useEffect(() => {
+    // The loading placeholder may be too short to align the selected receipt.
+    // Once its body is available, respect anyone who has already moved on.
+    if ((detail || error) && title.current === document.activeElement) {
+      title.current?.scrollIntoView({block:"start"});
+    }
+  }, [detail, error]);
   const row = detail?.requests?.[0];
   const appFreeOnly = row?.outcome === "cost-client-free-only";
   const guidance = appFreeOnly ? "这次请求受此应用的免费限制。可在此应用的费用范围核对设置和候选。" :
@@ -67,6 +76,7 @@ export function ReceiptDetail({ client, requestId, focusVersion = 0, disabled = 
       <p role="status">这份连接下没有找到该请求。请核对请求 ID，已清除的历史无法再关联。</p> :
       <>
         <p>{fmtTime(row.ts)} · {outcomeLabel(row.outcome)} · 网关记录的来源 {row.provider || "未记录"} · 请求模型 {row.model || "未记录"} · 服务模型 {row.served_model || "未记录"}</p>
+        <ReceiptDiagnosis row={row}/>
         <ReceiptSupportDiagnostic decision={row}/>
         <ReceiptSourceLimits key={requestId} decision={row}/>
         {(row.outcome === "client-token-limit" || row.outcome === "client-call-limit") &&
@@ -91,7 +101,7 @@ export function ReceiptDetail({ client, requestId, focusVersion = 0, disabled = 
 export function ClientReceipts({ client, name, disabled, onSources, onAppCosts, initialRequest, sectionRef, readPlan, setReadPlan, budgetRevision, onBudgetSaved }: {
   client: string; name: string; disabled: boolean; onSources?: () => void; initialRequest?: string;
   onAppCosts?: () => void; budgetRevision?: number; onBudgetSaved?: () => void;
-  sectionRef?: Ref<HTMLElement>; readPlan: { observe: boolean }; setReadPlan: (plan: { observe: boolean }) => void;
+  sectionRef?: Ref<HTMLElement>; readPlan: { observe: boolean; includeExisting?: boolean }; setReadPlan: (plan: { observe: boolean }) => void;
 }) {
   const [rows, setRows] = useState<ClientDecision[]>([]);
   const [before, setBefore] = useState<string | null>(null);
@@ -112,7 +122,8 @@ export function ClientReceipts({ client, name, disabled, onSources, onAppCosts, 
   useEffect(() => {
     const request = new AbortController();
     let timer: number | undefined;
-    let baseline: Set<string> | undefined;
+    // A brand new ID may already have received a reply while the one-time Key was visible.
+    let baseline: Set<string> | undefined = readPlan.includeExisting ? new Set<string>() : undefined;
     const deadline = Date.now() + 60_000;
     let ended = false;
     let received = false;
@@ -130,7 +141,7 @@ export function ClientReceipts({ client, name, disabled, onSources, onAppCosts, 
         setRows(page.requests); setBefore(page.next ?? null); setStatus("ready");
         if (!observe) return;
         const ids = page.requests.map(row => row.request_id!);
-        if (!baseline) {
+        if (!baseline || (baseline.size === 0 && !ids.length)) {
           baseline = new Set(ids);
           setMessage(`请切到「${name}」发一条消息。正在等待这份连接的新回执…`);
         } else {
@@ -178,6 +189,9 @@ export function ClientReceipts({ client, name, disabled, onSources, onAppCosts, 
     {!disabled && <div className="actions"><button className="ghost" disabled={watching || status !== "ready"} onClick={() => setReadPlan({ observe: true })}>{watching ? "正在等待回执" : "开始等待回执"}</button>
       {isCherryStudioName(name) && <OpenCherryStudio/>}</div>}
     {message && <p role="status">{message}</p>}
+    {selected && <ReceiptDetail key={selected} client={client} requestId={selected} focusVersion={focusVersion} disabled={disabled} onSources={onSources} onAppCosts={onAppCosts}
+      onObserve={() => setReadPlan({observe:true})} budgetRevision={budgetRevision} onBudgetSaved={onBudgetSaved} />}
+    {selected && <h4>回执列表</h4>}
     {status === "loading" && <p role="status">正在读取回执…</p>}
     {status === "error" && <p className="alert error" role="alert">调用历史暂不可读取，请重新刷新。</p>}
     {!rows.length && status === "ready" && <p>尚未找到这份连接的调用回执。只读取模型列表不会产生消息回执。若应用显示 401，请核对应用专属凭据。若发消息失败，请先查看模型检查结果，再刷新回执。</p>}
@@ -191,7 +205,5 @@ export function ClientReceipts({ client, name, disabled, onSources, onAppCosts, 
       <label>按请求 ID 查找<input value={lookup} onChange={event => setLookup(event.target.value)} placeholder="x-aubridge-request-id" /></label>
       <button type="submit" className="ghost" disabled={!lookup.trim()}>查找</button>
     </form>
-    {selected && <ReceiptDetail key={selected} client={client} requestId={selected} focusVersion={focusVersion} disabled={disabled} onSources={onSources} onAppCosts={onAppCosts}
-      onObserve={() => setReadPlan({observe:true})} budgetRevision={budgetRevision} onBudgetSaved={onBudgetSaved} />}
   </section>;
 }

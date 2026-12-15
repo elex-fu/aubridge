@@ -10,6 +10,9 @@ import {setTimeout as delay} from "node:timers/promises";
 import {chromium} from "playwright-core";
 import {checkExportedFile, checkReconnectProgress} from "./backup-workflows.mjs";
 import { verifyAppLimitActions } from "./app-limit-actions.mjs";
+import { verifyProtectionProfiles } from "./protection-profiles.mjs";
+import { verifyClientControl } from "./client-control.mjs";
+import { verifyPersonalWorkspace } from "./personal-workspace.mjs";
 import { verifyConnectionCheck } from "./connection-check.mjs";
 import { verifyAppUsageHistory } from "./app-usage-history.mjs";
 import { verifyConnectionExpiry } from "./connection-expiry.mjs";
@@ -81,10 +84,41 @@ async function runIsolated(verify) {
     await Promise.all(hosts.map(host => host.close()));
   }
 }
-async function shot(page,name){if(out)await page.screenshot({path:path.join(out,name+".png")});}
+async function shot(page,name){
+  if (out) {
+    fs.mkdirSync(out,{recursive:true});
+    await page.screenshot({path:path.join(out,name+".png")});
+  }
+}
 async function backup(page,action){await btn(page,"设置").click();await page.locator("#settings-category-backup").click();await btn(page,action).click();}
 try {
   browser=await chromium.launch({channel:"chrome",headless:true});
+  const controlOnly = process.argv.includes("--control-only");
+  if (!process.argv.includes("--workspace-only") && !process.argv.includes("--profiles-only")) {
+    stage="proactive usage, atomic profiles, guided diagnostics and Magpie configuration";
+    await runIsolated(verifyClientControl);
+    if (controlOnly) {
+      stage="diagnose source attempts, cooldown, recovery and local limits";
+      await runIsolated(verifyReceiptSourceDiagnostics);
+    }
+  }
+  if (!controlOnly && !process.argv.includes("--workspace-only")) {
+    stage="compact issuance, named profiles and atomic protection";
+    await runIsolated(verifyProtectionProfiles);
+  }
+  if (!controlOnly && !process.argv.includes("--profiles-only")) {
+    stage="guided setup, atomic protection, first receipt and compact app management";
+    await runIsolated(verifyPersonalWorkspace);
+    if (!process.argv.includes("--workspace-only")) await verifyManagement();
+  }
+} catch(error){
+  record("failed_stage",stage);console.error("Failed during "+stage+" · "+String(error?.message).split("\n").slice(0,4).join(" ").replace(/abk1_[\da-f]+/gi,"[redacted]"));process.exitCode=1;
+} finally {
+  await browser?.close().catch(()=>{});
+  for(const p of processes.reverse())if(p.exitCode===null&&!p.signalCode){const ended=once(p,"exit");p.kill("SIGTERM");await ended;}
+  fs.rmSync(root,{recursive:true,force:true});
+}
+async function verifyManagement() {
   stage="preview and write a selected-app export";
   await runIsolated(verifyExportSelection);
   stage="preview destination conflicts and select apps for recovery";
@@ -96,11 +130,11 @@ try {
   const p=src.page,q=dst.page,d=p.getByRole("dialog"),e=q.getByRole("dialog");
   await src.open();await dst.open();await btn(p,"连接其他应用").waitFor();
   const card=(name)=>p.locator(".client-registry li").filter({has:p.getByText(name,{exact:true})});
-  const edit=async(name)=>{await card(name).getByRole("button",{name:/^查看连接/}).click();await d.getByText("此应用的用量保护",{exact:true}).waitFor();};
+  const edit=async(name)=>{await card(name).getByRole("button",{name:/^查看连接/}).click();await btn(d,"连接与 Key").click();await d.getByText("应用连接设置",{exact:true}).waitFor();};
   const close=async()=>{await btn(d,"关闭").click();await d.waitFor({state:"hidden"});};
   stage="model permissions and original credential";
-  await edit("桌面问答");await btn(d,"修改模型范围").click();await d.getByRole("radio",{name:"只允许选定的具体模型"}).check();await d.getByRole("checkbox",{name:"sonnet",exact:true}).check();await btn(d,"保存模型名单").click();await d.getByText("已保存此应用的模型范围。").waitFor();
-  await btn(d,"设置用量保护").click();await d.getByLabel("每日请求次数上限").fill("1");await btn(d,"保存用量保护").click();await d.getByText(/已保存，只影响这个应用/).waitFor();await close();
+  await edit("桌面问答");await btn(d,"费用与模型").click();await btn(d,"修改模型范围").click();await d.getByRole("radio",{name:"只允许选定的具体模型"}).check();await d.getByRole("checkbox",{name:"sonnet",exact:true}).check();await btn(d,"保存模型名单").click();await d.getByText("已保存此应用的模型范围。").waitFor();
+  await btn(d,"用量保护").click();await btn(d,"设置用量保护").click();await d.getByLabel("每日请求次数上限").fill("1");await btn(d,"保存用量保护").click();await d.getByText(/已保存，只影响这个应用/).waitFor();await close();
   const models=async(h,key)=>(await (await h.req("/v1/models",key)).json()).data.map(x=>x.id);
   assert.deepEqual(await models(src,k(A)),["sonnet"]);assert.ok((await models(src,k(B))).includes("aubridge"));
   assert.deepEqual((await(await src.req("/v1beta/models",k(A))).json()).models.map(m=>m.name),["models/sonnet"]);
@@ -112,7 +146,7 @@ try {
   const allowed=await chat(src,k(A),"sonnet");assert.equal(allowed.status,200);assert.equal((await allowed.json()).choices[0].message.content,"HELLO");assert.equal((await chat(src,k(A),"sonnet")).status,429);assert.equal((await chat(src,k(B),"aubridge")).status,200);
   record("model_scope",{allowed:["sonnet"],denied_protocol_or_model_checks:6,denied_upstream_dispatches:0,first:200,next:429,independent:200});
   stage="organize active, disabled and same-name connections";
-  await edit("日常笔记");const localCost=d.getByRole("region",{name:"此应用的费用范围"});await localCost.getByRole("radio",{name:"仅使用确认免费的模型",exact:true}).check();await btn(localCost,"保存此应用费用范围").click();await d.getByText("此应用的费用范围已保存。").waitFor();await close();
+  await edit("日常笔记");await btn(d,"费用与模型").click();const localCost=d.getByRole("region",{name:"此应用的费用范围"});await localCost.getByRole("radio",{name:"仅使用确认免费的模型",exact:true}).check();await btn(localCost,"保存此应用费用范围").click();await d.getByText("此应用的费用范围已保存。").waitFor();await close();
   await edit("待停用设备");await btn(d,"单独停用此连接").click();await btn(d,"确认停用").click();await d.getByText(/历史回执仍可查阅/).waitFor();await close();assert.equal((await src.req("/v1/models",k(C))).status,401);
   await card("可归档设备").locator("summary").click();await btn(card("可归档设备"),"归档此连接").click();await card("可归档设备").waitFor({state:"hidden"});await p.getByLabel("显示范围").selectOption("archived");await card("可归档设备").waitFor();assert.equal((await src.req("/v1/models",k(D))).status,200);
   await p.getByLabel("显示范围").selectOption("current");await card("日常笔记").locator("summary").click();await btn(card("日常笔记"),"修改名称").click();await d.getByLabel("新名称").fill("桌面问答");await btn(d,"保存名称").click();await d.waitFor({state:"hidden"});
@@ -121,9 +155,22 @@ try {
   await p.getByLabel("查找应用").fill("");await p.getByLabel("显示范围").selectOption("disabled");await card("待停用设备").waitFor();assert.equal(await p.locator(".client-registry li").count(),1);
   record("organize",{connections:12,duplicate_names:2,id_search_hits:1,rename_kept_original_key_and_usage:true,archived_still_authorized:200,disabled:401});
   stage="application usage and original receipt";
+  const rangeResults = [];
+  p.on("response", async response => {
+    if (new URL(response.url()).pathname === "/admin/analytics" && response.ok()) {
+      const report = await response.json().catch(() => null);
+      if (report) rangeResults.push({pending:report.pending_settlement, rows:report.applications.length});
+    }
+  });
   await btn(p,"查看完整使用统计").click();await btn(p,"按应用").click();
   const rows=p.getByRole("row");const selected=rows.filter({has:p.getByText(id(A),{exact:true})});
-  await selected.waitFor();await rows.filter({has:p.getByText(id(B),{exact:true})}).waitFor();await shot(p,"usage-by-app");
+  await selected.waitFor();
+  if (rangeResults[0]?.pending && !rangeResults[0].rows) {
+    await until(()=>rangeResults.length===2, "one automatic refresh after settlement");
+    assert.equal(rangeResults[1].rows,2);
+  }
+  record("pending_usage_report",rangeResults.slice());
+  await rows.filter({has:p.getByText(id(B),{exact:true})}).waitFor();await shot(p,"usage-by-app");
   await btn(selected,"查看应用请求").click();const panel=p.getByRole("region",{name:"此应用的范围回执"});
   const real=(await src.admin("gateway?client_id="+id(A)+"&limit=20")).requests.find(x=>x.outcome==="ok");assert.ok(real);
   await panel.getByRole("button",{name:new RegExp(real.request_id)}).click();await panel.getByText("本次用量",{exact:true}).waitFor();await panel.getByText(real.request_id,{exact:true}).waitFor();await shot(p,"usage-original-receipt");
@@ -252,10 +299,4 @@ try {
   stage="local week and month presets";
   await runIsolated(verifyLocalCalendarPresets);
   console.log("PASS · two desktops, management, app usage, limits, recovery and protected reconnection");
-} catch(error){
-  record("failed_stage",stage);console.error("Failed during "+stage+" · "+String(error?.message).split("\n").slice(0,4).join(" ").replace(/abk1_[\da-f]+/gi,"[redacted]"));process.exitCode=1;
-} finally {
-  await browser?.close().catch(()=>{});
-  for(const p of processes.reverse())if(p.exitCode===null&&!p.signalCode){const ended=once(p,"exit");p.kill("SIGTERM");await ended;}
-  fs.rmSync(root,{recursive:true,force:true});
 }

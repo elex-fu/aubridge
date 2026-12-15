@@ -215,7 +215,7 @@ pub(crate) fn plan(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlanPurpose<'a> {
     ReadOnly,
-    RegisteredPreview,
+    RegisteredPreview { free_only: bool },
     ApplicationPreview(&'a str),
     Inference,
 }
@@ -245,7 +245,9 @@ pub(crate) fn plan_for(
     // token counting checks the caller's policy before its optional HTTP call.
     let access = match purpose {
         PlanPurpose::Inference => CostAccess::from_headers(headers),
-        PlanPurpose::RegisteredPreview => CostAccess::UnissuedApplication,
+        PlanPurpose::RegisteredPreview { free_only } => {
+            CostAccess::UnissuedApplication { free_only }
+        }
         PlanPurpose::ApplicationPreview(id) => CostAccess::Application(id),
         PlanPurpose::ReadOnly => CostAccess::Legacy,
     };

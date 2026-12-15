@@ -16,7 +16,9 @@ use serde_json::json;
 
 use crate::state::GatewayState;
 
+mod batch;
 mod budget;
+mod magpie;
 mod migration;
 
 const SECRET_PREFIX: &str = "abk1_";
@@ -296,6 +298,14 @@ pub(crate) fn routes(state: Arc<GatewayState>) -> Router {
             "/admin/client-connections/migration/{id}",
             post(migration::migrate),
         )
+        .route(
+            "/admin/client-connections/apply-profile",
+            post(batch::apply),
+        )
+        .route(
+            "/admin/client-connections/{id}/magpie",
+            get(magpie::preview).post(magpie::apply),
+        )
         .route("/admin/client-connections/mode", post(migration::cutover))
         .route("/admin/client-connections/{id}/disable", post(disable))
         .route("/admin/client-connections/{id}/pause", post(pause))
@@ -435,7 +445,26 @@ struct Create {
     name: String,
     lifetime_days: Option<u8>,
     initial_daily_calls: Option<u64>,
+    initial_daily_token_limit: Option<u64>,
+    // The full policy and the original day-only fields are mutually exclusive.
+    initial_policy: Option<Box<manifest::client_budget::Policy>>,
+    #[serde(default)]
+    free_only: bool,
     allowed_models: Option<Vec<String>>,
+}
+
+impl Create {
+    fn policy(&self) -> manifest::client_budget::Policy {
+        if let Some(policy) = &self.initial_policy {
+            return policy.as_ref().clone();
+        }
+        manifest::client_budget::Policy {
+            daily_calls: self.initial_daily_calls,
+            daily_tokens: self.initial_daily_token_limit,
+            stop_at_tokens: self.initial_daily_token_limit.is_some(),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -478,16 +507,14 @@ enum Change {
 
 async fn create(State(state): State<Arc<GatewayState>>, Json(input): Json<Create>) -> Response {
     let name = input.name.trim();
-    let policy = manifest::client_budget::Policy {
-        daily_calls: input.initial_daily_calls,
-        ..Default::default()
-    };
     if !identifier(&input.id)
         || name.is_empty()
         || name.chars().count() > 80
         || input.name.chars().any(char::is_control)
         || !matches!(input.lifetime_days, None | Some(1 | 7))
-        || !policy.valid()
+        || (input.initial_policy.is_some()
+            && (input.initial_daily_calls.is_some() || input.initial_daily_token_limit.is_some()))
+        || !input.policy().valid()
     {
         return error(StatusCode::BAD_REQUEST, "invalid-client-connection");
     }
@@ -497,11 +524,8 @@ async fn create(State(state): State<Arc<GatewayState>>, Json(input): Json<Create
     run_change(
         state,
         Change::Create(Create {
-            id: input.id,
             name: name.to_owned(),
-            lifetime_days: input.lifetime_days,
-            initial_daily_calls: input.initial_daily_calls,
-            allowed_models: input.allowed_models,
+            ..input
         }),
     )
     .await
@@ -713,20 +737,17 @@ fn change(state: &GatewayState, change: Change) -> Response {
         ),
         Change::Create(input) => ledger.create_protected_client(
             &manifest::client_budget::ManualApp {
+                policy: input.policy(),
                 id: input.id,
                 name: input.name,
                 disabled: false,
                 paused: false,
-                free_only: false,
+                free_only: input.free_only,
                 archived: false,
                 allowed_models: input.allowed_models,
                 expires_at: input
                     .lifetime_days
                     .map(|days| now + i64::from(days) * 86_400),
-                policy: manifest::client_budget::Policy {
-                    daily_calls: input.initial_daily_calls,
-                    ..Default::default()
-                },
             },
             hash.as_deref().expect("create verifier"),
             now,
@@ -792,6 +813,56 @@ mod tests {
     use serde_json::Value;
 
     #[tokio::test]
+    async fn new_application_admits_complete_policy_only_as_one_valid_unit() {
+        let state = Arc::new(
+            GatewayState::from_manifests(BTreeMap::new(), "aubridge")
+                .with_ledger(Ledger::open_personal(":memory:").unwrap()),
+        );
+        let full = json!({"daily_calls":9, "weekly_calls":22, "monthly_calls":65,
+            "daily_tokens":100, "weekly_tokens":210, "monthly_tokens":1900,
+            "stop_at_tokens":true, "monthly_usd_alert":2.75});
+        let valid = json!({"id":"complete-rule","name":"工作","free_only":true,
+            "lifetime_days":7,"initial_policy":full});
+        let mut mixed = valid.clone();
+        mixed["initial_daily_token_limit"] = json!(30);
+        let mut mixed_calls = valid.clone();
+        mixed_calls["initial_daily_calls"] = json!(1);
+        let mut malformed = valid.clone();
+        malformed["initial_policy"] = json!({"stop_at_tokens":true});
+        let mut huge = valid.clone();
+        huge["initial_policy"]["weekly_calls"] = json!(1_000_000_000_001u64);
+        for request in [mixed, mixed_calls, malformed, huge] {
+            let response = create(
+                State(state.clone()),
+                Json(serde_json::from_value(request).unwrap()),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        let mut unknown = valid.clone();
+        unknown["initial_policy"]["weekly_call"] = json!(2);
+        assert!(serde_json::from_value::<Create>(unknown).is_err());
+        // The rejected attempts must not have reserved the ID or written a partial grant.
+        let response = create(
+            State(state.clone()),
+            Json(serde_json::from_value(valid).unwrap()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let issued: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(issued["connection"]["revision"], 1);
+        assert_eq!(issued["connection"]["free_only"], true);
+        let listing = list(State(state), Query(ListOptions { calendar: false })).await;
+        let data: Value =
+            serde_json::from_slice(&to_bytes(listing.into_body(), 16_384).await.unwrap()).unwrap();
+        let budget = &data["budgets"]["complete-rule"];
+        assert_eq!(budget["policy"], full);
+        assert_eq!(budget["week"]["calls"], 0);
+        assert_eq!(budget["month"]["tokens"], 0);
+    }
+
+    #[tokio::test]
     async fn registered_grants_keep_admin_probe_and_application_credentials_separate() {
         let state = Arc::new(
             GatewayState::from_manifests(BTreeMap::new(), "aubridge")
@@ -823,6 +894,9 @@ mod tests {
                 name: "客户端".into(),
                 lifetime_days: None,
                 initial_daily_calls: None,
+                initial_daily_token_limit: Some(100),
+                initial_policy: None,
+                free_only: true,
                 allowed_models: None,
             }),
         );
@@ -830,6 +904,8 @@ mod tests {
         assert_eq!(response.headers()["cache-control"], "no-store");
         let bytes = to_bytes(response.into_body(), 2048).await.unwrap();
         let issued: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(issued["connection"]["free_only"], true);
+        assert_eq!(state.client_free_only(id, true), Some(true));
         let secret = issued["secret"].as_str().unwrap();
         let caller = state.inference_caller(Some(secret)).unwrap();
         assert_eq!(caller.client_id.as_deref(), Some(id));

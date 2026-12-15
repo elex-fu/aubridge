@@ -15,6 +15,7 @@ export async function verifyConnectionExpiry({start, record, shot}) {
   const create = async (name, days) => {
     await btn(page, "连接其他应用").click();
     await dialog.getByLabel("应用名称").fill(name);
+    await btn(dialog, "自定义保护").click();
     const lifetime = dialog.getByRole("combobox", {name:/^Key 有效期/});
     assert.equal(await lifetime.inputValue(), "");
     if (days) await lifetime.selectOption(String(days));
@@ -50,6 +51,7 @@ export async function verifyConnectionExpiry({start, record, shot}) {
   assert.equal(await btn(dialog, "复制访问凭据").count(), 0);
   assert.equal(await btn(dialog, "换发访问凭据").count(), 0);
   await btn(dialog, "重新连接并领取新凭据").click();
+  await btn(dialog, "自定义保护").click();
   assert.equal(await dialog.getByRole("combobox", {name:/^Key 有效期/}).inputValue(), "1");
   await close();
   const filter = page.getByLabel("显示范围");

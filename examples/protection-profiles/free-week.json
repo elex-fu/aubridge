@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "lifetime_days": 7,
+  "free_only": true,
+  "allowed_models": null,
+  "protocol": "auto",
+  "policy": {
+    "daily_calls": 10,
+    "daily_tokens": 5000,
+    "weekly_calls": 30,
+    "weekly_tokens": 20000,
+    "monthly_calls": null,
+    "monthly_tokens": null,
+    "monthly_usd_alert": null,
+    "stop_at_tokens": true
+  }
+}

@@ -85,6 +85,7 @@ export async function verifyQuotaCalendar({host, btn, shot, record}) {
   await btn(page, "返回应用连接").click();
   await btn(page, "刷新连接状态").click();
   const card = page.locator(".client-registry li").filter({has:page.getByText("零用量", {exact:true})});
+  await card.getByRole("button", {name:/用量明细/}).click();
   const day = card.getByRole("group", {name:"日限额周期",exact:true});
   await card.getByRole("group", {name:"今日",exact:true}).getByText(`${today} 次回执 · ${today} 次成功`).waitFor();
   await day.getByText(`已计入限额 ${charged} 次`).waitFor();

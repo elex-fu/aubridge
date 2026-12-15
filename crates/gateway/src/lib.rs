@@ -1300,6 +1300,7 @@ async fn model_group_delete_route(
 #[serde(rename_all = "snake_case")]
 enum PreviewAccess {
     Registered,
+    RegisteredFreeOnly,
 }
 
 #[derive(serde::Deserialize)]
@@ -1369,7 +1370,9 @@ fn routing_preview_route(
         (_, Some(_)) => {
             return error_response(StatusCode::NOT_FOUND, "active application not found")
         }
-        (Some(PreviewAccess::Registered), None) => route_plan::PlanPurpose::RegisteredPreview,
+        (Some(access), None) => route_plan::PlanPurpose::RegisteredPreview {
+            free_only: matches!(access, PreviewAccess::RegisteredFreeOnly),
+        },
         (None, None) => route_plan::PlanPurpose::ReadOnly,
     };
     let plan = route_plan::plan_for(
@@ -1473,6 +1476,22 @@ async fn registered_application_preview_accepts_auto_and_uses_registered_cost_po
     let allowed = read(preview(AUTO_MODEL)).await;
     assert!(allowed["cost_policy_issue"].is_null());
     assert_eq!(allowed["candidates"][0]["id"], manifest.id);
+    let uri =
+        format!("/admin/routing/preview?model={AUTO_MODEL}&client_access=registered_free_only")
+            .parse()
+            .unwrap();
+    let restricted = read(routing_preview_route(
+        &state,
+        &headers,
+        Query::try_from_uri(&uri),
+    ))
+    .await;
+    assert_eq!(restricted["candidates"], serde_json::json!([]));
+    assert_eq!(restricted["skipped"][0]["reason"], "cost-client-free-only");
+    assert_eq!(
+        read(preview(AUTO_MODEL)).await["candidates"][0]["id"],
+        manifest.id
+    );
 }
 
 #[derive(serde::Deserialize)]
@@ -1967,13 +1986,15 @@ async fn provider_add_route(
         Ok(()) => {
             // key 与源同一步保存;源已落库、key 失败时如实分开报。
             if let Some(k) = req.key.as_deref().filter(|k| !k.is_empty()) {
-                if let Err(e) = state.set_provider_key(&req.provider.id, k) {
+                if state.set_provider_key(&req.provider.id, k).is_err() {
                     return (
                         StatusCode::BAD_REQUEST,
                         sync_opencode_models(
                             &state,
                             serde_json::json!({
-                                "error": format!("源已添加,但 key 保存失败: {e}")
+                                "code": "provider-created-key-unsaved",
+                                "id": req.provider.id,
+                                "error": "来源已添加，但厂商 Key 未能保存。请在这个来源中重新填写。"
                             }),
                         ),
                     )

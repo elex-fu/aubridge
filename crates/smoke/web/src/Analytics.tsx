@@ -31,9 +31,9 @@ function reportMatches(report: AnalyticsReport, range: AnalyticsRange): boolean 
       Array.isArray(group) && group.length <= 21 && group.every(row => metricsPresent(row) && typeof row.other === "boolean" && (row.key === null || typeof row.key === "string"))) &&
     (report.comparison == null || metricsPresent(report.comparison.summary));
 }
-function useAnalytics(range: AnalyticsRange, compare: boolean) {
+function useAnalytics(range: AnalyticsRange, compare: boolean, recheck = false, entryKey?: number) {
   const query = analyticsQuery(range, compare);
-  const [loaded, setLoaded] = useState<{ query: string; report: AnalyticsReport } | null>(null);
+  const [loaded, setLoaded] = useState<{ query: string; report: AnalyticsReport; rechecked?: boolean } | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [retry, setRetry] = useState(0);
@@ -50,8 +50,24 @@ function useAnalytics(range: AnalyticsRange, compare: boolean) {
         if (!controller.signal.aborted) setError("本地统计读取未完成，不能当作空记录。若范围过大，请缩短日期；也可重新读取。");
       }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [query, retry]);
-  return { report: loaded?.query === query && !loading && !error ? loaded.report : null, loading, error, retry: () => setRetry(value => value + 1) };
+  }, [query, retry, entryKey]);
+  // A normal writer flush runs every five seconds. Refresh this snapshot once,
+  // without mutating the ledger, unmounting corrections, or polling indefinitely.
+  useEffect(() => {
+    if (!recheck || loaded?.query !== query || loaded.rechecked || !loaded.report.pending_settlement) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const report = await fetchJson<AnalyticsReport>('/admin/analytics?' + query, { signal: controller.signal, cache: "no-store" });
+        if (!reportMatches(report, range)) throw new Error("analytics-response-unconfirmed");
+        if (!controller.signal.aborted) setLoaded({query, report, rechecked:true});
+      } catch {
+        if (!controller.signal.aborted) setLoaded({...loaded, rechecked:true});
+      }
+    }, 5250);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [loaded, query, recheck]);
+  return { rechecked: loaded?.rechecked, report: loaded?.query === query && !loading && !error ? loaded.report : null, loading, error, retry: () => setRetry(value => value + 1) };
 }
 
 function ReadingState({ loading, error, retry }: { loading: boolean; error: string; retry: () => void }) {
@@ -116,6 +132,7 @@ export function AnalyticsOverview({ onOpenAnalytics }: { onOpenAnalytics: (range
     <div className="section-head"><div><h3>最近 7 个本地自然日</h3><p className="muted">{rangeLabel(range)} · 与顶部三项原统计范围分别呈现</p></div>
       <button className="ghost" onClick={() => onOpenAnalytics(observed.report?.window || range)}>查看该范围报告</button></div>
     <ReadingState {...observed} />
+    {observed.report?.pending_settlement && <p role="status">有新回执正在写入，下方仅含已保存的记录。</p>}
     {observed.report && <><p className="muted">{observed.report.window.in_progress ? "包含未结束的今日，结果仍在变化。" : "所选日期已结束。"}仅统计已保存的本地记录，不证明从安装起完整。</p><ReportCharts report={observed.report} /></>}
   </section>;
 }
@@ -211,8 +228,9 @@ export interface AnalyticsProps {
   initialRange?: AnalyticsRange;
   entryKey?: number;
   applicationsToday?: boolean;
+  active?: boolean;
 }
-export function Analytics({ onBack, backLabel = "返回请求记录", onOpenRequests, initialRange, entryKey, applicationsToday = false }: AnalyticsProps) {
+export function Analytics({ onBack, backLabel = "返回请求记录", onOpenRequests, initialRange, entryKey, applicationsToday = false, active = true }: AnalyticsProps) {
   const firstPreset = applicationsToday ? "today" : "7";
   const firstRange = useRef(initialRange || presetRange(firstPreset)).current;
   const [range, setRange] = useState<AnalyticsRange>(firstRange);
@@ -224,7 +242,7 @@ export function Analytics({ onBack, backLabel = "返回请求记录", onOpenRequ
   const [dailySaving, setDailySaving] = useState(false);
   const [dimension, setDimension] = useState<Dimension>("applications");
   const [selectedGroup, setSelectedGroup] = useState<number | null>(null);
-  const observed = useAnalytics(range, compare);
+  const observed = useAnalytics(range, compare, active && selectedGroup === null, entryKey);
   const query = analyticsQuery(range, compare);
   const reportRoot = useRef<HTMLDivElement>(null);
   const groupScroll = useRef(0);
@@ -283,6 +301,9 @@ export function Analytics({ onBack, backLabel = "返回请求记录", onOpenRequ
       ["today", "今日"], ["week", "本周"], ["month", "本月"], ["7", "最近 7 天"], ["30", "最近 30 天"], ["complete7", "上一个完整 7 日"],
     ] as const).map(([id, label]) => <button key={id} className="ghost" aria-pressed={preset === id} onClick={() => choose(id)}>{label}</button>)}</div>
     <ReadingState {...observed} />
+    {report?.pending_settlement && <p role="status" className="alert">{observed.rechecked ?
+      "部分回执仍未确认写入。当前只显示已保存的记录，请稍后重新读取。" :
+      "有新回执正在写入。当前只显示已保存的记录，约 5 秒后自动更新一次。"}</p>}
     {report && <Groups report={report} dimension={dimension} rangePending={rangePending} onChange={value => { setDimension(value); setSelectedGroup(null); }} onSelect={index => { groupScroll.current = reportRoot.current?.closest(".app-main")?.scrollTop || 0; setSelectedGroup(index); }} />}
     <form className="analytics-range-form" onSubmit={event => { event.preventDefault(); apply(); }}>
       <label className="field">开始日期（包含）<input type="date" value={draft.start} onChange={event => setDraft(value => ({ ...value, start: event.target.value }))} /></label>

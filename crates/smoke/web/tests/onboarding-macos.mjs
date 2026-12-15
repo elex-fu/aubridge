@@ -250,6 +250,7 @@ try {
   await button(card("本机应用 A"),"查看连接").click();
   await d.getByText("原应用连不上，怎么恢复？",{exact:true}).click();
   await d.getByText(/若端口已变化，只更新原应用中的地址/).waitFor();
+  await button(d,"用量保护").click();
   const budget=d.getByRole("region",{name:"此应用的用量保护"});
   await button(budget,"设置用量保护").click(); await budget.getByLabel("每日请求次数上限").fill("0");
   await budget.getByLabel("每月 token 提醒值").fill("100");await budget.getByLabel("达到 token 提醒值后暂停新请求").check();
@@ -265,11 +266,13 @@ try {
   assert.ok(deniedId && denial.message.includes(deniedId));
   assert.equal((await chat(b)).status,403,"B must reach its separate free-price policy");
   await button(card("本机应用 A"),"查看连接").or(button(card("本机应用 A"),"查看连接与最近回执")).click();
+  await button(d,"调用回执").click();
   const receipts=d.getByRole("region",{name:"应用调用回执"});
   const lookup=receipts.getByLabel("按请求 ID 查找"), title=receipts.getByRole("heading",{name:"本次调用",exact:true});
   await lookup.fill(deniedId);await button(receipts,"查找").click();await title.waitFor();
   await lookup.focus();await lookup.press("Enter");
   await until(()=>title.evaluate(node=>node===document.activeElement));
+  await button(d,"用量保护").click();
   await button(budget,"设置用量保护").click();await budget.getByLabel("每日请求次数上限").fill("");await button(budget,"保存用量保护").click();
   await budget.getByText(/本机已解除这项限制/).waitFor();
   await button(budget,"观察原应用的新回执").click();
@@ -295,6 +298,7 @@ try {
   await card("本机应用 A").getByText(/最近回执.*缺少新鲜的可信免费价格依据/).waitFor();
   await button(card("本机应用 A"), "查看连接与最近回执").click();
   await d.getByText(/这次请求已到达本机网关/).waitFor();
+  await button(d,"连接与 Key").click();
   await button(d, "单独停用此连接").click(); await button(d, "确认停用").click();
   await d.getByText("已停用", { exact: true }).waitFor(); await button(d, "关闭").click();
   assert.ok(!(await card("本机应用 B").innerText()).includes("本应用已达到请求次数上限"));

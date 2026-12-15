@@ -44,6 +44,12 @@ const presets: Record<string, PresetGuide> = {
 
 export function sourceName(id: string) { return presets[id]?.name ?? id; }
 
+export function matchesSource(row: ProviderSourceRow, term: string) {
+  const normalize = (value: string) => value.toLocaleLowerCase().replace(/[\s_-]+/g, "");
+  const query = normalize(term);
+  return [sourceName(row.id),row.id,...(row.models ?? [])].some(value => normalize(value).includes(query));
+}
+
 export function PresetHelp({ provider }: { provider: ProviderSourceRow }) {
   const preset = presets[provider.id];
   if (!preset) return <p>使用这个来源已有的账户或密钥。</p>;
@@ -62,7 +68,7 @@ export function SourcePicker({ rows, onPick, onCustom }: {
 }) {
   const [search, setSearch] = useState("");
   const term = search.trim().toLowerCase();
-  const options = rows.filter(p => p.source === "preset" && (sourceName(p.id) + " " + p.id).toLowerCase().includes(term));
+  const options = rows.filter(p => p.source === "preset" && matchesSource(p,term));
   const groups = [
     { label: "我有厂商 API Key", sources: options.filter(p => p.store_key && !p.source_health?.cost.subscription_eligible) },
     { label: "我有订阅专用 Key", sources: options.filter(p => p.store_key && p.source_health?.cost.subscription_eligible) },
@@ -70,7 +76,7 @@ export function SourcePicker({ rows, onPick, onCustom }: {
   ];
   return <div className="source-picker">
     <p>选择你已有账户或 Key 的厂商。内置来源已填好地址、协议和模型。</p>
-    <label className="field">查找厂商<input type="search" value={search} placeholder="例如 OpenRouter、智谱、魔搭" onChange={e => setSearch(e.target.value)} /></label>
+    <label className="field">查找厂商<input type="search" value={search} placeholder="搜索厂商或模型，例如智谱、GLM" onChange={e => setSearch(e.target.value)} /></label>
     {groups.filter(group => group.sources.length).map(group => <section key={group.label} aria-label={group.label}>
       <h4>{group.label}</h4>
       <div className="source-picker-options">{group.sources.map(p => <button key={p.id} onClick={() => onPick(p.id)}>{sourceName(p.id)}</button>)}</div>

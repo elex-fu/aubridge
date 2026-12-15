@@ -52,7 +52,7 @@ export function AppReceiptAnalytics({ report, rangePending }: { report: Analytic
       <th aria-sort={sort==="tokens"?"descending":"none"}><button className="ghost" aria-pressed={sort==="tokens"} onClick={()=>setSort("tokens")}>已报告 token 最多</button></th><th>明细</th></tr></thead>
       <tbody>{ordered.map(x=><tr key={x.id} className="app-usage-row" onClick={()=>{if(!window.getSelection()?.toString())openApp(x.id);}}><th>{x.name ?? "未命名应用"} <small><code>{x.id}</code></small>{showIds && <small>对账编号 {x.report_id ?? "不可用"}</small>}</th><td>{x.requests} 次 · {x.ok} 次成功</td>
         <td>{reportedTokens(x) ?? "未知"}<small>输入 {x.input ?? "未知"} / 输出 {x.output ?? "未知"}</small>{x.missing_tokens>0 && <small>{x.missing_tokens} 条缺少完整用量</small>}</td>
-        <td><button className="ghost" onClick={event=>{event.stopPropagation();openApp(x.id);}}>查看应用请求</button></td></tr>)}</tbody></table> : <p>{needle && rows.length ? "当前日期范围未找到匹配应用，可清除查找或更换日期。" : "所选时间内暂无已登记应用的回执。未登记的流量仍可按工具或来源查看。"}</p> :
+        <td><button className="ghost" onClick={event=>{event.stopPropagation();openApp(x.id);}}>查看应用请求</button></td></tr>)}</tbody></table> : <p>{needle && rows.length ? "当前日期范围未找到匹配应用，可清除查找或更换日期。" : report.pending_settlement ? "请等待回执保存后核对应用用量。" : "所选时间内暂无已登记应用的回执。未登记的流量仍可按工具或来源查看。"}</p> :
       <section aria-label="此应用的范围回执"><h4>{selected.name} · <code>{selected.id}</code></h4>
         <button className="ghost" onClick={()=>{setApp("");setDetail("");setLivePlan(null)}}>返回应用用量</button>
         {detail ? <><button className="ghost" onClick={()=>{setDetail("");setLivePlan(null)}}>返回本应用请求</button>

@@ -41,6 +41,7 @@ export interface ApplicationReceipts {
 }
 export interface AnalyticsReport {
   window: AnalyticsWindow;
+  pending_settlement?: boolean;
   summary: AnalyticsMetrics;
   days: AnalyticsDay[];
   applications: ApplicationReceipts[];

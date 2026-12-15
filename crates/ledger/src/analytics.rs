@@ -178,6 +178,9 @@ fn app_report_id(id: &str) -> String {
 #[derive(Debug, Serialize)]
 pub struct AnalyticsReport {
     pub window: AnalyticsWindow,
+    /// At least one completed decision or usage entry in this range is still queued.
+    /// Pending records are never added to persisted metrics or exposed individually.
+    pub pending_settlement: bool,
     pub summary: Metrics,
     pub days: Vec<Day>,
     pub groups: Groups,
@@ -488,6 +491,10 @@ impl Ledger {
         }
         transaction.commit()?;
         Ok(AnalyticsReport {
+            pending_settlement: context
+                .pending_timestamps
+                .iter()
+                .any(|at| (window.start_ts..window.end_ts).contains(at)),
             applications,
             window,
             summary,
@@ -849,6 +856,35 @@ mod tests {
             retention_since: 0,
             pending_timestamps: &[],
             active_inference: false,
+        }
+    }
+
+    #[test]
+    fn only_unsettled_records_in_the_selected_window_raise_the_hint() {
+        let db = Ledger::open_personal(":memory:").unwrap();
+        let start = "2024-05-01";
+        let end = "2024-05-02";
+        let bounds = db.analytics_window(start, end, NOW).unwrap();
+        for (at, pending) in [
+            (bounds.start_ts - 1, false),
+            (bounds.start_ts, true),
+            (bounds.end_ts - 1, true),
+            (bounds.end_ts, false),
+        ] {
+            let report = db
+                .analytics(
+                    start,
+                    end,
+                    false,
+                    AnalyticsContext {
+                        pending_timestamps: &[at],
+                        ..context()
+                    },
+                )
+                .unwrap();
+            assert_eq!(report.pending_settlement, pending);
+            assert_eq!(report.summary.requests.total, 0);
+            assert!(report.applications.is_empty());
         }
     }
 

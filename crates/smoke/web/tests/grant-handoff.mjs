@@ -26,9 +26,12 @@ export async function verifyGrantHandoff({start, record, shot}) {
   };
   const dialog = name => page.getByRole("dialog",{name,exact:true});
   const btn = (scope, name) => scope.getByRole("button",{name,exact:true});
-  const show = name => page.locator(".client-registry li").filter({
-    has:page.getByText(name,{exact:true}),
-  }).getByRole("button",{name:/^查看连接/}).click();
+  const show = async name => {
+    await page.locator(".client-registry li").filter({
+      has:page.getByText(name,{exact:true}),
+    }).getByRole("button",{name:/^查看连接/}).click();
+    await btn(dialog(name),"连接与 Key").click();
+  };
   const submit = async (scope, name, suffix) => {
     const waiting = page.waitForResponse(r => r.url().endsWith(suffix) && r.request().method() === "POST");
     await btn(scope, name).click();
@@ -83,6 +86,7 @@ export async function verifyGrantHandoff({start, record, shot}) {
   assert.equal(await auth(peer.secret),200);
   assert.equal((await budget(sourceId)).day.calls,1);
   await btn(dialog("填写 写作助手 的连接信息"),"我已填入应用").click();
+  await btn(editor,"连接与 Key").click();
   record("rotation_impact",{previewed_id:sourceId,protected_periods:3,retained_usage:1,unavailable_snapshot_disabled:true,
     cancel_original_http:200,stale_budget_http:409,original_after_replace_http:401,replacement_http:200,independent_peer_http:200});
 

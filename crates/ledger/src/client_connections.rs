@@ -29,6 +29,14 @@ impl ClientConnection {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileTarget {
+    pub id: String,
+    pub expected_revision: i64,
+    pub expected_budget_revision: u64,
+}
+
 pub struct CopyClientProtection<'a> {
     pub source_id: &'a str,
     pub source_revision: i64,
@@ -500,6 +508,66 @@ impl Ledger {
         Ok(connection)
     }
 
+    /// Apply only the reviewed fields. An error on any target rolls back all previous rows.
+    pub fn apply_client_profile(
+        &mut self,
+        targets: &[ProfileTarget],
+        policy: Option<&Policy>,
+        scope: Option<(bool, Option<&[String]>)>,
+    ) -> Result<Vec<ClientConnection>, ClientConnectionError> {
+        let mut ids = std::collections::BTreeSet::new();
+        if !(1..=100).contains(&targets.len())
+            || targets.iter().any(|t| !ids.insert(&t.id))
+            || (scope.is_none() && policy.is_none())
+            || policy.is_some_and(|p| !p.valid())
+            || scope.is_some_and(|(_, m)| !manifest::client_budget::valid_models(m))
+        {
+            return Err(ClientConnectionError::Conflict);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = transaction_time(&tx, None)?;
+        let mut changed = Vec::new();
+        for target in targets {
+            let id = &target.id;
+            let row = get_connection(&tx, id)?;
+            if row.kind != "generic"
+                || row.archived
+                || !row.active_at(now)
+                || row.revision != target.expected_revision
+            {
+                return Err(ClientConnectionError::Conflict);
+            }
+            let previous = reviewed_policy(&tx, id, target.expected_budget_revision)?;
+            let budget = policy.filter(|p| **p != previous);
+            let (free, models) = scope.unwrap_or((row.free_only, row.allowed_models.as_deref()));
+            if let Some(p) = budget {
+                let encoded =
+                    serde_json::to_string(p).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                tx.execute(
+                    "INSERT INTO client_budget_config(client,revision,policy) VALUES(?1,1,?2)
+                    ON CONFLICT(client) DO UPDATE SET revision=revision+1,policy=excluded.policy",
+                    params![id, encoded],
+                )?;
+            } else if row.free_only == free && row.allowed_models.as_deref() == models {
+                continue;
+            }
+            let encoded = models
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            tx.execute(
+                "UPDATE client_connections SET free_only=?2,allowed_models=?3,
+                    revision=revision+1 WHERE id=?1",
+                params![id, free, encoded],
+            )?;
+            changed.push(get_connection(&tx, id)?);
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// Pausing suspends admissions while keeping the verifier and its accounting identity.
     pub fn set_client_paused(
         &mut self,
@@ -860,6 +928,56 @@ mod protection_tests;
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn batch_requires_both_revisions_and_preserves_credentials() {
+        let mut db = Ledger::open_personal(":memory:").unwrap();
+        let mut targets = vec![];
+        for (i, id) in ["one", "two"].into_iter().enumerate() {
+            db.create_client(id, id, &format!("{i:064x}"), 1).unwrap();
+            targets.push(ProfileTarget {
+                id: id.into(),
+                expected_revision: 1,
+                expected_budget_revision: 0,
+            });
+        }
+        let p = Policy {
+            weekly_calls: Some(10),
+            ..Default::default()
+        };
+        let m = vec!["sonnet".to_owned()];
+        let scope = Some((true, Some(m.as_slice())));
+        targets[1].expected_budget_revision = 1;
+        assert!(db.apply_client_profile(&targets, Some(&p), scope).is_err());
+        assert!(db
+            .manual_client_policies()
+            .unwrap()
+            .iter()
+            .all(|(c, p)| c.revision == 1 && *p == Policy::default()));
+        targets[1].expected_budget_revision = 0;
+        let before = db.client_records().unwrap();
+        let after = db.apply_client_profile(&targets, Some(&p), scope).unwrap();
+        assert_eq!(after.len(), 2);
+        for (i, record) in db.client_records().unwrap().iter().enumerate() {
+            assert_eq!(record.secret_hash, before[i].secret_hash);
+            assert!(record.connection.free_only);
+            assert_eq!(record.connection.allowed_models.as_ref(), Some(&m));
+            targets[i].expected_revision = 2;
+            targets[i].expected_budget_revision = 1;
+        }
+        assert!(db
+            .apply_client_profile(&targets, Some(&p), None)
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .apply_client_profile(&targets, None, Some((false, None)))
+            .is_ok());
+        assert!(db
+            .manual_client_policies()
+            .unwrap()
+            .iter()
+            .all(|(c, policy)| !c.free_only && *policy == p));
+    }
 
     pub(super) fn with_database(f: impl FnOnce(&std::path::Path)) {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

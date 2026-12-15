@@ -64,7 +64,7 @@ export function ClientUsageSummary({ report, today, month }: {
     }) : <span>限额暂不可读取</span>}
   </div>;
 }
-export function budgetNotice(r:ClientBudgetReport){
+export function budgetNotice(r:ClientBudgetReport, threshold = 80){
   if(r.block) return fmtRouteReason(r.block.code);
   const checks = [[r.day.tokens,r.policy.daily_tokens,"日限额周期 token"],[r.week?.tokens,r.policy.weekly_tokens,"周限额周期 token"],[r.month.tokens,r.policy.monthly_tokens,"月限额周期 token"],
     [r.day.calls,r.policy.daily_calls,"日限额周期请求次数"],[r.week?.calls,r.policy.weekly_calls,"周限额周期请求次数"],[r.month.calls,r.policy.monthly_calls,"月限额周期请求次数"],
@@ -73,7 +73,7 @@ export function budgetNotice(r:ClientBudgetReport){
   for(const [value,limit,label] of checks) {
     if(limit == null || value == null) continue;
     if(value >= limit) return label + "已达到提醒值";
-    if(value >= limit * .8) approaching ??= label + "已达到提醒值的 80%";
+    if(value * 100 >= limit * threshold) approaching ??= label + "已达到提醒值的 " + threshold + "%";
   }
   return approaching;
 }

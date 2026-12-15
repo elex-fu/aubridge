@@ -5,6 +5,12 @@ use std::path::{Component, Path, PathBuf};
 const UNAVAILABLE: &str = "registered_cli_unavailable";
 
 impl GatewayState {
+    pub(crate) fn magpie_config_root(&self) -> Option<&Path> {
+        self.user_config_roots
+            .as_ref()
+            .map(|(_, xdg)| xdg.as_path())
+    }
+
     pub(crate) fn with_user_config_roots(mut self, home: PathBuf, xdg_config: PathBuf) -> Self {
         self.user_config_roots = Some((home, xdg_config));
         self

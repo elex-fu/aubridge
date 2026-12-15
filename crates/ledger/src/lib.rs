@@ -22,7 +22,7 @@ pub use client_auth_contract::{
 };
 pub use client_connections::{
     ClientConnection, ClientConnectionError, ClientConnectionRecord, CopyClientProtection,
-    PendingClientMigration,
+    PendingClientMigration, ProfileTarget,
 };
 mod quota;
 mod session;

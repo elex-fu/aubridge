@@ -113,7 +113,7 @@ export function ConnectionProtectionAction({mode, sourceId, endpoint, onUpdate, 
     } finally { pending.current=false; setSaving(false); }
   }
 
-  if (issued) return <IssuedCredentialDialog name={issued.connection.name} secret={issued.secret} endpoint={endpoint}
+  if (issued) return <IssuedCredentialDialog newConnectionId={issued.connection.id} name={issued.connection.name} secret={issued.secret} endpoint={endpoint}
     model={issued.connection.allowed_models?.[0] ?? "aubridge"} expiresAt={issued.connection.expires_at ?? null}
     onClose={onClose} onComplete={() => onInspect(issued.connection)} />;
   const title = copy ? "复用保护新建应用" : "换发影响";

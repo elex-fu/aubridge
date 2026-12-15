@@ -1,0 +1,33 @@
+.control-card, .control-stack { display: grid; gap: 9px; min-width: 0; }
+.control-card { padding: 14px 16px; background: var(--surface-soft); border: 1px solid var(--line); border-radius: 13px; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.control-card code { white-space: normal; overflow-wrap: anywhere; }
+.magpie-setup:not(:empty) { margin: 6px 0 12px; }
+.control-card .actions { margin: 0; }
+.control-card small, .control-list small { color: var(--muted); font-size: 12px; }
+.control-list { border: 1px solid var(--line); border-radius: 12px; background: var(--surface); overflow: hidden; }
+.control-list > * { padding: 11px 14px; display: flex; gap: 10px; align-items: center; font-size: 13px; }
+.control-list > * + * { border-top: 1px solid var(--line); }
+.control-list span { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.control-list small { display: block; margin-top: 3px; }
+.control-stack label { display: flex; align-items: center; gap: 7px; }
+.control-stack input[type=checkbox] { margin: 0; flex: none; }
+.control-stack select { max-width: 100%; min-width: 0; }
+.control-stack h3 { margin: 6px 0 0; }
+.control-note { color: var(--muted); font-size: 12px; line-height: 1.55; }
+.control-impact { display: grid; gap: 5px; }
+.control-change { display: grid; grid-template-columns: minmax(85px, 1fr) 3fr; gap: 8px; }
+.control-warning { color: var(--warning, #ad6114); }
+.watch-banner { display: flex; gap: 10px; align-items: center; justify-content: space-between; margin: 0 0 12px; padding: 5px 10px 5px 14px; border-radius: 11px; background: var(--accent-soft); font-size: 13px; }
+.watch-banner span { min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.watch-banner button { flex: none; color: var(--accent); }
+.diagnosis-line, .connection-diagnosis { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 10px; margin: 9px 0; }
+.diagnosis-line { background: var(--accent-soft); border-radius: 10px; font-size: 13px; padding: 10px 12px; }
+.diagnosis-line strong { color: var(--accent); }
+.connection-diagnosis .control-card { flex-basis: 100%; }
+.connection-filters .watch-trigger { margin-left: auto; display: inline-flex; gap: 5px; align-items: center; }
+.connection-filters .watch-trigger span { display: inline-grid; place-items: center; min-width: 17px; height: 17px; padding-inline: 4px; border-radius: 9px; background: var(--primary); color: white; font-size: 11px; font-weight: 600; }
+.connection-filters .watch-trigger ~ details { margin-left: 6px; }
+.connection-filters .watch-trigger ~ details[open] { margin-left: 0; }
+.magpie-setup > small { margin: 0 12px 0 0; }
+.magpie-setup:has(> small) { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px; }
+.magpie-setup > p { flex-basis: 100%; }

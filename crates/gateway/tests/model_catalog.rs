@@ -17,6 +17,71 @@ async fn serve(app: Router) -> (String, tokio::task::JoinHandle<()>) {
 }
 
 #[tokio::test]
+async fn provider_creation_reports_key_failure_without_repeating_creation_or_leaking_the_error() {
+    struct FailFirst(std::sync::atomic::AtomicBool, credentials::MemoryStore);
+    impl credentials::KeyStore for FailFirst {
+        fn get(&self, id: &str) -> credentials::KeyRead {
+            self.1.get(id)
+        }
+        fn set(&self, id: &str, value: &str) -> Result<(), String> {
+            if self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err(format!("private-keychain-error-{value}"));
+            }
+            self.1.set(id, value)
+        }
+        fn delete(&self, id: &str) -> Result<(), String> {
+            self.1.delete(id)
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("aubridge-partial-save-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = GatewayState::from_manifests(BTreeMap::new(), "aubridge")
+        .with_settings(dir.join("config.json"), dir.join("stash"))
+        .with_key_store(Arc::new(FailFirst(true.into(), Default::default())));
+    let (base, task) = serve(gateway::app(Arc::new(state))).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = |path: &str, data: Value| {
+        client
+            .post(format!("{base}/admin/{path}"))
+            .bearer_auth("aubridge-admin")
+            .json(&data)
+            .send()
+    };
+    let denied = post(
+        "providers",
+        json!({"id":"partial-source","base":"http://127.0.0.1:1/v1",
+        "models":["example"],"protocol":"chat","key":"synthetic-key"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(denied.status(), 400);
+    let body: Value = denied.json().await.unwrap();
+    assert_eq!(body["code"], "provider-created-key-unsaved");
+    assert_eq!(body["id"], "partial-source");
+    assert!(!body.to_string().contains("synthetic-key"));
+    assert!(!body.to_string().contains("private-keychain-error"));
+    let retry = post("keys", json!({"id":"partial-source","key":"retry-key"}))
+        .await
+        .unwrap();
+    assert!(retry.status().is_success());
+    let list: Value = client
+        .get(format!("{base}/admin/providers?sample=0"))
+        .bearer_auth("aubridge-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sources = list["providers"].as_array().unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0]["key_source"], "saved");
+    assert!(!list.to_string().contains("retry-key"));
+    task.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn saved_model_catalog_uses_latest_credentials_without_mutating_routing() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (upstream, upstream_task) = serve(Router::new().route("/saved/v1/models", get({

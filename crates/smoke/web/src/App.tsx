@@ -1,3 +1,4 @@
+import { WatchBanner, WatchContext, useWatchState } from "./UsageWatch";
 import { useRef, useState } from "react";
 import appIcon from "../../icons/app-icon.svg";
 import { Agents } from "./Agents";
@@ -10,9 +11,9 @@ import { Settings } from "./Settings";
 import type { AgentPrerequisite } from "./agent-flow";
 import type { AnalyticsRange } from "./analytics-types";
 import type { SourceDestination } from "./SourceAttention";
+import { SymbolIcon } from "./Symbol";
 
-// Keep navigation shared by Agent actions and the six existing pages.
-export type AppTab = "agents" | "providers" | "models" | "proxy" | "plugins" | "settings";
+export type AppTab = "agents" | "tools" | "providers" | "models" | "proxy" | "plugins" | "settings";
 
 const TABS: { key: AppTab; label: string }[] = [
   { key: "agents", label: "应用" },
@@ -24,8 +25,10 @@ const TABS: { key: AppTab; label: string }[] = [
 ];
 
 export function App() {
+  const watch = useWatchState();
   const [tab, setTab] = useState<AppTab>("agents");
   const [err, setErr] = useState("");
+  const originTab = useRef<"agents" | "tools">("agents");
   const main = useRef<HTMLElement>(null);
   const originScroll = useRef(0);
   const reportFocus = useRef<HTMLElement | null>(null);
@@ -42,7 +45,7 @@ export function App() {
     if (!returnIntent || navigationBusy) return;
     const returningToReport = returnIntent.kind === "analytics";
     const focus = returningToReport ? reportFocus.current : sourceFocus.current;
-    setTab("agents"); setReturnIntent(null); setRefreshRevision(current => current + 1);
+    setTab(originTab.current); setReturnIntent(null); setRefreshRevision(current => current + 1);
     window.requestAnimationFrame(() => {
       if (main.current) main.current.scrollTop = originScroll.current;
       if (focus?.isConnected) focus.focus({ preventScroll: true });
@@ -50,31 +53,36 @@ export function App() {
   };
   const navigate = (next: AppTab) => {
     if (navigationBusy || next === tab) return;
-    if (next === "agents" && returnIntent) { resumeOrigin(); return; }
+    if (next === originTab.current && returnIntent) { resumeOrigin(); return; }
     setReturnIntent(null); setHistoryEntry(null); setTab(next);
     window.requestAnimationFrame(() => { if (main.current) main.current.scrollTop = 0; });
   };
   const prepareSources = (agent?: AgentPrerequisite, startAdding = false, target?: SourceDestination) => {
+    originTab.current = tab === "tools" ? "tools" : "agents";
     originScroll.current = main.current?.scrollTop || 0;
     sourceFocus.current = target && document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setReturnIntent({ kind: "source", agent, startAdding, target }); setTab("providers");
     window.requestAnimationFrame(() => { if (main.current) main.current.scrollTop = 0; });
   };
   const inspectRange = (range: AnalyticsRange) => {
+    originTab.current = tab === "tools" ? "tools" : "agents";
     originScroll.current = main.current?.scrollTop || 0;
     reportFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setReturnIntent({ kind: "analytics" }); setHistoryEntry({ range, sequence: ++sequence.current }); setTab("proxy");
     window.requestAnimationFrame(() => { if (main.current) main.current.scrollTop = 0; });
   };
+  const selectedTab = tab === "tools" ? "agents" : tab;
+  const workspaceActive = selectedTab === "agents";
   return (
+    <WatchContext.Provider value={watch}>
     <DialogErrorContext.Provider value={{ message: err, clear: () => setErr("") }}>
       <div className="app-shell">
         <header className="app-header">
           <h1 className="brand"><img src={appIcon} alt="" width="24" height="24" />aubridge</h1>
           <nav className="app-nav" aria-label="主导航">
             {TABS.map(t => (
-              <button key={t.key} className={tab === t.key ? "on" : ""} aria-current={tab === t.key ? "page" : undefined} disabled={navigationBusy && t.key !== tab} onClick={() => navigate(t.key)}>
-                {t.label}
+              <button key={t.key} data-page={t.key} className={selectedTab === t.key ? "on" : ""} aria-current={selectedTab === t.key ? "page" : undefined} disabled={navigationBusy && t.key !== tab} onClick={() => navigate(t.key)}>
+                <SymbolIcon name={t.key} /><span>{t.label}</span>
               </button>
             ))}
           </nav>
@@ -85,9 +93,10 @@ export function App() {
             <button className="ghost" aria-label="关闭错误提示" onClick={() => setErr("")}>关闭</button>
           </div>
         )}
-        <main ref={main} className={`app-main ${tab}-view`} aria-label={TABS.find(item => item.key === tab)?.label}>
-          {(tab === "agents" || returnIntent !== null) && <div className="task-workspace-pane" hidden={tab !== "agents"}><Agents setErr={setErr} go={navigate}
-            active={tab === "agents"} refreshRevision={refreshRevision} onPrerequisites={prepareSources} onOpenRequests={inspectRange}
+        <main ref={main} className={`app-main ${tab}-view`} aria-label={tab === "tools" ? "命令行工具" : TABS.find(item => item.key === tab)?.label}>
+          <WatchBanner onHome={tab === "agents"} go={()=>navigate("agents")} disabled={navigationBusy}/>
+          {(workspaceActive || returnIntent !== null) && <div className="task-workspace-pane" hidden={!workspaceActive}><Agents key={workspaceActive ? tab : originTab.current} toolsOnly={(workspaceActive ? tab : originTab.current) === "tools"} setErr={setErr} go={navigate}
+            active={workspaceActive} refreshRevision={refreshRevision} onPrerequisites={prepareSources} onOpenRequests={inspectRange}
             onOpenSource={target => prepareSources(undefined, false, target)} /></div>}
           {tab === "providers" && <Providers setErr={setErr} onBusyChange={setSourceBusy} startAdding={returnIntent?.kind === "source" && returnIntent.startAdding}
             target={returnIntent?.kind === "source" ? returnIntent.target : undefined} onReturn={returnIntent?.kind === "source" ? resumeOrigin : undefined}
@@ -99,5 +108,6 @@ export function App() {
         </main>
       </div>
     </DialogErrorContext.Provider>
+    </WatchContext.Provider>
   );
 }

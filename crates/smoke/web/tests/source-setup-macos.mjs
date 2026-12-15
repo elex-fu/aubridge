@@ -9,7 +9,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
-import { runDraftSource } from "./source-draft.mjs";
+import { runDraftSource, verifySourceRepair } from "./source-draft.mjs";
 import { runSourceReadiness } from "./source-readiness.mjs";
 
 assert.equal(process.platform, "darwin");
@@ -227,6 +227,8 @@ try {
   report.source_readiness = await runSourceReadiness({page, home, session, received, shot, setStage: name => { stage = name; }, setFixture: (secret, denied = false) => { chatKey = secret; denyAccess = denied; }});
   stage = "create source from just its address and credential";
   report.draft_source = await runDraftSource({page, base, session, provider, catalogReads, received, shot, slowReadStarted, finishSlowRead});
+  stage = "recover source creation and filter saved sources";
+  report.source_repair = await verifySourceRepair({page,base,provider,received,shot});
   report.passed = true; record(); console.log("PASS · first vendor key, private keychain and 3 custom protocol source checks");
 } catch (error) {
   report.failed_stage = stage; record(); process.exitCode = 1;

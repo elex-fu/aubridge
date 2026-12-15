@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CostIntent, CostSettings, HealthProvider, fetchJson, postJson } from "./api";
 
-export function CostIntentPanel({ providers, onSaved, onBusyChange }: { providers: HealthProvider[]; onSaved: () => void; onBusyChange?: (busy: boolean) => void }) {
+export function CostIntentPanel({ providers, onSaved, onBusyChange, editing = false }: { editing?: boolean; providers: HealthProvider[]; onSaved: () => void; onBusyChange?: (busy: boolean) => void }) {
+  const [open,setOpen] = useState(false);
   const [settings, setSettings] = useState<CostSettings | null>(null);
   const [error, setError] = useState(false);
   const [revision, setRevision] = useState(0);
@@ -15,10 +16,19 @@ export function CostIntentPanel({ providers, onSaved, onBusyChange }: { provider
     return () => { active = false; };
   }, [revision]);
   const key = JSON.stringify([settings?.cost_intent, settings?.subscription_authorizations, settings?.cost_policy_issue, providers.map(provider => [provider.id, provider.source_health?.cost.connection_identity])]);
-  return <section className="panel" aria-labelledby="cost-intent-title">
-    <div className="panel-heading"><h3 id="cost-intent-title">费用范围</h3><button className="ghost" disabled={editorBusy} onClick={() => setRevision(value => value + 1)}>重新读取费用选择</button></div>
+  const expanded = editing || open || !settings?.cost_intent || settings.cost_policy_issue || error;
+  return <section className="panel source-cost" aria-labelledby="cost-intent-title">
+    <div className="panel-heading"><h3 id="cost-intent-title">费用范围</h3>
+      {!expanded && <span>{settings?.cost_intent === "confirmed_free_only" ? "只用确认免费" :
+        "免费优先 · 已授权 " + (settings?.subscription_authorizations?.length ?? 0) + " 个订阅来源"}</span>}
+      <div className="actions">
+        {expanded && <button className="ghost" disabled={editorBusy} onClick={() => setRevision(value => value + 1)}>重新读取费用选择</button>}
+        {!editing && !!settings?.cost_intent && !settings.cost_policy_issue && !error &&
+          <button className="ghost" disabled={editorBusy} aria-expanded={open} onClick={()=>setOpen(!open)}>{open ? "取消修改" : "更改全局费用范围"}</button>}
+      </div>
+    </div>
     {error ? <p role="alert">费用选择暂不可读取，请重新读取后继续。</p> : !settings ? <p role="status">正在读取费用选择…</p> :
-      <CostIntentEditor key={key} onBusyChange={reportBusy} settings={settings} providers={providers} onSaved={() => { setRevision(value => value + 1); onSaved(); }} />}
+      expanded && <CostIntentEditor key={key} onBusyChange={reportBusy} settings={settings} providers={providers} onSaved={() => { setOpen(false); setRevision(value => value + 1); onSaved(); }} />}
   </section>;
 }
 

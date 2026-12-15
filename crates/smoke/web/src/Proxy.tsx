@@ -496,7 +496,7 @@ export function Proxy({
           </div>
         </form>
 </TaskView></div>}
-      {visited.analytics && <div className="task-workspace-pane" hidden={task !== "analytics"}><Analytics onBack={back} onOpenRequests={openRangeRequests} /></div>}
+      {visited.analytics && <div className="task-workspace-pane" hidden={task !== "analytics"}><Analytics active={task === "analytics"} onBack={back} onOpenRequests={openRangeRequests} /></div>}
       {visited.test && data && <div className="task-workspace-pane" hidden={task !== "test"}><TaskView title="测试模型" onBack={back} busy={testRunning}><ProxyModelTest onBusyChange={setTestRunning} serving={data.serving} onCheckSources={() => go("providers")} /></TaskView></div>}
       {visited.access && data && <div className="task-workspace-pane" hidden={task !== "access"}><TaskView title="网关管理凭据" onBack={back}>          <div className="gateway-access">
             <div className="panel-body access-grid">

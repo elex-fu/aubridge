@@ -9,6 +9,7 @@ import {
   ProviderCheck,
   ProviderModelCatalog,
   ProviderSourceRow,
+  ProviderKeyNotSaved,
   OpenCodeSyncReceipt,
   ProvidersPage,
   QuotaHistoryItem,
@@ -29,7 +30,7 @@ import { ModelDirectory, ModelFactsText } from "./ModelDirectory";
 import { CostIntentPanel } from "./CostIntent";
 import { SourceHealthFacts } from "./SourceHealthFacts";
 import { SourceModelAdmission } from "./SourceModelAdmission";
-import { PresetHelp, SourcePicker, sourceName } from "./SourcePicker";
+import { matchesSource, PresetHelp, SourcePicker, sourceName } from "./SourcePicker";
 import { OpenRouterFreeEvidence, OpenRouterKeyFacts } from "./OpenRouterFacts";
 import type { SourceDestination } from "./SourceAttention";
 
@@ -367,7 +368,8 @@ function suggestedSourceId(raw: string, existing: string[]) {
   return candidate;
 }
 
-function AddForm({ existing, onDone, onFailed, setErr, onBusyChange }: { existing: string[]; onDone: (id: string) => void; onFailed: () => void; setErr: (s: string) => void; onBusyChange: (busy:boolean)=>void }) {
+function AddForm({ existing, onDone, setErr, onBusyChange }: { existing: string[]; onDone: (id: string, warning?: string) => void; setErr: (s: string) => void; onBusyChange: (busy:boolean)=>void }) {
+  const [unconfirmed, setUnconfirmed] = useState<{id:string; base:string} | null>(null);
   const [manualId, setManualId] = useState<string | null>(null);
   const [kind, setKind] = useState<AddProviderInput["kind"] | "">("");
   const [base, setBase] = useState("");
@@ -377,6 +379,24 @@ function AddForm({ existing, onDone, onFailed, setErr, onBusyChange }: { existin
   const [saving, setSaving] = useState(false);
   const { error: addressError, endpoint, catalogBase } = inspectAddress(base);
   const suggested = suggestedSourceId(base, existing);
+  const reconcile = async (draft: { id:string; base:string }) => {
+    setSaving(true);
+    try {
+      const list = await fetchJson<ProvidersPage>("/admin/providers?sample=0", {cache:"no-store",signal:AbortSignal.timeout(8000)});
+      if (!Array.isArray(list.providers)) throw new Error();
+      const found = list.providers.find(row => row.id===draft.id);
+      if (found) {
+        const same = found.source==="custom" && found.base.replace(/\/+$/, "")===draft.base.replace(/\/+$/, "");
+        onDone(draft.id, same ? "发现相同 ID 与地址的来源。请核对当前凭据状态，未自动重发 Key。" :
+          "这个 ID 当前对应另一份配置。请核对地址，不要将 Key 填入其他来源。");
+        return;
+      }
+      setUnconfirmed(null);
+      setErr("当前列表没有这个来源。请核对地址、类别和模型，重新填写所需的 Key 后再保存。");
+    } catch {
+      setUnconfirmed(draft);
+    } finally { setSaving(false); }
+  };
   const id = manualId ?? suggested;
   const idError = id && !/^[a-z0-9-]+$/.test(id) ? "源 ID 只能使用小写英文字母、数字和短横线。" :
     id && existing.includes(id) ? "这个源 ID 已被使用，请更换或使用建议名称。" : "";
@@ -387,7 +407,7 @@ function AddForm({ existing, onDone, onFailed, setErr, onBusyChange }: { existin
 
   useEffect(()=>{onBusyChange(saving);},[saving,onBusyChange]);
   const save = async () => {
-    if (!kind || !id || idError || !models.trim() || !base.trim() || saving || endpoint || catalogBase || addressError || (appCredential && !confirmedKey)) return;
+    if (unconfirmed || !kind || !id || idError || !models.trim() || !base.trim() || saving || endpoint || catalogBase || addressError || (appCredential && !confirmedKey)) return;
     const body: AddProviderInput = {
       id,
       kind,
@@ -399,17 +419,25 @@ function AddForm({ existing, onDone, onFailed, setErr, onBusyChange }: { existin
     if (key.trim()) body.key = vendorKeyValue(key);
     setSaving(true);
     try {
-      const receipt = await postJson<OpenCodeSyncReceipt>("/admin/providers", body);
+      const receipt = await postJson<OpenCodeSyncReceipt & {id:string; created:boolean}>("/admin/providers", body, AbortSignal.timeout(20000));
+      if (receipt?.id !== id || !receipt.created) throw new Error();
       reportOpenCodeSync(receipt, setErr);
       setKey("");
       onDone(id);
     } catch (e) {
-      setErr(`添加 Provider 失败:${e}`);
-      onFailed();
-      setSaving(false);
+      setKey(""); invalidateCatalog(); setManualId(id);
+      if (e instanceof ProviderKeyNotSaved && e.providerId===id) {
+        onDone(id, e.message);
+        return;
+      }
+      await reconcile({id,base:body.base});
     }
   };
 
+  if (unconfirmed) return <div className="alert" role="alert">
+    无法确认 {unconfirmed.id} 是否已保存。已清空 Key，请先核对本机列表。
+    <button disabled={saving} onClick={()=>void reconcile(unconfirmed)}>重新核对来源</button>
+  </div>;
   return (
     <form className="add-form custom-source-form" aria-label="添加模型源" onSubmit={e => { e.preventDefault(); void save(); }}>
       <div className="field-grid">
@@ -780,6 +808,9 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
 
   const providerRevision = useRef(0);
   const newlyAdded = useRef<string | null>(null);
+  const [savedWarning, setSavedWarning] = useState<{id:string; message:string} | null>(null);
+  const [search,setSearch] = useState("");
+  const [filter,setFilter] = useState<"all"|"mine"|"attention">("all");
   const loadProviders = (keyOnly = false) => {
     const revision = ++providerRevision.current;
     return fetchJson<ProvidersPage>(keyOnly ? "/admin/providers?sample=openrouter" : onReturn ? "/admin/providers?sample=0" : "/admin/providers").then(value => {
@@ -849,6 +880,18 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
   if (!data) return <>{returnControl}<p className="status-loading" role="status">{loadFailed ? "模型源暂不可读取。" : "正在读取模型源…"}{loadFailed && <button className="ghost" onClick={load}>重试</button>}</p></>;
 
   const rows = data.providers || [];
+  const configured = (p: ProviderSourceRow) => p.source === "custom" || p.ready || p.key_set || p.key_source === "keychain_unavailable" ||
+    p.source_health?.credential.present || p.source_health?.credential.required === false;
+  const needsAttention = (p: ProviderSourceRow) => {
+    const check = checks[p.id];
+    const selected = p.models?.find(model=>model===checkModels[p.id]) ?? p.models?.[0];
+    const failed = check && check !== "checking" && check.model === selected && check.status !== "ok";
+    return configured(p) && (failed || p.paused || p.routing_disabled || p.quota?.issue ||
+      p.key_source === "keychain_unavailable" || !(p.source_health?.credential.usable ?? p.ready));
+  };
+  const visibleRows = rows.filter(p => matchesSource(p, search) &&
+    (filter === "mine" ? configured(p) : filter === "attention" ? needsAttention(p) : true))
+    .sort((a,b)=> Number(!!configured(b))-Number(!!configured(a)));
   const preset = rows.find(p => p.source === "preset" && p.id === addChoice);
   const directory = data.openrouter_catalog;
   const detected = (agents?.agents || []).filter(a => supportsWiring(a.id) && a.detected);
@@ -948,7 +991,7 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
       {!costFrom && <div className="page-heading">
         <div>
           <h2 className="page-title">模型源</h2>
-          <p className="page-description">明确费用范围后，按来源事实管理模型与凭据</p>
+          <p className="page-description">管理账号和厂商 Key，核对可用模型。</p>
         </div>
         <span className="actions">
           <button className="ghost" onClick={() => setCcImporting(true)}>从 cc-switch 导入</button>
@@ -957,9 +1000,18 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
           </button>
         </span>
       </div>}
-      <CostIntentPanel providers={rows} onSaved={() => { load(); returnFromCost(); }} onBusyChange={setCostBusy} />
+      <CostIntentPanel editing={!!costFrom} providers={rows} onSaved={() => { load(); returnFromCost(); }} onBusyChange={setCostBusy} />
+      {!costFrom && <div className="source-tools">
+        <input type="search" value={search} onChange={e=>setSearch(e.target.value)} aria-label="搜索模型源" placeholder="搜索厂商、源 ID 或模型"/>
+        <div className="source-filters" role="group" aria-label="来源筛选">
+          {([["all","全部"],["mine","已配置"],["attention","需检查"]] as const).map(([id,label])=>
+            <button key={id} className="ghost" aria-pressed={filter===id} onClick={()=>setFilter(id)}>{label}</button>)}
+        </div>
+      </div>}
       {!costFrom && <div className="data-list" aria-label="模型源列表">
-        {rows.map(p => {
+        {rows.length>0 && !visibleRows.length && <div className="empty-state">没有符合条件的来源。
+          <button className="ghost" onClick={()=>{setSearch("");setFilter("all");}}>显示全部来源</button></div>}
+        {visibleRows.map(p => {
           const result = checks[p.id];
           const models = p.models ?? [];
           const checkModel = models.find(model => model === checkModels[p.id]) ?? models[0];
@@ -968,7 +1020,8 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
               <div className="provider-summary">
                 <span className="row-main">
                   <span className="row-title">
-                    <strong>{p.id}</strong>
+                    <strong>{sourceName(p.id)}</strong>
+                    {sourceName(p.id)!==p.id && <span className="muted">{p.id}</span>}
                     <span className={`badge ${p.source_health?.cost.subscription_eligible ? "subscription" : "off"}`}>{
                       p.source_health?.cost.subscription_eligible ? "个人订阅通道" :
                       p.source_health?.cost.basis === "confirmed_free" ? "有已确认的免费模型" :
@@ -1030,10 +1083,9 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
         backLabel={addChoice ? "返回厂商列表" : "返回模型源"}
         onBack={() => { if (addChoice) setAddChoice(null); else { setAdding(false); window.requestAnimationFrame(() => addTrigger.current?.focus()); } }}>
         {addChoice === "custom" ? <AddForm existing={rows.map(row => row.id)} onBusyChange={setAddBusy}
-          onDone={id => { newlyAdded.current = id; load(); }}
-          onFailed={() => {
-            // 读取失败时保留原新增错误。
-            void loadProviders().catch(() => {});
+          onDone={(id,warning) => {
+            setSearch(""); setFilter("all"); setSavedWarning(warning ? {id,message:warning} : null);
+            newlyAdded.current = id; load();
           }}
           setErr={setErr}
         /> : preset ? <section className="preset-connect">
@@ -1070,6 +1122,10 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
           </nav>
           <div className="task-workspace-pane" hidden={purpose!=="manage"}>
               <div className="detail-panel provider-sections">
+                {savedWarning?.id===p.id && <div role="alert" className="alert save-warning">
+                  <span>{savedWarning.message} <code>{p.base}</code></span>
+                  <button onClick={()=>document.getElementById(taskKeyId)?.focus()}>核对这个来源的凭据</button>
+                </div>}
                 <SourceModelAdmission provider={p} onCost={() => {
                   setCostFrom(p.id); setActiveProvider(null);
                   requestAnimationFrame(() => costReturn.current?.focus());
@@ -1080,7 +1136,7 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
                 <section>
                   <h3 className="section-label">凭据</h3>
                   {p.store_key ? <KeyForm p={p} inputId={taskKeyId} onBusyChange={keyActivity}
-                    onSaved={() => { if (denied?.model) setRepair({ id: p.id, model: denied.model, identity }); }}
+                    onSaved={() => { setSavedWarning(null); if (denied?.model) setRepair({ id: p.id, model: denied.model, identity }); }}
                     onDone={() => { invalidateCheck(p.id); load(); }} setErr={setErr} />
                     : <p className="muted">{p.id === "claude-cli" && p.paused ? "来源未启用，启用后读取本机官方 CLI 登录；真实验收待完成。" : p.ready ? "登录凭据已就绪。" : "登录凭据尚未就绪。"}</p>}
                   {p.id === "chatgpt" && <p className="muted">

@@ -1,0 +1,49 @@
+/* The quick path fits the minimum desktop window. Keep long identifiers readable. */
+.client-editor .modal-body { align-content: start; }
+.client-editor .modal-body [hidden] { display: none !important; }
+.connection-sources { display: grid; gap: 14px; min-width: 0; }
+.new-connection .connection-sources { gap: 10px; }
+.new-connection .client-preview { margin: 0; padding: 0; border: 0; }
+.new-connection .client-section + .client-section { padding-top: 10px; }
+.profile-name, .profile-bar, .profile-sources, .profile-route, .profile-usd {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0;
+}
+.profile-name label, .profile-bar strong { font-weight: 550; width: 5em; }
+.profile-name input { flex: 1 1 160px; min-height: 34px; }
+.profile-name .ghost { color: var(--ink); background: var(--surface-soft); padding-inline: 12px; }
+.client-editor fieldset.profile { margin: 18px 0 0; }
+.profile-presets { display: flex; align-items: center; background: var(--surface-soft); padding: 2px; border-radius: 9px; }
+.profile-presets button.ghost { padding-inline: 15px; font-size: 13px; color: var(--ink); }
+.profile-presets button.ghost[aria-pressed=true] { color: var(--accent); background: var(--surface); box-shadow: 0 1px 3px rgb(0 0 0 / 14%); }
+.profile-bar .profile-toggle { margin-left: auto; font-size: 13px; }
+.profile-bar select { max-width: 175px; }
+.profile-review { margin: 8px 0 0 calc(5em + 8px); color: var(--muted); overflow-wrap: anywhere; line-height: 1.65; }
+.profile-review .ghost { min-height: 0; padding-block: 0; }
+.profile-sources { padding-top: 10px; border-top: 1px solid var(--line); gap: 6px; }
+.profile-sources span { margin-right: auto; }
+.profile-route { background: var(--success-soft); padding: 10px 12px; border-radius: 10px; justify-content: space-between; }
+.profile-route > div { flex: 1 1 250px; min-width: 0; }
+.profile-route strong { display: block; color: var(--success); }
+.profile-route span, .profile-usd small { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.profile-advanced { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 14px; }
+.profile-grid { display: grid; align-items: center; grid-template-columns: 4em 1fr 1fr; gap: 8px 16px; margin-block: 12px 6px; }
+.profile-grid input, .profile-import textarea { width: 100%; }
+.profile-usd { margin: 12px 0; }
+.profile-usd input { width: 120px; }
+.profile [aria-invalid=true] { border-color: var(--danger); }
+.profile [role=alert] { color: var(--danger); }
+.profile-advanced .check { align-items: center; gap: 6px; }
+.profile-advanced .connection-jumps { margin: 0 0 16px; }
+.profile-library, .profile-replace { overflow-wrap: anywhere; }
+.profile-replace { margin-block: 10px; padding: 10px 12px; border-radius: 9px; background: var(--surface-soft); }
+.profile-library h3 { margin: 0; font-size: 14px; }
+.profile-library .actions { flex-wrap: wrap; margin-top: 8px; }
+.profile-library button { overflow-wrap: anywhere; }
+.profile-import { overflow-wrap: anywhere; }
+.profile-import aside { padding: 10px 14px; margin-top: 10px; border-radius: 10px; background: var(--surface-soft); }
+.profile-import aside p { margin: 0 0 10px; }
+.profile-import textarea { display: block; margin-block: 6px; font: 12px/1.5 ui-monospace, monospace; }
+@media (max-width: 650px) {
+  .profile-review { margin-left: 0; }
+  .profile-grid { grid-template-columns: 3em repeat(2,minmax(0,1fr)); gap: 8px; }
+}

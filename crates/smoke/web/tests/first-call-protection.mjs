@@ -9,6 +9,7 @@ export async function verifyFirstCallProtection({ start, chat, btn, until, recor
   await btn(page,"连接其他应用").click();
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("应用名称").fill("试用应用");
+  await btn(dialog,"自定义保护").click();
   const cap = dialog.getByLabel("签发时的每日请求次数上限");
   for (const bad of ["-1", "1.2", "1000000000001"]) {
     await cap.fill(bad);
@@ -63,6 +64,7 @@ export async function verifyFirstCallProtection({ start, chat, btn, until, recor
   await btn(dialog,"关闭").click();
   await btn(page,"连接其他应用").click();
   await dialog.getByLabel("应用名称").fill("只配置暂不发消息");
+  await btn(dialog,"自定义保护").click();
   await dialog.getByLabel("签发时的每日请求次数上限").fill("0");
   const zeroCreated = page.waitForResponse(r => r.url().endsWith("/admin/client-connections") && r.request().method()==="POST");
   await btn(dialog,"创建应用访问凭据").click();

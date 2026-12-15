@@ -20,7 +20,9 @@ export async function verifyInitialScopeAndPause({start, record, shot}) {
   await host.open();
   await button(page,"连接其他应用").click();
   await dialog.getByLabel("应用名称").fill("写作专用");
+  await button(dialog,"自定义保护").click();
   await dialog.getByLabel("签发时的每日请求次数上限").fill("2");
+  await button(dialog,"费用与模型").click();
   await dialog.getByRole("radio",{name:"只允许选定的具体模型"}).check();
   assert.ok(await button(dialog,"创建应用访问凭据").isDisabled());
   await dialog.getByRole("checkbox",{name:"sonnet",exact:true}).check();
@@ -56,6 +58,7 @@ export async function verifyInitialScopeAndPause({start, record, shot}) {
     first_allowed_http:200, directory_protocols:2, signing_dialog_displayed_allowed_model:true,
     literal_preview_ready_before_issue:true});
   await button(dialog,"我已填入应用").click();
+  await button(dialog,"连接与 Key").click();
   await button(dialog,"暂停此连接").click();
   await dialog.getByText("已暂停",{exact:true}).waitFor();
   await shot(page,"paused-details");

@@ -107,7 +107,8 @@ impl GatewayState {
             .collect();
         // Match a newly registered application's fee checks without resolving a
         // particular client, dispatching a request or consuming any allowance.
-        let policy = self.effective_cost_policy(CostAccess::UnissuedApplication);
+        let policy =
+            self.effective_cost_policy(CostAccess::UnissuedApplication { free_only: false });
         let model_admission: BTreeMap<_, _> = manifest
             .free_models
             .iter()

@@ -97,6 +97,10 @@ export async function gatewayEndpoint(signal?: AbortSignal): Promise<string> {
   return (await gatewayAccess(signal)).endpoint;
 }
 
+export class ProviderKeyNotSaved extends Error {
+  constructor(readonly providerId: string, message: string) { super(message); }
+}
+
 export async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   const { endpoint, admin_token } = await gatewayAccess(init?.signal);
   const headers = new Headers(init?.headers);
@@ -107,8 +111,11 @@ export async function fetchJson<T>(path: string, init?: RequestInit): Promise<T>
     const error = failure?.error;
     const detail = typeof error === "string" ? error : error?.message;
     const message = typeof detail === "string" ? detail : "status " + r.status;
-    if (message === "registered_cli_unavailable") throw new Error("请到「应用」页核对这项工具的受管接线与授权，或新建应用连接并手工配置。");
+    if (message === "registered_cli_unavailable") throw new Error("请到「应用 → 命令行工具」核对这项工具的受管接线与授权，或新建应用连接并手工配置。");
     const syncIssue = typeof failure?.opencode_issue === "string" ? ` · OpenCode 模型同步失败 · ${failure.opencode_issue}` : "";
+    if (path === "/admin/providers" && failure?.code === "provider-created-key-unsaved" && typeof failure.id === "string") {
+      throw new ProviderKeyNotSaved(failure.id, message + syncIssue);
+    }
     throw new Error(message + syncIssue);
   }
   return r.json() as Promise<T>;

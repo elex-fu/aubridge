@@ -261,6 +261,7 @@ try {
   await button(dialog, "创建应用访问凭据").click();
   const id = await dialog.locator("p").filter({ hasText: "连接 ID" }).locator("code").innerText();
   const oldKey = await readKey(dialog);
+  await button(dialog, "用量保护").click();
   await button(dialog, "设置用量保护").click();
   await dialog.getByLabel("每日请求次数上限").fill(String(cap));
   await button(dialog, "保存用量保护").click();

@@ -66,7 +66,10 @@ async function checkCurrent({p,host,actual,grant,detail,pick,shot,record,calls,f
     await button(snapshot,"返回原请求").click();
     assert.ok(await inspectButton.evaluate(el=>el===document.activeElement));
   }
+  const diagnosis = detail.getByRole("group",{name:"回执诊断"});
   await pick(actual.quota.request_id);
+  await diagnosis.getByText("模型来源",{exact:true}).waitFor();
+  await diagnosis.getByText(/HTTP 429/).waitFor();
   await limits.getByText(/第 1 次尝试 · HTTP 429 · 账号额度耗尽/).waitFor();
   await limits.getByText(/核对额度和重置时间/).waitFor();
   assert.equal(await localLimits.count(),0);
@@ -76,11 +79,13 @@ async function checkCurrent({p,host,actual,grant,detail,pick,shot,record,calls,f
   await copied(actual.quota);
 
   await pick(actual.cooldown.request_id);
+  await diagnosis.getByText("本机网关",{exact:true}).waitFor();
   await limits.getByText(/当时跳过此候选 · 账号额度耗尽，未发出这次尝试/).waitFor();
   assert.equal(await limits.getByText(/HTTP 429/).count(),0);
   await copied(actual.cooldown);
 
   await pick(actual.fallback.request_id);
+  await diagnosis.getByText("已自动恢复",{exact:true}).waitFor();
   await limits.getByText("本次已成功，部分来源当时受限",{exact:true}).waitFor();
   await limits.getByText(failedCandidates[1].source,{exact:true}).waitFor();
   assert.equal(await limits.getByRole("button").count(),1);
@@ -99,6 +104,7 @@ async function checkCurrent({p,host,actual,grant,detail,pick,shot,record,calls,f
   await copied(actual.fallback);
 
   await pick(actual.stream.request_id);
+  await diagnosis.getByText("模型来源",{exact:true}).waitFor();
   await limits.getByText(/回复途中受限 · 账号限流/).waitFor();
   assert.equal(await limits.getByText(/HTTP 429/).count(),0);
   const stream=await copied(actual.stream);
@@ -106,6 +112,7 @@ async function checkCurrent({p,host,actual,grant,detail,pick,shot,record,calls,f
   assert.equal(stream.attempts[0].stream_limit_reason,"account-rate-limit");
 
   await pick(actual.local.request_id);
+  await diagnosis.getByText("本机网关",{exact:true}).waitFor();
   await localLimits.getByText(/在转发前拦下了这次请求/).waitFor();
   assert.equal(await limits.count(),0);
   assert.equal((await copied(actual.local)).attempts.length,0);

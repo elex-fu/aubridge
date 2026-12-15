@@ -1,3 +1,4 @@
+import { useWatch } from "./UsageWatch";
 import { useEffect, useRef, useState } from "react";
 import { AgentRow, AgentsPage, Dashboard, DisconnectPreview, GatewayPage, ProvidersPage, SettingsPage, fetchJson, postJson, supportsWiring } from "./api";
 import { CopyBtn } from "./CopyButton";
@@ -173,7 +174,7 @@ function DisconnectView({ agent, preview, busy, onClose, onConfirm }: {
 // D57: cards are the entry point; selections and actions stay inside one Agent.
 // Reads refresh status only. Opening an editor never applies settings or runs a test.
 export function Agents({
-  setErr,
+  toolsOnly, setErr,
   go,
   active = true,
   refreshRevision = 0,
@@ -181,8 +182,8 @@ export function Agents({
   onOpenSource,
   onOpenRequests,
 }: {
-  setErr: (s: string) => void;
-  go: (t: "agents" | "providers" | "models" | "proxy" | "plugins") => void;
+  toolsOnly: boolean; setErr: (s: string) => void;
+  go: (t: "agents" | "tools" | "providers" | "models" | "proxy" | "plugins") => void;
   active?: boolean; refreshRevision?: number; onPrerequisites?: (intent?: AgentPrerequisite, startAdding?: boolean) => void;
   onOpenSource: (destination: SourceDestination) => void;
   onOpenRequests?: (range: AnalyticsRange) => void;
@@ -197,11 +198,14 @@ export function Agents({
   const [connectionFailed, setConnectionFailed] = useState(false);
   const [loading, setLoading] = useState(true);
   const loadGeneration = useRef(0);
-  const pageLoaded = useRef(false);
   const [readRevision, setReadRevision] = useState<number | null>(null);
   const [entry, setEntry] = useState<AgentEntry>({ target: "connection", sequence: 0 });
   const [editingId, setEditingId] = useState<string | null>(null);
   const [usageView, setUsageView] = useState(false);
+  const { focus: watchFocus } = useWatch();
+  useEffect(() => {
+    if (active && !toolsOnly && watchFocus) setUsageView(false);
+  }, [watchFocus, active, toolsOnly]);
   const [usageKind, setUsageKind] = useState<"report" | "snapshot">("report");
   const [usageVisited, setUsageVisited] = useState(false);
   const [usageRange, setUsageRange] = useState<AnalyticsRange | undefined>();
@@ -218,19 +222,19 @@ export function Agents({
     reportTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : usageTrigger.current;
     const scroll = reportTrigger.current?.closest(".app-main");
     setAppUsageEntry(apps); setUsageRange(range); setUsageEntry(current => current + 1); setUsageVisited(true); setUsageKind("report"); setUsageView(true);
-    if (apps) window.requestAnimationFrame(() => scroll?.scrollTo({top:0}));
+    window.requestAnimationFrame(() => scroll?.scrollTo({top:0}));
   };
   const closeUsage = () => {
     setUsageView(false);
     window.requestAnimationFrame(() => (reportTrigger.current?.isConnected ? reportTrigger.current : appUsageEntry ? appUsageTrigger.current : usageTrigger.current)?.focus());
   };
 
-  const loadPage = (sampleDashboard: boolean) => {
+  const load = () => {
     if (!active) return;
     const generation = ++loadGeneration.current;
     setLoading(true);
-    const page = Promise.all([
-      fetchJson<AgentsPage>("/admin/agents"),
+    void Promise.all([
+      toolsOnly ? fetchJson<AgentsPage>("/admin/agents") : null,
       fetchJson<ProvidersPage>("/admin/providers?sample=0"),
       fetchJson<GatewayPage>("/admin/gateway?limit=1"),
       fetchJson<SettingsPage>("/admin/settings"),
@@ -244,31 +248,26 @@ export function Agents({
     }).finally(() => {
       if (generation === loadGeneration.current) setLoading(false);
     });
-    if (sampleDashboard) fetchJson<Dashboard>("/admin/dashboard")
-      .then(next => {
-        if (generation !== loadGeneration.current) return;
-        setDash(next); setDashboardReadAt(new Date().toLocaleString()); setDashboardFailed(false);
-        // Read the latest local snapshot after automatic vendor sampling has completed.
-        void page.then(async () => {
-          if (generation !== loadGeneration.current) return;
-          const providers = await fetchJson<ProvidersPage>("/admin/providers?sample=0");
-          if (generation === loadGeneration.current) setProvs(providers);
-        }).catch(() => {});
-      })
-      .catch(() => { if (generation === loadGeneration.current) setDashboardFailed(true); });
   };
-  // Explicit refreshes and returns update local prerequisites, preserving the KPI snapshot.
-  const load = () => loadPage(false);
   useEffect(() => {
     if (!active || usageView) return;
-    const firstRead = !pageLoaded.current;
-    pageLoaded.current = true;
-    loadPage(firstRead);
-    // The server recomputes validation identity/TTL and pause facts on reads.
-    // Resume the ordinary timer without immediately resampling upstream quotas.
-    const timer = window.setInterval(() => loadPage(true), 20_000);
+    load();
+    const timer = window.setInterval(load, 20_000);
     return () => { window.clearInterval(timer); loadGeneration.current++; };
   }, [setErr, active, refreshRevision, usageView]);
+
+  // The dashboard may sample vendor quotas. Open it only on an explicit visit.
+  useEffect(() => {
+    if (!active || !usageView || usageKind !== "snapshot") return;
+    const controller = new AbortController();
+    setDashboardFailed(false); setDash(null); setDashboardReadAt(null);
+    fetchJson<Dashboard>("/admin/dashboard", {signal:controller.signal})
+      .then(next => {
+        if (!controller.signal.aborted) { setDash(next); setDashboardReadAt(new Date().toLocaleString()); }
+      })
+      .catch(() => { if (!controller.signal.aborted) setDashboardFailed(true); });
+    return () => controller.abort();
+  }, [active, usageView, usageKind]);
 
   const agents: AgentRow[] = [
     ["claude-code", "Claude Code"], ["codex", "Codex"], ["opencode", "OpenCode"], ["gemini", "Gemini CLI"],
@@ -336,29 +335,12 @@ export function Agents({
   return (
     <div className="agents-page">
       <section className="task-workspace-pane" hidden={usageView}>
-      {!usageView && !editing && !connectionFailed && provs && <SourceAttention data={provs} onOpen={onOpenSource} />}
-      {!usageView && !editing && <ClientConnections active={active} providers={connectionFailed ? null : provs?.providers ?? null} settings={connectionFailed ? null : costSettings} onSources={startAdding => onPrerequisites ? onPrerequisites(undefined, startAdding) : go("providers")} onRefresh={load}
+      {!toolsOnly && !usageView && !editing && !connectionFailed && provs && <SourceAttention data={provs} onOpen={onOpenSource} />}
+      {!toolsOnly && !editing && <ClientConnections active={active && !usageView} readFailed={connectionFailed} serving={connectionFailed ? undefined : gateway?.serving} onGateway={() => go("proxy")} onTools={()=>go("tools")} providers={connectionFailed ? null : provs?.providers ?? null} settings={connectionFailed ? null : costSettings} onSources={startAdding => onPrerequisites ? onPrerequisites(undefined, startAdding) : go("providers")} onRefresh={load}
         usageButtonRef={appUsageTrigger} onViewUsage={() => openUsage(undefined, true)}/>}
-      {dashboardReadAt && <p className="muted">下方统计读取于 {dashboardReadAt}，刚结算的请求可能先出现在应用回执中。</p>}
-      <dl className="usage-key-metrics" aria-label="使用统计关键值">
-        <div>
-          <dt>API 等值估算 · 本月至今快照</dt>
-          <dd><strong>{savings == null ? value?.unpriced_records ? "待定价" : value?.records ? "待核算" : dash || dashboardFailed ? "暂不可用" : "读取中" : formatAnalyticsMoney(savings)}</strong></dd>
-        </div>
-        <div>
-          <dt>本机就绪来源 · 最近快照</dt>
-          <dd><strong>{healthAvailable ? `${healthy}/${dashProvs.length}` : dash || dashboardFailed ? "暂不可用" : "读取中"}</strong></dd>
-        </div>
-        <div>
-          <dt>请求 · 最近返回样本</dt>
-          <dd>
-            <strong>{recentUnavailable ? "暂不可用" : !recentAvailable ? "读取中" : `${decisions.length} 条`}</strong>
-            <span className="usage-key-note">{recentAvailable ? rate != null ? `成功率 ${rate}%` : decisions.length ? "取消请求不计成功率" : "暂无请求记录" : "请求统计尚未确认"}</span>
-          </dd>
-        </div>
-      </dl>
       {connectionFailed && <p className="alert error" role="alert">暂时无法读取连接状态。<button className="ghost" disabled={loading} onClick={load}>重新读取</button></p>}
-      <div className="section-head"><h2>命令行工具</h2></div>
+      {toolsOnly && <>
+      <div className="page-heading"><h2>命令行工具</h2><button className="ghost" onClick={()=>go("agents")}>返回应用连接</button></div>
       {data?.registered_only && <p className="muted">只连接聊天应用时，可以跳过本区。已迁移的工具沿用受管配置，其他工具可手工配置专属凭据。</p>}
       <div className="agent-grid">
         {agents.map(agent => {
@@ -380,15 +362,36 @@ export function Agents({
           </article>;
         })}
       </div>
+      </>}
+      {!toolsOnly && <div className="home-reports">
       <button ref={usageTrigger} className="ghost" onClick={() => openUsage()}>查看完整使用统计</button>
-      <button className="ghost" onClick={() => { reportTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; setUsageKind("snapshot"); setUsageView(true); }}>本月快照与分享</button>
-      <AnalyticsOverview onOpenAnalytics={openUsage} />
+      <button className="ghost" onClick={() => { reportTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; setUsageKind("snapshot"); setUsageView(true); requestAnimationFrame(() => document.querySelector(".app-main")?.scrollTo({top:0})); }}>本月快照与分享</button>
+      </div>}
       </section>
       {usageVisited && <section className="task-workspace-pane" hidden={!usageView || usageKind !== "report"}>
-        <Analytics key={appUsageEntry ? usageEntry : "report"} applicationsToday={appUsageEntry} initialRange={usageRange} entryKey={usageEntry}
-          backLabel={appUsageEntry ? "返回应用连接" : "返回工具概览"} onOpenRequests={onOpenRequests} onBack={closeUsage} />
+        <Analytics active={active && usageView && usageKind === "report"} key={appUsageEntry ? usageEntry : "report"} applicationsToday={appUsageEntry} initialRange={usageRange} entryKey={usageEntry}
+          backLabel={appUsageEntry ? "返回应用连接" : "返回应用概览"} onOpenRequests={onOpenRequests} onBack={closeUsage} />
       </section>}
-      {usageView && usageKind === "snapshot" && <TaskView title="本月快照与分享" backLabel="返回工具概览" onBack={closeUsage}>
+      {usageView && usageKind === "snapshot" && <TaskView title="本月快照与分享" backLabel="返回应用概览" onBack={closeUsage}>
+      {dashboardReadAt && <p className="muted">下方统计读取于 {dashboardReadAt}，刚结算的请求可能先出现在应用回执中。</p>}
+      <dl className="usage-key-metrics" aria-label="使用统计关键值">
+        <div>
+          <dt>API 等值估算 · 本月至今快照</dt>
+          <dd><strong>{savings == null ? value?.unpriced_records ? "待定价" : value?.records ? "待核算" : dash || dashboardFailed ? "暂不可用" : "读取中" : formatAnalyticsMoney(savings)}</strong></dd>
+        </div>
+        <div>
+          <dt>本机就绪来源 · 最近快照</dt>
+          <dd><strong>{healthAvailable ? `${healthy}/${dashProvs.length}` : dash || dashboardFailed ? "暂不可用" : "读取中"}</strong></dd>
+        </div>
+        <div>
+          <dt>请求 · 最近返回样本</dt>
+          <dd>
+            <strong>{recentUnavailable ? "暂不可用" : !recentAvailable ? "读取中" : `${decisions.length} 条`}</strong>
+            <span className="usage-key-note">{recentAvailable ? rate != null ? `成功率 ${rate}%` : decisions.length ? "取消请求不计成功率" : "暂无请求记录" : "请求统计尚未确认"}</span>
+          </dd>
+        </div>
+      </dl>
+        <AnalyticsOverview onOpenAnalytics={openUsage} />
         <p className="muted">金额与计价覆盖为本月至今快照；成功来源分布仅对应最近返回的请求样本。本机就绪按凭据可读取、已启用、未暂停、未休息及熔断关闭等状态计算，不等于上游实测成功，也不代表费用范围已授权。{dashboardReadAt ? `本页上次读取：${dashboardReadAt}。` : "尚未取得快照。"}此处保留已有快照，不随所选日期报表变化。</p>
         {dashboardFailed && <p className="alert error" role="alert">最近一次首页快照读取失败；当前不能确认统计值。</p>}
         <div className="usage-detail-actions"><p>{savings == null ? "本月 API 等值暂不可确认" : `本月 API 等值估算 ${formatAnalyticsMoney(savings)}`}{value ? ` · 已计价 ${value.priced_records}/${value.records} 条用量记录` : ""}</p><CopyBtn key={shareCard} text={shareCard} label="复制分享卡" /></div>

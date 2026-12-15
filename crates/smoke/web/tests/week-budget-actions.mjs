@@ -45,6 +45,7 @@ export async function verifyWeekBudgetActions({start, record, shot}) {
 
   await src.open();
   await card(weekly).getByRole("button",{name:/^查看连接/}).click();
+  await btn(dialog,"用量保护").click();
   await btn(section,"设置用量保护").click();
   for (const [label, value] of [
     ["每日请求次数上限",8], ["每周请求次数上限",1], ["每月请求次数上限",12],
@@ -205,6 +206,7 @@ export async function verifyWeekBudgetActions({start, record, shot}) {
   assert.equal(legacyWrite.status,409);
   assert.deepEqual((await budget(weekly)).policy,protectedPolicy.policy);
   await card(weekly).getByRole("button",{name:/^查看连接/}).click();
+  await btn(dialog,"用量保护").click();
   await btn(section,"设置用量保护").click();
   await section.getByLabel("每周请求次数上限",{exact:true}).fill("");
   await section.getByLabel("每周 token 提醒值",{exact:true}).fill("");
