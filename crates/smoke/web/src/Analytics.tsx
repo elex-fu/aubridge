@@ -2,6 +2,7 @@ import { AppReceiptAnalytics } from "./AppReceiptAnalytics";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { fetchJson } from "./api";
 import { TaskView } from "./TaskView";
+import { saveReportCsv } from "./report-csv";
 import {
   AnalyticsChange, AnalyticsDay, AnalyticsGroup, AnalyticsMetrics, AnalyticsPreset, AnalyticsRange, AnalyticsReport,
   analyticsQuery, presetRange, shiftDate, validDate, validRange,
@@ -178,11 +179,11 @@ function Comparison({ report }: { report: AnalyticsReport }) {
 type Dimension = "applications" | "agents" | "providers" | "models";
 const dimensions: { id: Dimension; label: string }[] = [{ id: "applications", label: "按应用" }, { id: "agents", label: "按工具" }, { id: "providers", label: "按来源" }, { id: "models", label: "按模型" }];
 function groupLabel(group: AnalyticsGroup): string { return group.other ? "其余分组" : group.key == null ? "未记录 / 未确认" : group.key; }
-function Groups({ report, dimension, onChange, onSelect }: { report: AnalyticsReport; dimension: Dimension; onChange: (dimension: Dimension) => void; onSelect: (index: number) => void }) {
+function Groups({ report, dimension, rangePending, onChange, onSelect }: { report: AnalyticsReport; dimension: Dimension; rangePending: boolean; onChange: (dimension: Dimension) => void; onSelect: (index: number) => void }) {
   const groups = dimension === "applications" ? [] : report.groups[dimension];
   return <section className="panel analytics-groups"><div className="section-head"><h3>{dimension === "applications" ? "应用用量" : "分组用量"}</h3><nav className="task-workspace-nav" aria-label="统计分组维度">
     {dimensions.map(item => <button key={item.id} className="ghost" aria-pressed={dimension === item.id} onClick={() => onChange(item.id)}>{item.label}</button>)}
-  </nav></div>{dimension === "applications" ? <AppReceiptAnalytics key={report.window.start+"-"+report.window.end} report={report}/> : <><p className="muted">请求按网关记录的选中来源 / 服务模型归组（型号可能回退到发出模型）；用量按每次调用所报告的来源 / 模型独立归组。同名行也不是一一关联。</p>
+  </nav></div>{dimension === "applications" ? <AppReceiptAnalytics key={report.window.start+"-"+report.window.end} report={report} rangePending={rangePending}/> : <><p className="muted">请求按网关记录的选中来源 / 服务模型归组（型号可能回退到发出模型）；用量按每次调用所报告的来源 / 模型独立归组。同名行也不是一一关联。</p>
     {groups.length ? <table><thead><tr><th scope="col">{dimensions.find(item => item.id === dimension)?.label}</th><th scope="col">请求记录</th><th scope="col">独立用量记录</th><th scope="col">说明</th></tr></thead>
       <tbody>{groups.map((group, index) => <tr key={`${group.other}:${group.key ?? "unknown"}:${index}`}><th scope="row">{groupLabel(group)}</th>
         <td>{count(group.requests.total)}</td><td>{count(group.usage.records)}</td><td><button id={`analytics-group-${dimension}-${index}`} className="ghost" onClick={() => onSelect(index)}>查看此组汇总</button></td></tr>)}</tbody></table> : <p className="empty-state">此范围没有可呈现的分组。</p>}
@@ -220,6 +221,7 @@ export function Analytics({ onBack, backLabel = "返回请求记录", onOpenRequ
   const [compare, setCompare] = useState(false);
   const [rangeError, setRangeError] = useState("");
   const [downloadNote, setDownloadNote] = useState("");
+  const [dailySaving, setDailySaving] = useState(false);
   const [dimension, setDimension] = useState<Dimension>("applications");
   const [selectedGroup, setSelectedGroup] = useState<number | null>(null);
   const observed = useAnalytics(range, compare);
@@ -252,15 +254,16 @@ export function Analytics({ onBack, backLabel = "返回请求记录", onOpenRequ
     if (!validRange(draft)) { setRangeError("请选择 1–31 个本机自然日，结束日期不含且不晚于明日。"); return; }
     setRange({ ...draft }); setPreset("custom"); setRangeError("");
   };
-  const exportCsv = () => {
-    if (!observed.report || observed.loading || observed.error || rangeError) return;
+  const rangePending = Boolean(rangeError) || draft.start !== range.start || draft.end !== range.end;
+  const exportCsv = async () => {
+    if (!observed.report || observed.loading || observed.error || rangePending) return;
+    setDailySaving(true); setDownloadNote("");
     try {
-      const blob = new Blob([analyticsCsv(observed.report)], { type: "text/csv;charset=utf-8" });
-      const url = URL.createObjectURL(blob), link = document.createElement("a");
-      link.href = url; link.download = `aubridge-local-${observed.report.window.start}_${observed.report.window.end}-USD.csv`;
-      document.body.appendChild(link); link.click(); link.remove(); window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setDownloadNote("已请求下载当前范围的日汇总 CSV；请在下载位置核对文件。");
+      const {start,end} = observed.report.window;
+      const result = await saveReportCsv(`aubridge-local-${start}_${end}-USD.csv`, analyticsCsv(observed.report));
+      setDownloadNote(result === "cancelled" ? "已取消保存。" : result === "saved" ? "已保存日汇总 CSV。" : "已请求下载当前范围的日汇总 CSV，请在下载位置核对文件。");
     } catch { setDownloadNote("汇总导出未完成，请重新读取后再试。"); }
+    finally { setDailySaving(false); }
   };
   const report = observed.report;
   const group = report && selectedGroup != null && dimension !== "applications" ? report.groups[dimension][selectedGroup] : null;
@@ -277,10 +280,10 @@ export function Analytics({ onBack, backLabel = "返回请求记录", onOpenRequ
   </TaskView>;
   const content = <div ref={reportRoot} className="analytics-report">
     <div className="analytics-range-presets" aria-label="统计本地日期范围">{([
-      ["today", "今日"], ["7", "最近 7 天"], ["30", "最近 30 天"], ["complete7", "上一个完整 7 日"],
+      ["today", "今日"], ["week", "本周"], ["month", "本月"], ["7", "最近 7 天"], ["30", "最近 30 天"], ["complete7", "上一个完整 7 日"],
     ] as const).map(([id, label]) => <button key={id} className="ghost" aria-pressed={preset === id} onClick={() => choose(id)}>{label}</button>)}</div>
     <ReadingState {...observed} />
-    {report && <Groups report={report} dimension={dimension} onChange={value => { setDimension(value); setSelectedGroup(null); }} onSelect={index => { groupScroll.current = reportRoot.current?.closest(".app-main")?.scrollTop || 0; setSelectedGroup(index); }} />}
+    {report && <Groups report={report} dimension={dimension} rangePending={rangePending} onChange={value => { setDimension(value); setSelectedGroup(null); }} onSelect={index => { groupScroll.current = reportRoot.current?.closest(".app-main")?.scrollTop || 0; setSelectedGroup(index); }} />}
     <form className="analytics-range-form" onSubmit={event => { event.preventDefault(); apply(); }}>
       <label className="field">开始日期（包含）<input type="date" value={draft.start} onChange={event => setDraft(value => ({ ...value, start: event.target.value }))} /></label>
       <label className="field">结束日期（不含）<input type="date" value={draft.end} onChange={event => setDraft(value => ({ ...value, end: event.target.value }))} /></label>
@@ -290,13 +293,13 @@ export function Analytics({ onBack, backLabel = "返回请求记录", onOpenRequ
     <p className="muted">已请求：{rangeLabel(range)} · 设备本地自然日；单窗最多 31 天，仅统计已保存的本地记录。</p>
     <div className="actions"><label className="row"><input type="checkbox" checked={compare} onChange={event => setCompare(event.target.checked)} />比较紧邻的前期（同自然日数）</label>
       <button className="ghost" disabled={observed.loading} onClick={observed.retry}>重新读取</button>
-      <button className="ghost" disabled={!report || observed.loading || Boolean(observed.error) || Boolean(rangeError)} onClick={exportCsv}>导出日汇总 CSV</button>
+      <button className="ghost" disabled={dailySaving || !report || observed.loading || Boolean(observed.error) || rangePending} onClick={exportCsv}>导出日汇总 CSV</button>
     </div>
     {report && <>
       <p className="analytics-retention" role="status">{report.window.in_progress ? "含未结束的自然日，当前结果仍在变化。" : "所选自然日已结束。"}仅统计已保存的本地记录；清理过的历史和缺失报告不会补记。观测时间：{new Date(report.window.observed_at * 1000).toLocaleString()}。</p>
       <MetricSummary metrics={report.summary} /><ReportCharts report={report} onOpenRequests={onOpenRequests} /><PriceTable metrics={report.summary} /><Comparison report={report} />
     </>}
-    <p className="analytics-footnote">CSV 仅含当前成功读取范围的每日固定汇总列：日期、计数、用量质量、覆盖和金额；未知留空、已知零为 0。success_rate 为 0–1 比例，金额单位 USD；文件结束日期不含。无请求 / 会话 ID、工具 / 来源 / 模型名、路径、账号、正文或凭据。</p>
+    <p className="analytics-footnote">日汇总 CSV 包含日期、计数、用量质量、覆盖和金额。未知留空，已知零为 0。success_rate 为 0–1 比例，金额单位 USD，结束日期不含。</p>
     {downloadNote && <p role="status">{downloadNote}</p>}
   </div>;
   return onBack ? <TaskView title="使用统计" backLabel={backLabel} onBack={onBack}>{content}</TaskView> : <section aria-label="使用统计">{content}</section>;

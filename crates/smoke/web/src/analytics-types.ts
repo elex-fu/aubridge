@@ -35,6 +35,8 @@ export interface AnalyticsGroup extends AnalyticsMetrics { key: string | null; o
 export interface AnalyticsChange { rate: number | null; reason: string | null }
 export interface ApplicationReceipts {
   id: string; name: string | null; requests: number; ok: number;
+  report_id?: string;
+  failure_reasons?: {reason: string; label: string; count: number}[];
   input: number | null; output: number | null; missing_tokens: number;
 }
 export interface AnalyticsReport {
@@ -61,13 +63,20 @@ export function shiftDate(value: string, days: number): string {
   const [year, month, day] = value.split("-").map(Number);
   return localDate(new Date(year, month - 1, day + days));
 }
-export type AnalyticsPreset = "today" | "7" | "30" | "complete7";
+export type AnalyticsPreset = "today" | "week" | "month" | "7" | "30" | "complete7";
 export function presetRange(preset: AnalyticsPreset): AnalyticsRange {
-  const today = localDate(new Date());
-  return preset === "complete7" ? { start: shiftDate(today, -7), end: today } : {
-    start: shiftDate(today, preset === "today" ? 0 : preset === "30" ? -29 : -6),
-    end: shiftDate(today, 1),
+  const now = new Date();
+  const today = localDate(now);
+  if (preset === "complete7") return { start: shiftDate(today, -7), end: today };
+  // Use local calendar days so DST and UTC quota boundaries do not shift reports.
+  const daysBack = {
+    today: 0,
+    week: (now.getDay() + 6) % 7,
+    month: now.getDate() - 1,
+    "7": 6,
+    "30": 29,
   };
+  return { start: shiftDate(today, -daysBack[preset]), end: shiftDate(today, 1) };
 }
 export function validRange(range: AnalyticsRange): boolean {
   if (!validDate(range.start) || !validDate(range.end)) return false;

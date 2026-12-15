@@ -1195,7 +1195,19 @@ async fn queued_subscription_rechecks_new_account_cooldown() {
         .build()
         .unwrap();
     let queued = messages(&client, &base, "plan-model", false);
-    let request = tokio::spawn(async move { queued.send().await.unwrap() });
+    let slot = held.semaphore();
+    let idle_refs = Arc::strong_count(slot);
+    let mut request = tokio::spawn(async move { queued.send().await.unwrap() });
+    // Both permits are held. On this single-thread runtime, the sole request only
+    // retains an additional slot reference across a yield while acquire_owned waits.
+    tokio::select! {
+        _ = async {
+            while Arc::strong_count(slot) == idle_refs {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        } => {}
+        result = &mut request => panic!("request ended before it queued: {result:?}"),
+    }
     tokio::time::sleep(Duration::from_millis(80)).await;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3689,6 +3701,11 @@ async fn responses_embedded_rate_limit_cools_only_before_first_content() {
                 assert!(body.contains("event: error") && body.contains("message_stop"));
             }
             assert_eq!(row["outcome"], "stream-error");
+            assert_eq!(row["attempts"][0]["reason"], "stream-error");
+            assert_eq!(
+                row["attempts"][0]["stream_limit_reason"],
+                "account-rate-limit"
+            );
             assert!(backup.seen_bodies.lock().await.is_empty());
         } else {
             assert_eq!(row["attempts"][0]["reason"], "account-rate-limit");
@@ -4006,7 +4023,8 @@ async fn directory_filters_models_retains_groups_and_survives_a_failed_refresh_a
         .unwrap()
         .unwrap();
     let cached: Value = serde_json::from_str(&cached).unwrap();
-    assert_eq!(cached["models"], view["models"]);
+    assert_eq!(cached["fetched_at"], discounted["fetched_at"]);
+    assert_eq!(cached["models"], discounted["models"]);
 
     let group = json!({"name":"daily", "members":["plan-model", TEXT_ONLY, WITH_TOOLS], "rule":"free_first"});
     admin(&base, "model-groups")

@@ -2,6 +2,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(target_os = "macos")]
+mod login_item;
+mod report_csv;
+#[cfg(target_os = "macos")]
 mod update_commands;
 mod update_helper;
 
@@ -359,7 +362,9 @@ fn main() {
         gateway_access,
         gateway_test_token,
         cherry_studio,
+        login_item::mac_login_item,
         choose_work_config_file,
+        report_csv::save_report_csv,
         update_commands::update_status,
         update_commands::check_update,
         update_commands::prepare_update,
@@ -370,7 +375,8 @@ fn main() {
     let builder = builder.invoke_handler(tauri::generate_handler![
         gateway_access,
         gateway_test_token,
-        choose_work_config_file
+        choose_work_config_file,
+        report_csv::save_report_csv
     ]);
     #[cfg(target_os = "macos")]
     let builder = builder.menu(desktop_menu).on_menu_event(|app, event| {

@@ -284,6 +284,7 @@ export interface DecisionAttempt {
   kind?: string;
   chosen?: boolean;
   reason?: string;
+  stream_limit_reason?: string;
   duration_ms?: number;
   cache_read_tokens?: number | null;
   cache_write_tokens?: number | null;
@@ -414,6 +415,8 @@ export interface SourceHealth {
     } | null;
     basis: "confirmed_free" | "authorized_subscription" | "unconfirmed";
     confirmed_free_models?: string[];
+    model_admission?: Record<string, string>;
+    intent?: CostIntent | null;
     connection_identity: string;
     subscription_eligible: boolean;
     authorized?: boolean;
@@ -673,7 +676,7 @@ export interface AddProviderInput {
   kind: "free_tier" | "subscription";
   base: string;
   models: string[];
-  protocol: "chat" | "anthropic";
+  protocol: "chat" | "anthropic" | "responses";
   auth: "bearer" | "api-key";
   key?: string;
 }

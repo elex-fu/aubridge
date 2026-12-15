@@ -6,12 +6,18 @@ pub const REGISTERED_AUTH_CONTRACT: &str = include_str!("../client-auth-contract
 pub const CLIENT_COST_CONTRACT: &str = include_str!("../client-cost-contract").trim_ascii();
 
 pub const CLIENT_MODEL_CONTRACT: &str = include_str!("../client-model-contract").trim_ascii();
+pub const CLIENT_EXPIRY_CONTRACT: &str = include_str!("../client-expiry-contract").trim_ascii();
+pub const CLIENT_PAUSE_CONTRACT: &str = include_str!("../client-pause-contract").trim_ascii();
+pub const CLIENT_WEEKLY_BUDGET_CONTRACT: &str =
+    include_str!("../client-weekly-budget-contract").trim_ascii();
 
 #[derive(Default)]
 pub struct ClientAuthRequirements {
     pub registered: bool,
     pub cost_scope: bool,
     pub model_scope: bool,
+    pub expiry: bool,
+    pub pause: bool,
 }
 
 /// Install helpers must inspect mode before starting a candidate or its backup.
@@ -40,7 +46,7 @@ pub fn client_auth_requirements(data_dir: &Path) -> rusqlite::Result<ClientAuthR
             Err(rusqlite::Error::InvalidQuery)
         };
     }
-    if tables != 2 || !(0..=5).contains(&version) {
+    if tables != 2 || !(0..=7).contains(&version) {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let registered = match conn
@@ -58,6 +64,8 @@ pub fn client_auth_requirements(data_dir: &Path) -> rusqlite::Result<ClientAuthR
     Ok(ClientAuthRequirements {
         registered,
         cost_scope: version >= 4,
-        model_scope: version == 5,
+        model_scope: version >= 5,
+        expiry: version >= 6,
+        pause: version >= 7,
     })
 }

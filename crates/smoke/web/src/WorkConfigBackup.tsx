@@ -1,6 +1,8 @@
 import { isAbsoluteLocalPath } from "./localPath";
 import { useEffect, useRef, useState } from "react";
-import { ManualApp, ManualAppPreview, ManualReconnect } from "./ManualReconnect";
+import { AppImpact, ManualApp, ManualAppPreview, ManualReconnect, rules } from "./ManualReconnect";
+import { ExportApps } from "./ExportApps";
+import { BackupFileIdentity, backupTime, type FileIdentity } from "./BackupFileIdentity";
 import { chooseWorkConfigFile, CostIntent, fetchJson, postJson } from "./api";
 import { Dialog } from "./Dialog";
 import { TaskView } from "./TaskView";
@@ -14,6 +16,7 @@ type Payload = {
   chatgpt_login_source: string;
   client_wiring: WiringIntent[];
   manual_apps?: ManualApp[];
+  cost_intent?: CostIntent | null;
 };
 type RestoredCost = {
   requested_cost_intent: CostIntent | null;
@@ -29,10 +32,16 @@ type BackupView = RestoredCost & {
   restored_manual_apps?: ManualApp[];
   client_wiring_status: "intent_only";
   pending: { payload: Payload; archive_digest: string; bound_sources: string[] } | null;
-  dormant?: { payload: Payload; archive_digest: string; bound_sources: string[] }[] | null;
+  dormant_sources: Payload["sources"];
+  last_export?: LastExport | null;
+  last_export_unavailable?: boolean;
   sources: { id: string; base: string; auth: string; protocol: string; kind: string; expected_identity: string; credential_source: string; credential_status: "bound" | "unconfirmed"; can_supply_key?: boolean }[];
 };
-type Preview = RestoredCost & { preview_id: string; digest: string; target_revision: string; payload: Payload; status: "awaiting_confirmation"; client_wiring_status: "intent_only" };
+type Preview = RestoredCost & { preview_id: string; digest: string; target_revision: string; payload: Payload; status: "awaiting_confirmation"; client_wiring_status: "intent_only"; app_comparison: Record<string, AppImpact>; current_cost_intent: CostIntent | null; file_identity: FileIdentity };
+type LastExport = { path: string; export_digest: string; exported_at: number };
+type ExportReceipt = { status: string; path: string; export_digest: string; last_export?: LastExport | null; local_receipt_saved?: boolean };
+type ExportReview = { status: "export_preview"; path: string | null; export_digest: string; review_digest: string; version: number; payload: Payload };
+type VerifiedExport = { status: string; sources: number; manual_apps: number };
 
 // Final path and file validation run on the host before reading or writing.
 
@@ -57,9 +66,9 @@ function WiringIntentList({ intents }: { intents: WiringIntent[] }) {
   </>;
 }
 
-function PayloadPreview({ payload }: { payload: Payload }) {
+function PayloadPreview({ payload, selection, exporting = false }: { payload: Payload; selection?: React.ComponentProps<typeof ManualAppPreview>["selection"]; exporting?: boolean }) {
   return <div className="work-config-preview">
-    <h3>待恢复的来源与模型</h3>
+    <h3>{exporting ? "将写入的来源与模型" : "待恢复的来源与模型"}</h3>
     {payload.sources.map(source => <div className="detail-panel" key={source.id}>
       <strong>{source.id}</strong> · {source.kind === "subscription" ? "订阅类别" : "免费档类别（不是免费价格证明）"}{payload.paused_providers.includes(source.id) ? " · 保持暂停" : ""}
       <p><code>{source.base}</code></p><p>协议 {source.protocol} · 鉴权 {source.auth} · {source.models.length} 个模型</p>
@@ -71,7 +80,11 @@ function PayloadPreview({ payload }: { payload: Payload }) {
     {!payload.groups.length && <p className="muted">没有分组。</p>}
     {Object.entries(payload.model_selections).map(([id, models]) => <p key={id}>{id}：{models.join(" · ") || "未选择"}</p>)}
     <p>登录来源偏好：{payload.chatgpt_login_source || "未指定"}；不包含登录凭据或写回授权。</p>
-    <ManualAppPreview apps={payload.manual_apps}/>
+    {exporting ? <section aria-label="将写入的手工应用"><h3>将写入的手工应用</h3>
+      {payload.manual_apps?.length ? <ul>{payload.manual_apps.map(app => <li key={app.id}>
+        <strong>{app.name}</strong> · <code>{app.id}</code>{app.disabled && " · 已停用"}<p>{rules(app)}</p>
+      </li>)}</ul> : <p>这份备份不含手工应用。</p>}
+    </section> : <ManualAppPreview apps={payload.manual_apps} selection={selection}/>}
     <h3>受管工具连接意图</h3>
     <WiringIntentList intents={payload.client_wiring} />
   </div>;
@@ -84,8 +97,14 @@ export function WorkConfigBackup({ onChanged, onOpenSources, onOpenAgents, onBus
 }) {
   const [view, setView] = useState<BackupView | null>(null);
   const [exportPath, setExportPath] = useState("");
+  const [availableApps, setAvailableApps] = useState<Pick<ManualApp, "id" | "name">[] | null>(null);
+  const [exportIds, setExportIds] = useState(new Set<string>());
+  const [exportReview, setExportReview] = useState<ExportReview | null>(null);
+  const [lastExport, setLastExport] = useState<ExportReceipt | null>(null);
+  const [verified, setVerified] = useState<(VerifiedExport & {path: string; digest: string}) | null>(null);
   const [importPath, setImportPath] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
+  const [selectedApps, setSelectedApps] = useState(new Set<string>());
   const [confirmed, setConfirmed] = useState<Record<string, boolean>>({});
   const [keys, setKeys] = useState<Record<string, string>>({});
   const [keyWrites, setKeyWrites] = useState<Record<string, boolean>>({});
@@ -129,29 +148,67 @@ export function WorkConfigBackup({ onChanged, onOpenSources, onOpenAgents, onBus
       }
     } finally { pending.current = false; if (alive.current) { setBusy(false); setKeys({}); setKeyWrites({}); } }
   };
-  useEffect(() => { onBusyChange?.(busy || Boolean(preview) || undoing); }, [busy, preview, undoing, onBusyChange]);
+  useEffect(() => { onBusyChange?.(busy || Boolean(preview || exportReview) || undoing); }, [busy, preview, exportReview, undoing, onBusyChange]);
   useEffect(() => { onErrorChange?.(error); }, [error, onErrorChange]);
   useEffect(() => { onTaskActiveChange?.(task !== null); }, [task, onTaskActiveChange]);
   const paused = view?.pending?.payload.paused_providers || [];
   const readyToPromote = Boolean(view?.pending && view.sources.filter(source => !paused.includes(source.id)).every(source => source.credential_status === "bound"));
   const restoreId = view?.restore_id;
+  const changeExportPath = (path: string) => {
+    setExportPath(path); setLastExport(null); setVerified(null); setReceipt(""); setError("");
+  };
+  const loadExportApps = (reset: boolean) => mutate(async () => {
+    const result = await postJson<{apps: Pick<ManualApp, "id" | "name">[]}>("/admin/work-config/export-apps", {});
+    if (!Array.isArray(result.apps)) throw new Error("未能读取可导出的应用，请重新读取。");
+    if (alive.current) {
+      const apps = result.apps;
+      setAvailableApps(apps);
+      setExportIds(previous => new Set(apps.filter(app => reset || previous.has(app.id)).map(app => app.id)));
+    }
+  });
   const chooseFile = (save: boolean) => mutate(async () => {
     const path = await chooseWorkConfigFile(save);
-    if (alive.current && path !== null) { if (save) setExportPath(path); else {setImportPath(path); setPreview(null);} }
+    if (alive.current && path !== null) { if (save) changeExportPath(path); else {setImportPath(path); setPreview(null);} }
+  });
+  const inspectExport = () => mutate(async () => {
+    const result = await postJson<ExportReview>("/admin/work-config/preview-export", {path:exportPath.trim(), selected_app_ids:[...exportIds]});
+    if (result.status !== "export_preview" || !result.review_digest || result.path !== exportPath.trim()) throw new Error("未能核对导出范围。");
+    if (alive.current) setExportReview(result);
   });
   const exportArchive = () => mutate(async () => {
-    const result = await postJson<{ status: string; path: string }>("/admin/work-config/export", { path: exportPath.trim() });
-    if (result.status !== "exported") throw new Error("导出回执未确认");
-    if (alive.current) setReceipt(`工作配置已导出到 ${result.path}。归档不包含密钥、登录令牌、会话或请求账本。`);
+    if (!exportReview?.path) return;
+    setVerified(null);
+    try {
+      const result = await postJson<ExportReceipt>("/admin/work-config/export-reviewed", {
+        path: exportReview.path, selected_app_ids: (exportReview.payload.manual_apps ?? []).map(app => app.id), review_digest: exportReview.review_digest,
+      });
+      if (result.status !== "exported" || result.export_digest !== exportReview.export_digest) throw new Error("导出回执与预览不符。");
+      if (alive.current) {
+        setLastExport(result);
+        if (result.last_export) setView(current => current && ({...current, last_export:result.last_export, last_export_unavailable:false}));
+        setReceipt(`工作配置已导出到 ${result.path}。归档不包含密钥、登录令牌、会话或请求账本。${result.local_receipt_saved === false ? "本机未能保存这次导出记录，请记下文件位置。" : ""}`);
+      }
+    } finally { if (alive.current) setExportReview(null); }
+  });
+  const verifyExport = (record: Pick<LastExport, "path" | "export_digest">) => mutate(async () => {
+    setVerified(null);
+    const result = await postJson<VerifiedExport>("/admin/work-config/verify-export", {
+      path: record.path, export_digest: record.export_digest,
+    });
+    if (result.status !== "verified") throw new Error("未收到备份检查结果，请重试。");
+    if (alive.current) setVerified({...result,path:record.path,digest:record.export_digest});
   });
   const inspect = () => mutate(async () => {
     const result = await postJson<Preview>("/admin/work-config/preview", { path: importPath.trim() });
     if (result.status !== "awaiting_confirmation") throw new Error("预览回执未确认");
-    if (alive.current) setPreview(result);
+    if (alive.current) {
+      setSelectedApps(new Set(result.payload.manual_apps?.map(app => app.id)));
+      setPreview(result);
+    }
   });
   const stage = () => mutate(async () => {
     if (!preview) return;
-    const next = await postJson<BackupView>("/admin/work-config/stage", { preview_id: preview.preview_id });
+    const next = await postJson<BackupView>("/admin/work-config/stage", { preview_id: preview.preview_id, selected_app_ids: [...selectedApps] });
     if (alive.current) {
       setView(next); setPreview(null); setConfirmed({}); closeTask();
       setReceipt("归档已暂存，当前生效配置保持原状。核对各来源完整端点与凭据后，再一次应用。");
@@ -172,7 +229,7 @@ export function WorkConfigBackup({ onChanged, onOpenSources, onOpenAgents, onBus
     const next = await read();
     if (alive.current) {
       const recovery = next.pending ? "部分工作配置已恢复，请继续确认剩余来源。"
-        : next.dormant?.length ? "工作配置已恢复，休眠来源继续暂停。" : "工作配置已恢复。";
+        : next.dormant_sources?.length ? "工作配置已恢复，休眠来源继续暂停。" : "工作配置已恢复。";
       const prices = result.openrouter_free_catalog === "needs_refresh"
         ? "本机尚未确认可用的 OpenRouter 免费模型。请在「模型源」打开 OpenRouter，点击「刷新免费模型目录」，再去聊天软件验证模型。"
         : result.openrouter_free_catalog === "verified" ? "本机已核对 OpenRouter 免费模型目录。" : "";
@@ -199,7 +256,7 @@ export function WorkConfigBackup({ onChanged, onOpenSources, onOpenAgents, onBus
     if (alive.current) { setUndoing(false); closeTask(); setConfirmed({}); setReceipt("本次配置恢复已撤销。后续外部改动由服务端核对，冲突时会拒绝覆盖。"); onChanged(); }
   });
   const openTask = (next: NonNullable<typeof task>) => { if (task === "sources" && (next === "key" || next === "pending")) { sourceTaskTrigger.current = taskTrigger.current; returnToSources.current = true; } taskTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; setTaskVisited(current => ({ ...current, [next]: true })); setTask(next); };
-  const taskLocked = busy || Boolean(preview) || undoing;
+  const taskLocked = busy || Boolean(preview || exportReview) || undoing;
   const remainingSources = view?.sources.filter(source => !paused.includes(source.id) && source.credential_status !== "bound").length ?? 0;
   const keySource = view?.sources.find(source => `${source.id}:${source.expected_identity}` === keyTarget);
   return <section className="panel" aria-labelledby="work-config-title">
@@ -214,15 +271,22 @@ export function WorkConfigBackup({ onChanged, onOpenSources, onOpenAgents, onBus
     {loading && !view && <p role="status">正在读取恢复状态…</p>}
     {view?.pending && <><p role="status">恢复待完成。暂存来源不参与自动推理；已暂停的来源保持休眠。</p>{!restoreId && <p role="alert">当前恢复回执不可用，请重新读取；确认回执前不能提交恢复。</p>}</>}
     <div className="task-workspace-pane" hidden={task !== null}>
+    {view?.last_export && <section aria-label="上次备份"><h3>上次备份</h3>
+      <p>本机记录于 {backupTime(view.last_export.exported_at)} · <code>{view.last_export.path}</code></p>
+      <button disabled={busy || loading} onClick={() => void verifyExport(view.last_export!)}>检查上次备份</button>
+      {verified?.path === view.last_export.path && verified.digest === view.last_export.export_digest &&
+        <p role="status">备份检查通过。已从磁盘读回并核对文件，包含 {verified.sources} 个模型源、{verified.manual_apps} 个手工应用。</p>}
+    </section>}
+    {view?.last_export_unavailable && <p role="status">上次备份记录暂不可读，仍可选择文件预览和恢复。</p>}
     {!task && !view?.pending && !!view?.restored_manual_apps?.length && <ManualReconnect key={view.target_revision} apps={view.restored_manual_apps} revision={view.target_revision} onOpenAgents={onOpenAgents} onReload={()=>{void read().catch(()=>setError("无法重新读取恢复状态，请重试。"));}}/>}
-    <div className="button-row"><button disabled={busy || loading} onClick={() => openTask("export")}>导出工作配置</button><button disabled={busy || loading || Boolean(view?.pending)} onClick={() => openTask("import")}>从归档恢复</button></div>
+    <div className="button-row"><button disabled={busy || loading} onClick={() => {openTask("export"); setAvailableApps(null); void loadExportApps(true);}}>导出工作配置</button><button disabled={busy || loading || Boolean(view?.pending)} onClick={() => openTask("import")}>从归档恢复</button></div>
     {view?.pending && <div className="settings-backup-next">
       <p className="muted">{view.sources.length} 个归档来源，{paused.length} 个保持暂停。完整端点与凭据来源在确认任务中逐项核对。</p>
       <div className="button-row"><button className="button-primary" disabled={busy || loading || !restoreId} onClick={() => openTask("sources")}>继续确认恢复来源</button><button disabled={busy || loading || !restoreId} onClick={() => setUndoing(true)}>取消本次恢复</button></div>
     </div>}
     {view && <button className="ghost" disabled={busy || loading} onClick={() => openTask("pending")}>查看恢复费用与连接意图</button>}
     {view && !view.pending && restoreId && <button disabled={busy || loading} onClick={() => setUndoing(true)}>撤销上次工作配置恢复</button>}
-    {!!view?.dormant?.length && <p className="muted">有 {view.dormant.length} 份休眠来源意图，尚未启用。<button className="ghost" disabled={busy || loading} onClick={() => openTask("dormant")}>查看休眠来源</button></p>}
+    {!!view?.dormant_sources?.length && <p className="muted">有 {view.dormant_sources.length} 个休眠来源，尚未启用。<button className="ghost" disabled={busy || loading} onClick={() => openTask("dormant")}>查看休眠来源</button></p>}
     </div>
     {taskVisited.sources && <div className="task-workspace-pane" hidden={task !== "sources"}><TaskView title="确认本次恢复的来源" onBack={closeTask} busy={taskLocked}>
       <p className="muted">逐项核对完整端点与本机凭据。仅已确认的启用来源可以一次应用；暂停来源保留休眠意图。</p>
@@ -247,9 +311,16 @@ export function WorkConfigBackup({ onChanged, onOpenSources, onOpenAgents, onBus
     </TaskView></div>}
     {taskVisited.export && <div className="task-workspace-pane" hidden={task !== "export"}><TaskView title="导出工作配置" onBack={closeTask} busy={taskLocked}>
       <p>导出来源、模型、手工应用名称和限额。凭据、会话和累计用量留在本机。请选择应用数据目录外的新文件名。</p>
-      <p className="muted">选择保存位置后再点导出。也可以输入文件的完整路径，已有文件不会被覆盖。</p>
+      {availableApps ? <ExportApps apps={availableApps} selected={exportIds} busy={busy} onChange={ids => {
+        setExportIds(ids); setLastExport(null); setVerified(null); setReceipt(""); setError("");
+      }}/> : busy && <p role="status">正在读取可导出的应用…</p>}
+      <button className="ghost" disabled={busy || loading} onClick={() => void loadExportApps(availableApps === null)}>重新读取可导出的应用</button>
+      <p className="muted">选择保存位置或输入新文件的完整路径。核对导出内容后再写入文件。</p>
 <button disabled={busy || loading} onClick={()=>void chooseFile(true)}>选择保存位置…</button>
-    <div className="field"><label htmlFor="work-export-path">导出文件的绝对路径</label><div className="row"><input id="work-export-path" className="wide" placeholder="应用数据目录外的新文件路径" value={exportPath} disabled={busy} onChange={event => setExportPath(event.target.value)} /><button disabled={busy || loading || !isAbsoluteLocalPath(exportPath)} onClick={() => void exportArchive()}>导出工作配置</button></div></div>
+    <div className="field"><label htmlFor="work-export-path">导出文件的绝对路径</label><div className="row"><input id="work-export-path" className="wide" placeholder="应用数据目录外的新文件路径" value={exportPath} disabled={busy} onChange={event => changeExportPath(event.target.value)} /><button disabled={busy || loading || !availableApps || !isAbsoluteLocalPath(exportPath)} onClick={() => void inspectExport()}>预览导出内容</button></div></div>
+    {lastExport && <button disabled={busy || loading} onClick={() => void verifyExport(lastExport)}>检查刚导出的备份</button>}
+    {lastExport && verified?.path === lastExport.path && verified.digest === lastExport.export_digest &&
+      <p role="status">备份检查通过。已从磁盘读回并核对文件，包含 {verified.sources} 个模型源、{verified.manual_apps} 个手工应用。</p>}
     </TaskView></div>}
     {taskVisited.import && <div className="task-workspace-pane" hidden={task !== "import"}><TaskView title="从归档恢复工作配置" onBack={closeTask} busy={taskLocked}>
       <p>先预览并核对归档，再确认暂存；暂存不会立即改写生效来源或 CLI 文件。</p>
@@ -263,7 +334,7 @@ export function WorkConfigBackup({ onChanged, onOpenSources, onOpenAgents, onBus
     </TaskView></div>}
     {taskVisited.dormant && <div className="task-workspace-pane" hidden={task !== "dormant"}><TaskView title="尚未启用的休眠来源" onBack={closeTask} busy={taskLocked}>
       <p className="muted">这些来源没有进入可用目录或后台探测。需要时到模型源页显式添加并确认凭据；不影响开始下一份归档恢复。</p>
-      {(view?.dormant || []).flatMap((entry, index) => entry.payload.sources.map(source => <p key={`${index}:${source.id}`}>{source.id} · <code>{source.base}</code> · 保持休眠</p>))}
+      {(view?.dormant_sources || []).map(source => <p key={JSON.stringify([source.id, source.base, source.protocol, source.auth, source.kind])}>{source.id} · <code>{source.base}</code> · 保持休眠</p>)}
 
     </TaskView></div>}
     {taskVisited.key && <div className="task-workspace-pane" hidden={task !== "key"}><TaskView title={keySource ? `补齐 ${keySource.id} 本机凭据` : "来源凭据条件已变化"} onBack={closeTask} busy={taskLocked}>
@@ -278,9 +349,25 @@ export function WorkConfigBackup({ onChanged, onOpenSources, onOpenAgents, onBus
       </> : <p>来源已绑定或身份已变化。请返回并重新读取恢复状态，不会使用旧确认提交。</p>}
     </TaskView></div>}
 
+    {exportReview && <Dialog label="确认导出工作配置" busy={busy} onClose={() => setExportReview(null)}>
+      <div className="modal-header"><h2>确认导出工作配置</h2></div>
+      <div className="modal-body"><p>保存到 <code>{exportReview.path}</code></p>
+        <p>{exportReview.payload.sources.length} 个模型源 · {exportReview.payload.groups.length} 个分组 · {exportReview.payload.manual_apps?.length ?? 0} 个手工应用</p>
+        <p>文件会包含下列来源地址、模型、应用名称与编号、用量保护以及受管工具的接入意图。</p>
+        <p>厂商 Key、应用 Key、登录令牌、会话内容、请求记录和累计用量留在本机。</p>
+        <p>归档费用策略：{exportReview.payload.cost_intent ? costLabel(exportReview.payload.cost_intent) : "未记录"}</p>
+        <PayloadPreview payload={exportReview.payload} exporting/>
+      </div>
+      <div className="modal-actions"><button disabled={busy} onClick={() => setExportReview(null)}>取消</button>
+        <button className="button-primary" disabled={busy} onClick={() => void exportArchive()}>确认写入备份</button></div>
+    </Dialog>}
     {preview && <Dialog label="预览工作配置恢复" busy={busy} onClose={() => setPreview(null)}>
       <div className="modal-header"><h2>核对工作配置归档</h2></div>
-      <div className="modal-body">{error && <p className="alert error" role="alert">{error}</p>}<p>确认后先保存私有恢复前副本并暂存归档，当前来源与客户端文件不会立即改写。来源全部确认后再一次应用。</p><RestoredCostFacts cost={preview} preview /><PayloadPreview payload={preview.payload} /><p className="muted">归档校验标识：<code>{preview.digest}</code></p></div>
+      <div className="modal-body">{error && <p className="alert error" role="alert">{error}</p>}<p>确认后先保存私有恢复前副本并暂存归档，当前来源与客户端文件不会立即改写。来源全部确认后再一次应用。</p>
+      <BackupFileIdentity file={preview.file_identity}/>
+      <p>本机当前费用策略：{costLabel(preview.current_cost_intent)}</p><RestoredCostFacts cost={preview} preview />
+      <PayloadPreview payload={preview.payload} selection={{selected:selectedApps, impacts:preview.app_comparison, busy, change:setSelectedApps}}/>
+      <p className="muted">归档校验标识：<code>{preview.digest}</code></p></div>
       <div className="modal-actions"><button disabled={busy} onClick={() => setPreview(null)}>取消</button><button className="button-primary" disabled={busy} onClick={() => void stage()}>{busy ? "暂存中…" : "确认并暂存"}</button></div>
     </Dialog>}
     {undoing && <Dialog label="撤销工作配置恢复" role="alertdialog" busy={busy} onClose={() => setUndoing(false)}>

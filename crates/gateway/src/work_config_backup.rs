@@ -1,9 +1,16 @@
 //! Decision 55 orchestration. Pending archives never enter the provider registry.
+#[path = "work_config_backup/comparison.rs"]
+mod comparison;
+#[path = "work_config_backup/dormant.rs"]
+mod dormant;
+#[path = "work_config_backup/export_history.rs"]
+mod export_history;
 use super::{custom_manifest, provider_state_of, GatewayState};
 use axum::body::Body;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use comparison::{app_metadata, compare_apps, AppImpact};
 use credentials::usage_policy::CostIntent;
 use credentials::work_config_backup::{
     self as backup, Archive, Group, ManualApp, Payload, PendingRestore, RestorePlan, Source,
@@ -30,6 +37,7 @@ struct Store {
 struct Preview {
     path: PathBuf,
     file_digest: String,
+    app_comparison: BTreeMap<String, AppImpact>,
     plan: RestorePlan,
 }
 struct RuntimeCandidate {
@@ -46,6 +54,9 @@ struct Receipt {
 #[serde(deny_unknown_fields)]
 struct Request {
     path: Option<PathBuf>,
+    export_digest: Option<String>,
+    review_digest: Option<String>,
+    selected_app_ids: Option<Vec<String>>,
     preview_id: Option<String>,
     restore_id: Option<String>,
     source_id: Option<String>,
@@ -108,8 +119,11 @@ fn presets() -> Vec<Source> {
         .collect()
 }
 fn pending(document: &Value) -> Result<PendingRestore, String> {
-    serde_json::from_value(document["pending_work_config_restore"].clone())
-        .map_err(|_| "没有待完成恢复".into())
+    let restore: PendingRestore =
+        serde_json::from_value(document["pending_work_config_restore"].clone())
+            .map_err(|_| "没有待完成恢复")?;
+    io(restore.verify_selection())?;
+    Ok(restore)
 }
 fn io<T>(value: std::io::Result<T>) -> Result<T, String> {
     value.map_err(err)
@@ -131,6 +145,13 @@ fn archive_file_error(error: std::io::Error, saving: bool) -> String {
 }
 fn need<'a>(value: &'a Option<String>, name: &str) -> Result<&'a str, String> {
     value.as_deref().ok_or_else(|| format!("缺少 {name}"))
+}
+
+fn archive_path(path: Option<PathBuf>) -> Result<PathBuf, String> {
+    path.filter(|p| p.is_absolute())
+        .ok_or("请选择归档的完整绝对路径")?
+        .canonicalize()
+        .map_err(|e| archive_file_error(e, false))
 }
 
 pub(crate) async fn route(
@@ -174,6 +195,22 @@ pub(crate) async fn route(
 }
 impl GatewayState {
     fn work_config_action(&self, action: &str, request: Request) -> Result<Value, String> {
+        if action == "verify-export" {
+            let expected = need(&request.export_digest, "导出回执")?;
+            let path = archive_path(request.path)?;
+            let content =
+                backup::read_archive_file(&path).map_err(|e| archive_file_error(e, false))?;
+            if backup::digest(&content) != expected {
+                return Err(
+                    "备份文件的内容在导出后发生了变化。请核对文件，或重新导出到新位置。".into(),
+                );
+            }
+            let archive =
+                Archive::decode(&content).map_err(|_| "无法读取归档内容，请重新导出备份。")?;
+            return Ok(
+                json!({"status":"verified","sources":archive.payload.sources.len(),"manual_apps":archive.payload.manual_apps.len()}),
+            );
+        }
         let (config, _) = self.settings.as_ref().ok_or("设置存储未接线")?;
         let _agents = self.agents_io.lock().map_err(|_| "客户端配置锁不可用")?;
         let _settings = self.settings_io.lock().map_err(|_| "设置锁不可用")?;
@@ -206,31 +243,63 @@ impl GatewayState {
                     .ok_or("未在已恢复的手工应用清单中找到该编号")?;
                 self.issue_restored_app(app)
             }
-            "export" => {
-                let path = request.path.ok_or("请选择备份路径")?;
-                let payload = self.backup_payload(&document)?;
+            "export-apps" => {
+                let apps: Vec<_> = self
+                    .exportable_apps(&document)?
+                    .into_iter()
+                    .map(|app| json!({"id":app.id,"name":app.name}))
+                    .collect();
+                Ok(json!({"apps":apps}))
+            }
+            "export" | "preview-export" | "export-reviewed" => {
+                let mut payload = self.backup_payload(&document)?;
+                if let Some(ids) = &request.selected_app_ids {
+                    io(payload.select_manual_apps(ids))?;
+                }
                 let scope = if payload.manual_apps.is_empty() {
                     "same_machine_work_config"
                 } else {
                     "work_config_with_app_reconnection"
                 };
                 let encoded = io(Archive::encode(payload))?;
+                let file_digest = backup::digest(&encoded);
+                let review_digest = rev(&json!([request.path, file_digest]))?;
+                if action == "preview-export" {
+                    let archive = io(Archive::decode(&encoded))?;
+                    return Ok(
+                        json!({"status":"export_preview","path":request.path,"version":archive.version,
+                        "payload":archive.payload,"export_digest":file_digest,"review_digest":review_digest}),
+                    );
+                }
+                if action == "export-reviewed"
+                    && request.review_digest.as_deref() != Some(review_digest.as_str())
+                {
+                    return Err(
+                        "预览后的配置、所选应用或保存位置已变化。请重新预览导出内容，再确认写入。"
+                            .into(),
+                    );
+                }
+                let path = request.path.ok_or("请选择备份路径")?;
                 backup::export(&path, config.parent().ok_or("应用目录不可用")?, &encoded)
                     .map_err(|e| archive_file_error(e, true))?;
+                let record = export_history::ExportRecord::save(config, &path, &file_digest).ok();
                 Ok(
-                    json!({"status":"exported","path":path,"scope":scope,"credentials_exported":false}),
+                    json!({"status":"exported","path":path,"export_digest":file_digest,"scope":scope,"credentials_exported":false,"local_receipt_saved":record.is_some(),"last_export":record}),
                 )
             }
             "preview" => {
-                let path = request
-                    .path
-                    .filter(|p| p.is_absolute())
-                    .ok_or("请选择归档的完整绝对路径")?
-                    .canonicalize()
+                let path = archive_path(request.path)?;
+                let (content, metadata) = backup::read_archive_with_metadata(&path)
                     .map_err(|e| archive_file_error(e, false))?;
-                let content =
-                    backup::read_archive_file(&path).map_err(|e| archive_file_error(e, false))?;
                 let archive = io(Archive::decode(&content))?;
+                let file_digest = backup::digest(&content);
+                let identity = export_history::file_identity(
+                    config,
+                    &path,
+                    &metadata,
+                    &file_digest,
+                    archive.version,
+                );
                 let plan = io(RestorePlan::preview(&archive, &document, &presets()))?;
                 for source in &plan.pending.payload.sources {
                     self.validate_restore_source_identity(source)?;
@@ -240,7 +309,19 @@ impl GatewayState {
                 }
                 store.next += 1;
                 let id = format!("preview-{}-{}", std::process::id(), store.next);
-                let mut view = json!({"preview_id":id,"digest":plan.pending.archive_digest,"target_revision":plan.target_revision,"payload":plan.pending.payload,"status":"awaiting_confirmation","client_wiring_status":"intent_only"});
+                let apps = &plan.pending.payload.manual_apps;
+                let app_comparison = if apps.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    let db = self
+                        .ledger
+                        .as_ref()
+                        .ok_or("无法核对本机应用清单")?
+                        .lock()
+                        .map_err(|_| "无法核对本机应用清单")?;
+                    compare_apps(&db, &document, apps)?
+                };
+                let mut view = json!({"preview_id":id,"digest":plan.pending.archive_digest,"target_revision":plan.target_revision,"payload":plan.pending.payload,"status":"awaiting_confirmation","client_wiring_status":"intent_only","app_comparison":app_comparison,"current_cost_intent":document.get("cost_intent"),"file_identity":identity});
                 merge_view(
                     &mut view,
                     self.cost_restore_view(
@@ -259,7 +340,8 @@ impl GatewayState {
                     id,
                     Preview {
                         path,
-                        file_digest: backup::digest(&content),
+                        file_digest,
+                        app_comparison,
                         plan,
                     },
                 );
@@ -272,7 +354,29 @@ impl GatewayState {
                 if backup::digest(&current_bytes) != preview.file_digest {
                     return Err("归档已改变，请重新预览".into());
                 }
-                let undo = io(preview.plan.commit(config))?;
+                let mut plan = preview.plan.clone();
+                if let Some(ids) = &request.selected_app_ids {
+                    io(plan.select_manual_apps(ids))?;
+                }
+                let apps = &plan.pending.payload.manual_apps;
+                let undo = if apps.is_empty() {
+                    io(plan.commit(config))?
+                } else {
+                    let db = self
+                        .ledger
+                        .as_ref()
+                        .ok_or("无法核对本机应用清单")?
+                        .lock()
+                        .map_err(|_| "无法核对本机应用清单")?;
+                    let now = compare_apps(&db, &document, apps)?;
+                    if now
+                        .iter()
+                        .any(|(id, impact)| preview.app_comparison.get(id) != Some(impact))
+                    {
+                        return Err("本机应用或用量保护在预览后发生变化，请取消并重新预览。".into());
+                    }
+                    io(plan.commit(config))?
+                };
                 store.previews.remove(id);
                 store.next += 1;
                 let id = format!("restore-{}-{}", std::process::id(), store.next);
@@ -553,7 +657,15 @@ impl GatewayState {
             .map(|value| serde_json::from_value::<PendingRestore>(value.clone()).map_err(err))
             .transpose()?
             .map(|restore| restore.payload.cost_intent);
-        let mut view = json!({"status":if pending.is_some(){"restore_pending"}else{"idle"},"pending":pending,"sources":sources,"dormant":document.get("dormant_work_config_restores"),"target_revision":rev(document)?,"workspace_status":"not_verified","restored_client_wiring_intents":intents,"client_wiring_status":"intent_only"});
+        let dormant = dormant::records(document, None)?;
+        let dormant_sources = dormant::visible_sources(&dormant, document)?;
+        let mut view = json!({"status":if pending.is_some(){"restore_pending"}else{"idle"},"pending":pending,"sources":sources,"dormant":dormant,"dormant_sources":dormant_sources,"target_revision":rev(document)?,"workspace_status":"not_verified","restored_client_wiring_intents":intents,"client_wiring_status":"intent_only"});
+        if let Some((config, _)) = &self.settings {
+            match export_history::ExportRecord::read(config) {
+                Ok(record) => view["last_export"] = json!(record),
+                Err(_) => view["last_export_unavailable"] = json!(true),
+            }
+        }
         let apps = manual_intents(document)?;
         if !apps.is_empty() {
             view["restored_manual_apps"] = json!(apps.into_values().collect::<Vec<_>>());
@@ -593,6 +705,19 @@ impl GatewayState {
         Ok(
             json!({"requested_cost_intent":requested,"effective_cost_intent":effective,"needs_cost_confirmation":needs,"cost_intent_recorded":recorded}),
         )
+    }
+    fn exportable_apps(&self, document: &Value) -> Result<Vec<ManualApp>, String> {
+        let mut apps = manual_intents(document)?;
+        let store = self.ledger.as_ref().ok_or("应用账本不可用，未导出清单")?;
+        let rows = store
+            .lock()
+            .map_err(|_| "应用账本不可用")?
+            .manual_client_policies()
+            .map_err(err)?;
+        for (c, policy) in rows {
+            apps.insert(c.id.clone(), app_metadata(c, policy));
+        }
+        Ok(apps.into_values().collect())
     }
     fn backup_payload(&self, document: &Value) -> Result<Payload, String> {
         let settings: credentials::settings::Settings =
@@ -665,29 +790,8 @@ impl GatewayState {
                 sources.push(source(manifest, SourceKind::Preset));
             }
         }
-        let mut manual_apps = manual_intents(document)?;
-        let store = self.ledger.as_ref().ok_or("应用账本不可用，未导出清单")?;
-        let rows = store
-            .lock()
-            .map_err(|_| "应用账本不可用")?
-            .manual_client_policies()
-            .map_err(err)?;
-        for (c, policy) in rows {
-            manual_apps.insert(
-                c.id.clone(),
-                ManualApp {
-                    id: c.id,
-                    name: c.name,
-                    disabled: c.disabled_at.is_some(),
-                    free_only: c.free_only,
-                    archived: c.archived,
-                    allowed_models: c.allowed_models,
-                    policy,
-                },
-            );
-        }
         let mut payload = Payload {
-            manual_apps: manual_apps.into_values().collect(),
+            manual_apps: self.exportable_apps(document)?,
             sources,
             groups: settings
                 .model_groups
@@ -722,23 +826,22 @@ impl GatewayState {
                 }
             }
         }
-        if let Some(value) = document.get("dormant_work_config_restores") {
-            let records: Vec<PendingRestore> =
-                serde_json::from_value(value.clone()).map_err(err)?;
-            for record in records {
+        {
+            let active: BTreeSet<_> = payload.sources.iter().map(|s| s.id.clone()).collect();
+            for record in dormant::records(document, None)? {
                 let mut dormant_models = BTreeSet::new();
-                for source in record
-                    .payload
-                    .sources
-                    .iter()
-                    .filter(|s| record.payload.paused_providers.contains(&s.id))
-                {
+                for source in record.payload.sources.iter().filter(|s| {
+                    s.source == SourceKind::Custom
+                        && record.payload.paused_providers.contains(&s.id)
+                }) {
+                    if !active.contains(&source.id) {
+                        dormant_models.extend(source.models.clone());
+                    }
                     if let Some(current) = payload.sources.iter().find(|s| s.id == source.id) {
                         if !io(current.same_connection(source))? {
                             return Err("现有来源与休眠意图冲突，请先处理来源配置".into());
                         }
                     } else {
-                        dormant_models.extend(source.models.clone());
                         payload.sources.push(source.clone());
                         payload.paused_providers.push(source.id.clone());
                         if let Some(models) = record.payload.model_selections.get(&source.id) {
@@ -936,17 +1039,16 @@ impl GatewayState {
                 settings.paused_providers.remove(&source.id);
             }
         }
-        let mut dormant_records: Vec<PendingRestore> =
-            match document.get("dormant_work_config_restores") {
-                Some(value) => serde_json::from_value(value.clone()).map_err(err)?,
-                None => Vec::new(),
-            };
-        if !dormant_sources.is_empty() {
-            if dormant_records.len() >= 32 {
-                return Err("休眠恢复意图数量已达上限，请先处理现有意图".into());
-            }
-            dormant_records.push(pending.clone());
-        }
+        let dormant_record = (!dormant_sources.is_empty()).then(|| {
+            let mut record = pending.clone();
+            record
+                .payload
+                .paused_providers
+                .retain(|id| dormant_sources.contains(id));
+            record.selected_payload_digest = None;
+            record
+        });
+        let dormant_records = dormant::records(document, dormant_record.as_ref())?;
         let mut wiring: Vec<WiringIntent> = match document.get("restored_client_wiring_intents") {
             Some(value) => serde_json::from_value(value.clone()).map_err(err)?,
             None => Vec::new(),
@@ -1012,7 +1114,12 @@ impl GatewayState {
         if !pending.payload.manual_apps.is_empty() {
             let mut apps = manual_intents(document)?;
             for app in &pending.payload.manual_apps {
-                apps.insert(app.id.clone(), app.clone());
+                let local = apps.entry(app.id.clone()).or_insert_with(|| app.clone());
+                local.disabled |= app.disabled;
+                local.paused |= app.paused;
+                if let Some(end) = app.expires_at {
+                    local.expires_at = Some(local.expires_at.unwrap_or(end).min(end));
+                }
             }
             if apps.len() > 4096 {
                 return Err("本机手工重连清单过大".into());
@@ -1326,6 +1433,183 @@ mod tests {
         }
     }
     #[test]
+    fn last_export_and_disk_identity_distinguish_a_matching_file_a_copy_and_an_unknown_archive() {
+        let host = Fixture::new(BTreeMap::new(), &[]);
+        let other = Fixture::new(BTreeMap::new(), &[]);
+        let path = other.dir.join("work-config.json");
+        let copied = host.dir.join("work-config.json");
+        let written = host.action("export", json!({"path":path})).unwrap();
+        assert_eq!(written["local_receipt_saved"], true);
+        let record = host.action("status", json!({})).unwrap()["last_export"].clone();
+        assert_eq!(record, written["last_export"]);
+        assert_eq!(record["export_digest"], written["export_digest"]);
+        let inspect = |f: &Fixture, path: &Path| {
+            f.action("preview", json!({"path":path})).unwrap()["file_identity"].clone()
+        };
+        let original = inspect(&host, &path);
+        assert_eq!(original["receipt_match"], "same_path_and_content");
+        assert_eq!(original["matching_exported_at"], record["exported_at"]);
+        assert_eq!(original["version"], 1);
+        assert!(original["file_modified_at"].is_number());
+        std::fs::copy(&path, &copied).unwrap();
+        assert_eq!(inspect(&host, &copied)["receipt_match"], "same_content");
+        let unknown = inspect(&other, &copied);
+        assert_eq!(unknown["receipt_match"], "unknown");
+        assert!(unknown["matching_exported_at"].is_null());
+        let contents = std::fs::read(&path).unwrap();
+        assert!(!String::from_utf8_lossy(&contents).contains("exported_at"));
+        assert!(!String::from_utf8_lossy(&contents).contains("work-config.json"));
+        let mut future: Value = serde_json::from_slice(&contents).unwrap();
+        future["version"] = json!(99);
+        future["new_schema"] = json!(true);
+        std::fs::write(&copied, serde_json::to_vec(&future).unwrap()).unwrap();
+        assert!(host
+            .action("preview", json!({"path":copied}))
+            .unwrap_err()
+            .contains("v99"));
+        let failed = host.action("export", json!({"path":path})).unwrap_err();
+        assert!(failed.contains("同名文件"));
+        assert_eq!(
+            host.action("status", json!({})).unwrap()["last_export"],
+            record
+        );
+    }
+
+    #[test]
+    fn a_receipt_write_failure_does_not_discard_a_successful_export_or_block_import() {
+        let host = Fixture::new(BTreeMap::new(), &[]);
+        let other = Fixture::new(BTreeMap::new(), &[]);
+        let path = other.dir.join("backup.json");
+        std::fs::create_dir(host.dir.join("work-config-last-export.json")).unwrap();
+        let result = host.action("export", json!({"path":path})).unwrap();
+        assert_eq!(result["status"], "exported");
+        assert_eq!(result["local_receipt_saved"], false);
+        assert!(host
+            .action(
+                "verify-export",
+                json!({"path":path,"export_digest":result["export_digest"]})
+            )
+            .is_ok());
+        assert_eq!(
+            host.action("status", json!({})).unwrap()["last_export_unavailable"],
+            true
+        );
+        assert_eq!(
+            host.action("preview", json!({"path":path})).unwrap()["file_identity"]["receipt_match"],
+            "receipt_unavailable"
+        );
+    }
+    #[test]
+    fn reviewed_export_binds_destination_and_selected_content_and_keeps_the_legacy_default() {
+        let f = Fixture::new(BTreeMap::new(), &[]);
+        let out = Fixture::new(BTreeMap::new(), &[]);
+        let path = out.dir.join("one.json");
+        let other = out.dir.join("all.json");
+        {
+            let mut db = f.state.ledger.as_ref().unwrap().lock().unwrap();
+            db.create_client("one", "同名", &"a".repeat(64), 1).unwrap();
+            db.create_client("two", "同名", &"b".repeat(64), 1).unwrap();
+        }
+        let apps = f.action("export-apps", json!({})).unwrap();
+        assert_eq!(
+            apps["apps"],
+            json!([{"id":"one","name":"同名"},{"id":"two","name":"同名"}])
+        );
+        for ids in [json!(["one", "one"]), json!(["unknown"])] {
+            assert!(f
+                .action(
+                    "preview-export",
+                    json!({"path":path,"selected_app_ids":ids})
+                )
+                .is_err());
+        }
+        let preview = |ids: Value| {
+            f.action(
+                "preview-export",
+                json!({"path":path,"selected_app_ids":ids}),
+            )
+            .unwrap()
+        };
+        let review = preview(json!(["one"]));
+        assert_eq!(
+            review["payload"]["manual_apps"].as_array().unwrap().len(),
+            1
+        );
+        assert!(preview(json!([]))["payload"].get("manual_apps").is_none());
+        assert!(!path.exists());
+        let write = |dest: &Path, ids: Value, digest: &Value| {
+            f.action(
+                "export-reviewed",
+                json!({
+                    "path":dest,"selected_app_ids":ids,"review_digest":digest
+                }),
+            )
+        };
+        assert!(write(&other, json!(["one"]), &review["review_digest"]).is_err());
+        assert!(write(&path, json!(["two"]), &review["review_digest"]).is_err());
+        f.state
+            .ledger
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .rename_client("one", 1, "新名称")
+            .unwrap();
+        assert!(write(&path, json!(["one"]), &review["review_digest"]).is_err());
+        assert!(!path.exists() && !other.exists());
+        let fresh = preview(json!(["one"]));
+        let written = write(&path, json!(["one"]), &fresh["review_digest"]).unwrap();
+        let raw = std::fs::read(&path).unwrap();
+        assert_eq!(written["export_digest"], backup::digest(&raw));
+        assert_eq!(written["export_digest"], fresh["export_digest"]);
+        let exact: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(exact["payload"], fresh["payload"]);
+        assert_eq!(exact["version"], fresh["version"]);
+        f.action("export", json!({"path":other})).unwrap();
+        assert_eq!(
+            Archive::decode(&std::fs::read(&other).unwrap())
+                .unwrap()
+                .payload
+                .manual_apps
+                .len(),
+            2
+        );
+    }
+    #[test]
+    fn exported_file_check_reads_from_disk_without_changing_a_pending_restore() {
+        let f = Fixture::new(BTreeMap::new(), &[]);
+        let target = Fixture::new(BTreeMap::new(), &[]);
+        let path = target.dir.join("exported.json");
+        let receipt = f.action("export", json!({"path":path})).unwrap();
+        let request = json!({"path":path,"export_digest":receipt["export_digest"]});
+        let staged = f.stage(payload(vec![]));
+        let before = f.action("status", json!({})).unwrap();
+        let verified = f.action("verify-export", request.clone()).unwrap();
+        assert_eq!(
+            verified,
+            json!({"status":"verified","sources":0,"manual_apps":0})
+        );
+        let original = std::fs::read(&path).unwrap();
+        std::fs::write(
+            &path,
+            Archive::encode(payload(vec![custom_source("other")])).unwrap(),
+        )
+        .unwrap();
+        assert!(f
+            .action("verify-export", request.clone())
+            .unwrap_err()
+            .contains("导出后发生了变化"));
+        std::fs::remove_file(&path).unwrap();
+        assert!(f
+            .action("verify-export", request.clone())
+            .unwrap_err()
+            .contains("没有找到"));
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(f.action("verify-export", request).unwrap(), verified);
+        assert_eq!(f.action("status", json!({})).unwrap(), before);
+        assert_eq!(before["restore_id"], staged["restore_id"]);
+    }
+    #[test]
     fn installed_k17_group_referencing_default_chatgpt_exports_without_provider_override() {
         let manifests = registry::presets()
             .into_iter()
@@ -1368,6 +1652,8 @@ mod tests {
             id: "one".into(),
             name: "same".into(),
             disabled: false,
+            paused: false,
+            expires_at: None,
             free_only: true,
             archived: true,
             allowed_models: Some(vec!["one-model".into()]),
@@ -1433,6 +1719,95 @@ mod tests {
                 == 2
         );
     }
+    #[test]
+    fn selected_restore_rechecks_local_app_protection_and_binds_the_selected_ids() {
+        let target = Fixture::new(BTreeMap::new(), &[]);
+        let mut config = payload(vec![]);
+        for id in ["one", "two"] {
+            config.manual_apps.push(
+                serde_json::from_value(json!({
+                    "id":id,"name":"同名","free_only":false,"disabled":false,"policy":{"stop_at_tokens":false}
+                }))
+                .unwrap(),
+            );
+        }
+        let path = target.dir.join("apps.json");
+        std::fs::write(&path, Archive::encode(config).unwrap()).unwrap();
+        let preview = || target.action("preview", json!({"path":path})).unwrap();
+        let stage = |p: &Value, ids: Value| {
+            target.action(
+                "stage",
+                json!({"preview_id":p["preview_id"],"selected_app_ids":ids}),
+            )
+        };
+        let old = preview();
+        assert_eq!(old["app_comparison"]["one"]["disposition"], "new");
+        {
+            let mut db = target.state.ledger.as_ref().unwrap().lock().unwrap();
+            db.create_client("one", "本机", &"a".repeat(64), 100)
+                .unwrap();
+            db.create_client("other", "同名", &"b".repeat(64), 100)
+                .unwrap();
+        }
+        assert!(stage(&old, json!(["one"]))
+            .unwrap_err()
+            .contains("预览后发生变化"));
+        let current = preview();
+        assert_eq!(
+            current["app_comparison"]["one"]["disposition"],
+            "connection"
+        );
+        assert_eq!(current["app_comparison"]["one"]["local"]["name"], "本机");
+        assert_eq!(
+            current["app_comparison"]["two"]["other_ids"],
+            json!(["other"])
+        );
+        for ids in [json!(["two", "two"]), json!(["unknown"])] {
+            assert!(stage(&current, ids).is_err());
+            assert!(target.action("status", json!({})).unwrap()["pending"].is_null());
+        }
+        let staged = stage(&current, json!(["two"])).unwrap();
+        let pending = &staged["pending"];
+        assert_eq!(pending["archive_digest"], current["digest"]);
+        assert_ne!(
+            pending["archive_digest"],
+            pending["selected_payload_digest"]
+        );
+        let mut restore: PendingRestore = serde_json::from_value(pending.clone()).unwrap();
+        assert!(restore.verify_selection().is_ok());
+        restore.payload.manual_apps.clear();
+        assert!(restore.verify_selection().is_err());
+        assert_eq!(
+            pending["payload"]["manual_apps"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(pending["payload"]["manual_apps"][0]["id"], "two");
+    }
+
+    #[test]
+    fn older_pending_intent_cannot_revive_expired_or_disabled_access() {
+        let target = Fixture::new(BTreeMap::new(), &[]);
+        let app = |end: i64, disabled: bool, calls: i64| {
+            serde_json::from_value::<ManualApp>(json!({
+                "id":"one","name":"原应用","free_only":true,"disabled":disabled,"policy":{"daily_calls":calls,"stop_at_tokens":false},
+            "expires_at":end
+        })).unwrap()
+        };
+        let cutoff = 1_700_000_000;
+        for next in [app(cutoff, true, 7), app(cutoff + 200, false, 3)] {
+            let mut p = payload(vec![]);
+            p.manual_apps.push(next);
+            let staged = target.stage(p);
+            target.action("promote", json!({"restore_id":staged["restore_id"],"target_revision":staged["target_revision"]})).unwrap();
+        }
+        let state = target.action("status", json!({})).unwrap();
+        let restored = &state["restored_manual_apps"][0];
+        assert_eq!(restored["disabled"], true);
+        assert_eq!(restored["policy"]["daily_calls"], 7);
+        assert_eq!(restored["expires_at"], cutoff);
+        assert!(target.action("reconnect-app",json!({"app_id":"one","target_revision":state["target_revision"],"confirm_fresh_usage":true})).is_err());
+    }
+
     #[test]
     fn explicit_strict_cost_intent_survives_export_restore_and_restart() {
         use credentials::usage_policy::CostIntent;
@@ -1853,6 +2228,64 @@ mod tests {
         assert!(f.action("promote",json!({"restore_id":staged["restore_id"],"target_revision":bound["target_revision"]})).is_err());
         assert_eq!(std::fs::read(config).unwrap(), before);
         assert!(f.state.manifest(&source.id).is_none());
+    }
+    #[test]
+    fn repeated_app_subsets_compact_legacy_dormant_records_and_keep_mixed_source_groups() {
+        let active = custom_source("active");
+        let paused = custom_source("sleeping");
+        let mut p = payload(vec![active.clone(), paused.clone()]);
+        p.paused_providers.push(paused.id.clone());
+        p.groups.push(Group {
+            name: "mixed".into(),
+            members: vec![active.models[0].clone(), paused.models[0].clone()],
+            rule: "free_first".into(),
+        });
+        p.model_selections
+            .insert(paused.id.clone(), paused.models.clone());
+        for id in ["app-a", "app-b"] {
+            p.manual_apps.push(serde_json::from_value(json!({
+                "id":id,"name":id,"free_only":false,"disabled":false,"policy":{"stop_at_tokens":false}
+            })).unwrap());
+        }
+        let f = Fixture::new(BTreeMap::new(), &[]);
+        let path = f.dir.join("split.json");
+        let bytes = Archive::encode(p).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let config = f.dir.join("config.json");
+        let mut legacy = backup::read_document(&config).unwrap();
+        let old =
+            RestorePlan::preview(&Archive::decode(&bytes).unwrap(), &legacy, &presets()).unwrap();
+        legacy["dormant_work_config_restores"] = json!(vec![old.pending; 32]);
+        std::fs::write(&config, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        for id in ["app-a", "app-b"] {
+            let preview = f.action("preview", json!({"path":path})).unwrap();
+            let staged = f
+                .action(
+                    "stage",
+                    json!({"preview_id":preview["preview_id"],"selected_app_ids":[id]}),
+                )
+                .unwrap();
+            let bound = f.action("supply-key",json!({"restore_id":staged["restore_id"],"source_id":active.id,"expected_identity":active.identity().unwrap(),"target_revision":staged["target_revision"],"confirm_endpoint":true,"confirm_key_write":true,"key":"local-fixture-key"})).unwrap();
+            f.action("promote",json!({"restore_id":staged["restore_id"],"target_revision":bound["target_revision"]})).unwrap();
+            let view = f.action("status", json!({})).unwrap();
+            assert_eq!(view["dormant_sources"], json!([paused]));
+            assert!(
+                f.state.manifest(&active.id).is_some() && f.state.manifest(&paused.id).is_none()
+            );
+        }
+        let document = backup::read_document(&config).unwrap();
+        let records = document["dormant_work_config_restores"].as_array().unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0]["payload"].get("manual_apps").is_none());
+        let reexport = f.state.backup_payload(&document).unwrap();
+        assert_eq!(reexport.manual_apps.len(), 2);
+        assert_eq!(reexport.groups.len(), 1);
+        assert_eq!(
+            reexport.groups[0].members,
+            vec![active.models[0].clone(), paused.models[0].clone()]
+        );
+        assert_eq!(reexport.model_selections[&paused.id], paused.models);
+        assert!(Archive::encode(reexport).is_ok());
     }
     #[test]
     fn missing_key_can_be_supplied_without_premature_activation_and_paused_intent_does_not_block_next_restore(

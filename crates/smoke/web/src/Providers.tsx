@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { clientStatus, type ClientAccess } from "./client-access";
 import {
   AddProviderInput,
   AgentsPage,
@@ -21,11 +22,13 @@ import {
 } from "./api";
 import { fmtRouteReason, fmtTime, fmtUtil } from "./format";
 import { ZhipuPrice } from "./ZhipuPrice";
+import { DraftModelCatalog } from "./DraftModelCatalog";
 import { Dialog } from "./Dialog";
 import { TaskView } from "./TaskView";
 import { ModelDirectory, ModelFactsText } from "./ModelDirectory";
 import { CostIntentPanel } from "./CostIntent";
 import { SourceHealthFacts } from "./SourceHealthFacts";
+import { SourceModelAdmission } from "./SourceModelAdmission";
 import { PresetHelp, SourcePicker, sourceName } from "./SourcePicker";
 import { OpenRouterFreeEvidence, OpenRouterKeyFacts } from "./OpenRouterFacts";
 import type { SourceDestination } from "./SourceAttention";
@@ -143,7 +146,7 @@ function QuotaStatus({ quota }: { quota: ProviderSourceRow["quota"] }) {
 }
 
 function RoutingStatus({ provider }: { provider: ProviderSourceRow }) {
-  if (provider.kind !== "subscription" || !Array.isArray(provider.routing_status)) return null;
+  if (!Array.isArray(provider.routing_status)) return null;
   const entries = provider.routing_status.filter(entry => entry != null && typeof entry === "object" &&
     !Array.isArray(entry) && typeof entry.model === "string" && typeof entry.status === "string");
   if (!entries.length) return null;
@@ -175,20 +178,35 @@ function RoutingStatus({ provider }: { provider: ProviderSourceRow }) {
 
 // key 设置行内表单:粘贴 → 保存只回布尔回执(key 值永不回显,红线);
 // 保存即生效,网关凭据缓存即时失效,无需重启(ui-design §6.2)。
-function KeyForm({ p, onDone, setErr, onBusyChange }: { p: ProviderSourceRow; onDone: () => void; setErr: (s: string) => void; onBusyChange: (id: string, busy: boolean) => void }) {
+function vendorKeyValue(raw: string) {
+  return raw.trim().replace(/^Bearer\s+(?=abk1_)/i, "");
+}
+
+function AppKeyDestination({ base, confirmed, disabled, onConfirm }: { base: string; confirmed: boolean; disabled: boolean; onConfirm: (accepted: boolean) => void }) {
+  return <div>
+    <p role="alert">这是 Aubridge 应用访问凭据。{base ? <>使用此来源时，<code>{base}</code> 会收到该凭据，可在授权范围内使用它。</> : "请先核对上游地址。"} 普通模型厂商请填写其签发的 API Key。</p>
+    {base && <label><input type="checkbox" checked={confirmed} disabled={disabled} onChange={e => onConfirm(e.target.checked)} /> 我确认该地址是我信任的 Aubridge 网关，并允许发送此凭据</label>}
+  </div>;
+}
+
+function KeyForm({ p, onDone, onSaved, inputId, setErr, onBusyChange }: { p: ProviderSourceRow; onDone: () => void; onSaved?: () => void; inputId?: string; setErr: (s: string) => void; onBusyChange: (id: string, busy: boolean) => void }) {
   const [key, setKey] = useState("");
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const pending = useRef(false);
   const [replace,setReplace]=useState(false);
   const [replaceError,setReplaceError]=useState("");
+  const [firstError, setFirstError] = useState("");
   const [impact,setImpact]=useState("正在读取可能受影响的应用…");
   const replacing=["saved","environment","opencode"].includes(p.key_source??"");
   const verify=p.source==="preset" && (p.id==="openrouter" || p.id==="zhipu");
+  const [confirmedBase, setConfirmedBase] = useState<string | null>(null);
+  const appCredential = /^abk1_/i.test(vendorKeyValue(key));
+  const blockedKey = appCredential && (p.source !== "custom" || !p.base || confirmedBase !== p.base);
   async function previewReplace(){
     setReplace(true);setReplaceError("");setImpact("正在读取可能受影响的应用…");
-    try{const r=await fetchJson<{mode:string;connections:{name:string;disabled_at:number|null}[]}>("/admin/client-connections",{cache:"no-store",signal:AbortSignal.timeout(6000)});
-      const names=r.connections.filter(c=>c.disabled_at==null).map(c=>c.name);
+    try{const r=await fetchJson<{mode:string;connections:(ClientAccess & {name:string})[]}>("/admin/client-connections",{cache:"no-store",signal:AbortSignal.timeout(6000)});
+      const names=r.connections.filter(c=>clientStatus(c)==="已授权").map(c=>c.name);
       setImpact((names.length?"可能经此来源发消息的已授权应用："+names.join("、")+"。":"目前没有已登记且启用的应用。")+(r.mode==="compat"?"旧接入也可能使用此来源。":""));
     }catch{setImpact("应用列表暂不可读。所有使用此来源的连接都可能受影响。");}
   }
@@ -196,16 +214,24 @@ function KeyForm({ p, onDone, setErr, onBusyChange }: { p: ProviderSourceRow; on
   useEffect(()=>{onBusyChange(p.id,saving||confirmClear||replace);},[p.id,saving,confirmClear,replace,onBusyChange]);
 
   const save = async (verified = false) => {
-    if (!key.trim() || pending.current) return;
+    if (!key.trim() || blockedKey || pending.current) return;
     pending.current = true; setSaving(true); setSaved(false);
+    setFirstError("");
     try {
-      await postJson("/admin/keys", { id: p.id, key: key.trim(), verify_replacement:verified },AbortSignal.timeout(20000));
+      await postJson("/admin/keys", { id: p.id, key: vendorKeyValue(key), verify_replacement:verified },AbortSignal.timeout(20000));
       setReplace(false);
       setKey(""); setSaved(true);
+      onSaved?.();
       onDone();
     } catch (e) {
       if (replace) setReplaceError(e instanceof Error && !e.message.includes(key.trim()) ? e.message : "无法确认替换，请重新读取来源状态。");
-      else setErr("保存失败，请重新读取来源状态。");
+      else if (verified) {
+        const message = e instanceof Error ? e.message : "";
+        if (message.startsWith("无法连接厂商")) setFirstError("无法连接厂商。本次未保存，请检查网络后重试。");
+        else if (message.startsWith("厂商未接受验证")) setFirstError("厂商未接受这次验证。本次未保存，请核对厂商账户、Key 和访问权限后重试。");
+        else if (message.startsWith("没有适用的厂商验证依据")) setFirstError("本次未验证或保存。请先刷新官方免费价格依据，再重试。");
+        else setFirstError("无法确认验证和保存结果，请重新读取来源状态后重试。");
+      } else setErr("保存失败，请重新读取来源状态。");
     }
     pending.current = false; setSaving(false);
   };
@@ -213,7 +239,7 @@ function KeyForm({ p, onDone, setErr, onBusyChange }: { p: ProviderSourceRow; on
   if (p.key_source === "keychain_unavailable") {
     return <>
       <p>暂时无法读取这个来源的系统钥匙串。检查钥匙串是否已解锁，并允许 Aubridge 访问后重试。</p>
-      <button disabled={saving} onClick={async () => {
+      <button id={inputId} disabled={saving} onClick={async () => {
         setSaving(true);
         try {
           await postJson("/admin/keys/reload", { id: p.id });
@@ -231,15 +257,17 @@ function KeyForm({ p, onDone, setErr, onBusyChange }: { p: ProviderSourceRow; on
     <>
       <span className="actions">
         <input
+          id={inputId}
           aria-label={`${p.id} 的 API Key`}
           type="password"
           autoComplete="off"
           disabled={saving}
           placeholder="粘贴 api key"
           value={key}
-          onChange={e => { setKey(e.target.value); setSaved(false); }}
+          onChange={e => { setKey(e.target.value); setConfirmedBase(null); setSaved(false); setFirstError(""); }}
         />{" "}
-        <button className="button-primary" onClick={()=>replacing?void previewReplace():void save()} disabled={saving || !key.trim()}>
+        {verify && !replacing && <button className="button-primary" onClick={() => void save(true)} disabled={saving || !key.trim() || blockedKey}>验证并保存</button>}
+        <button className={verify && !replacing ? "ghost" : "button-primary"} onClick={()=>replacing?void previewReplace():void save()} disabled={saving || !key.trim() || blockedKey}>
           {saving ? "保存中…" : replacing ? "检查并替换" : "保存"}
         </button>{" "}
         {p.key_source === "saved" && (
@@ -248,6 +276,12 @@ function KeyForm({ p, onDone, setErr, onBusyChange }: { p: ProviderSourceRow; on
           </button>
         )}
       </span>
+      {appCredential && (p.source === "custom" ? <AppKeyDestination base={p.base} confirmed={confirmedBase === p.base} disabled={saving} onConfirm={accepted => setConfirmedBase(accepted ? p.base : null)} />
+        : <p role="alert">这是 Aubridge 给聊天应用的访问凭据。请在这里粘贴厂商账户生成的 API Key。</p>)}
+      {verify && !replacing && <p className="muted">{p.id === "openrouter"
+        ? "验证并保存会向 OpenRouter 查询此 Key 的凭据信息，不发送聊天消息。"
+        : "验证并保存会向智谱发送一条极短的文本消息，仅在官方免费价格依据有效时执行。"} 也可以直接保存，稍后再检测连接。</p>}
+      {firstError && <p role="alert" className="alert error">{firstError}</p>}
       {saved && p.key_source === "saved" && <p role="status">厂商 Key 已保存在系统钥匙串。接下来确认费用范围，再给应用创建专属凭据。</p>}
       {p.key_source === "saved" && (
         <div className="muted">{p.id === "openrouter"
@@ -299,54 +333,97 @@ async function clearKey(id: string, onDone: () => void, setErr: (s: string) => v
 }
 
 // 添加 Provider(cc-switch 式卡片流,字段固定,无自由 JSON 编辑器)。
-function AddForm({ onDone, onFailed, setErr, onBusyChange }: { onDone: () => void; onFailed: () => void; setErr: (s: string) => void; onBusyChange: (busy:boolean)=>void }) {
-  const [id, setId] = useState("");
+const sourceProtocols = {
+  chat: { name: "Chat Completions", path: "/chat/completions" },
+  anthropic: { name: "Anthropic Messages", path: "/messages" },
+  responses: { name: "OpenAI Responses", path: "/responses" },
+} as const;
+
+function inspectAddress(raw: string): { error?: string; catalogBase?: string; endpoint?: { base: string; protocol: AddProviderInput["protocol"] } } {
+  if (!raw.trim()) return {};
+  let url: URL;
+  try { url = new URL(raw.trim()); } catch { return {error: "请填写完整地址，包含 https:// 或 http://。"}; }
+  if (!/^https?:$/.test(url.protocol) || !url.hostname || url.username || url.password || /[?#]/.test(raw)) {
+    return {error: "请使用 HTTP(S) 地址，并移除用户名、密码、查询参数和片段。"};
+  }
+  const path = url.pathname.replace(/\/+$/, "");
+  if (path.endsWith("/models")) return {catalogBase: url.origin + path.slice(0, -"/models".length)};
+  for (const protocol of Object.keys(sourceProtocols) as AddProviderInput["protocol"][]) {
+    const suffix = sourceProtocols[protocol].path;
+    if (path.endsWith(suffix)) return {endpoint: {base: url.origin + path.slice(0, -suffix.length), protocol}};
+  }
+  return {};
+}
+
+function suggestedSourceId(raw: string, existing: string[]) {
+  let url: URL;
+  try { url = new URL(raw.trim()); } catch { return ""; }
+  if (!/^https?:$/.test(url.protocol) || !url.hostname || url.username || url.password) return "";
+  const host = url.hostname.toLowerCase();
+  const stem = (host === "localhost" || host === "[::1]" || /^127(?:\.\d+){3}$/.test(host) ? "local" : host)
+    .replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "source";
+  let candidate = stem;
+  for (let n = 2; existing.includes(candidate); n++) candidate = stem + "-" + n;
+  return candidate;
+}
+
+function AddForm({ existing, onDone, onFailed, setErr, onBusyChange }: { existing: string[]; onDone: (id: string) => void; onFailed: () => void; setErr: (s: string) => void; onBusyChange: (busy:boolean)=>void }) {
+  const [manualId, setManualId] = useState<string | null>(null);
   const [kind, setKind] = useState<AddProviderInput["kind"] | "">("");
   const [base, setBase] = useState("");
   const [models, setModels] = useState("");
   const [protocol, setProtocol] = useState<AddProviderInput["protocol"]>("chat");
   const [key, setKey] = useState("");
   const [saving, setSaving] = useState(false);
+  const { error: addressError, endpoint, catalogBase } = inspectAddress(base);
+  const suggested = suggestedSourceId(base, existing);
+  const id = manualId ?? suggested;
+  const idError = id && !/^[a-z0-9-]+$/.test(id) ? "源 ID 只能使用小写英文字母、数字和短横线。" :
+    id && existing.includes(id) ? "这个源 ID 已被使用，请更换或使用建议名称。" : "";
+  const [draftRevision, setDraftRevision] = useState(0);
+  const invalidateCatalog = () => { setConfirmedKey(false); setDraftRevision(revision => revision + 1); };
+  const [confirmedKey, setConfirmedKey] = useState(false);
+  const appCredential = /^abk1_/i.test(vendorKeyValue(key));
 
   useEffect(()=>{onBusyChange(saving);},[saving,onBusyChange]);
   const save = async () => {
-    if (!kind || saving) return;
+    if (!kind || !id || idError || !models.trim() || !base.trim() || saving || endpoint || catalogBase || addressError || (appCredential && !confirmedKey)) return;
     const body: AddProviderInput = {
       id,
       kind,
-      base,
+      base: base.trim(),
       models: models.split(",").map(m => m.trim()).filter(Boolean),
       protocol,
       auth: protocol === "anthropic" ? "api-key" : "bearer",
     };
-    if (key) body.key = key;
+    if (key.trim()) body.key = vendorKeyValue(key);
     setSaving(true);
     try {
       const receipt = await postJson<OpenCodeSyncReceipt>("/admin/providers", body);
       reportOpenCodeSync(receipt, setErr);
-      setId("");
-      setKind("");
-      setBase("");
-      setModels("");
-      setProtocol("chat");
       setKey("");
-      onDone();
+      onDone(id);
     } catch (e) {
       setErr(`添加 Provider 失败:${e}`);
       onFailed();
+      setSaving(false);
     }
-    setSaving(false);
   };
 
   return (
-    <form className="add-form" aria-label="添加模型源" onSubmit={e => { e.preventDefault(); void save(); }}>
+    <form className="add-form custom-source-form" aria-label="添加模型源" onSubmit={e => { e.preventDefault(); void save(); }}>
       <div className="field-grid">
-        <label className="field">源 ID
-          <input value={id} disabled={saving} onChange={e => setId(e.target.value)} placeholder="my-glm" />
-        </label>
         <label className="field">上游地址
-          <input type="url" value={base} disabled={saving} onChange={e => setBase(e.target.value)} placeholder="https://api.example.dev/v1" />
+          <input type="url" value={base} disabled={saving} aria-invalid={Boolean(addressError)} aria-describedby="custom-source-address" onChange={e => { setBase(e.target.value); invalidateCatalog(); }} placeholder="https://api.example.dev/v1" />
         </label>
+        <div>
+          <label className="field">源 ID
+            <input value={id} disabled={saving} aria-invalid={Boolean(idError)} aria-describedby="custom-source-id" onChange={e => setManualId(e.target.value)} placeholder="填写上游地址后自动生成" />
+          </label>
+          <p className="muted" id="custom-source-id">用于在本机区分来源，可自行修改。</p>
+          {idError && <p role="alert">{idError}</p>}
+          {manualId !== null && suggested && manualId !== suggested && <button type="button" disabled={saving} onClick={() => setManualId(null)}>使用建议名称 {suggested}</button>}
+        </div>
         <label className="field">来源类别（你的声明）
           <select aria-label="来源类别" value={kind} disabled={saving} onChange={e => {
             const value = e.target.value;
@@ -358,22 +435,33 @@ function AddForm({ onDone, onFailed, setErr, onBusyChange }: { onDone: () => voi
           </select>
         </label>
         <label className="field">上游协议
-          <select value={protocol} disabled={saving} onChange={e => setProtocol(e.target.value === "anthropic" ? "anthropic" : "chat")}>
-            <option value="chat">Chat Completions</option>
-            <option value="anthropic">Anthropic Messages</option>
+          <select aria-label="上游协议" value={protocol} disabled={saving} onChange={e => { setProtocol(e.target.value as AddProviderInput["protocol"]); invalidateCatalog(); }}>
+            {Object.entries(sourceProtocols).map(([value, info]) => <option key={value} value={value}>{info.name}</option>)}
           </select>
         </label>
       </div>
+      <div id="custom-source-address">
+        {addressError ? <p role="alert">{addressError}</p> : catalogBase ? <>
+          <p>这是模型目录地址。基础地址是 <code>{catalogBase}</code>，请核对上游协议。</p>
+          <button type="button" onClick={() => { setBase(catalogBase); invalidateCatalog(); }}>使用目录的基础地址</button>
+        </> : endpoint ? <>
+          <p>识别到 {sourceProtocols[endpoint.protocol].name} 消息地址。对应的上游基础地址是 <code>{endpoint.base}</code>。</p>
+          <button type="button" onClick={() => { setBase(endpoint.base); setProtocol(endpoint.protocol); invalidateCatalog(); }}>使用此基础地址和协议</button>
+        </> : <p className="muted">{base.trim() ? <>消息将发往 <code>{base.trim().replace(/\/+$/, "")}{sourceProtocols[protocol].path}</code></> : "可填写厂商提供的基础地址，或粘贴完整的消息接口地址。"}</p>}
+      </div>
       <p className="muted">类别只记录你的声明，不证明免费，也不会自动授权使用订阅。实际可用仍取决于已许可的费用范围、当前模型费用依据及其他可用条件。</p>
+      <label className="field">API Key
+        <input type="password" value={key} disabled={saving} autoComplete="off" onChange={e => { setKey(e.target.value); invalidateCatalog(); }} placeholder="可选，保存后立即生效" />
+      </label>
+      {appCredential && <AppKeyDestination base={addressError || endpoint || catalogBase ? "" : base.trim()} confirmed={confirmedKey} disabled={saving} onConfirm={value => { setConfirmedKey(value); setDraftRevision(revision => revision + 1); }} />}
+      <DraftModelCatalog key={draftRevision} base={addressError || endpoint || catalogBase ? "" : base.trim()} protocol={protocol}
+        credential={vendorKeyValue(key)} confirmed={confirmedKey} disabled={saving || (appCredential && !confirmedKey)} models={models} onSelect={setModels} />
       <label className="field">模型 ID
         <input value={models} disabled={saving} onChange={e => setModels(e.target.value)}
           placeholder="逗号分隔，如 glm-4.5-flash, glm-4.6v-flash" />
       </label>
-      <label className="field">API Key
-        <input type="password" value={key} disabled={saving} autoComplete="off" onChange={e => setKey(e.target.value)} placeholder="可选，保存后立即生效" />
-      </label>
       <div className="actions">
-        <button className="button-primary" type="submit" disabled={saving || !kind || !id || !base || !models.trim()}>
+        <button className="button-primary" type="submit" disabled={saving || !kind || !id || Boolean(idError) || !base.trim() || !models.trim() || Boolean(endpoint || catalogBase || addressError) || (appCredential && !confirmedKey)}>
           {saving ? "保存中…" : "保存模型源"}
         </button>
       </div>
@@ -661,6 +749,9 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
   const [addBusy,setAddBusy]=useState(false);
   const presetBusy = useCallback((_id: string, busy: boolean) => setAddBusy(busy), []);
   const [costBusy, setCostBusy] = useState(false);
+  const [costFrom, setCostFrom] = useState<string | null>(null);
+  const costReturn = useRef<HTMLButtonElement>(null);
+  const [repair, setRepair] = useState<{ id: string; model: string; identity: string } | null>(null);
   const returnTrigger = useRef<HTMLButtonElement>(null);
   const addTrigger = useRef<HTMLButtonElement>(null);
   const taskTrigger=useRef<HTMLButtonElement|null>(null);
@@ -688,6 +779,7 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
   const directoryActivity=useCallback((id:string,busy:boolean)=>setDirectoryBusy(current=>current[id]===busy?current:{...current,[id]:busy}),[]);
 
   const providerRevision = useRef(0);
+  const newlyAdded = useRef<string | null>(null);
   const loadProviders = (keyOnly = false) => {
     const revision = ++providerRevision.current;
     return fetchJson<ProvidersPage>(keyOnly ? "/admin/providers?sample=openrouter" : onReturn ? "/admin/providers?sample=0" : "/admin/providers").then(value => {
@@ -702,8 +794,24 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
       if(changed.length)setChecks(current=>Object.fromEntries(Object.entries(current).filter(([id])=>!changed.includes(id))));
       setData(value);
       setLoadFailed(false);
+      const id = newlyAdded.current;
+      if (id) {
+        newlyAdded.current = null;
+        setAdding(false); setAddChoice(null); setAddBusy(false);
+        if (value.providers?.some(provider => provider.id === id)) {
+          taskTrigger.current = addTrigger.current;
+          setManaged(current => ({ ...current, [id]: true })); setPurpose("manage"); setActiveProvider(id);
+        } else setErr("来源已保存，但在当前列表中找不到，请刷新后核对。");
+      }
     }).catch(error => {
-      if (revision === providerRevision.current) throw error;
+      if (revision === providerRevision.current) {
+        if (newlyAdded.current) {
+          newlyAdded.current = null;
+          setAdding(false); setAddChoice(null); setAddBusy(false);
+          throw new Error("来源已保存，请刷新模型源列表查看。");
+        }
+        throw error;
+      }
     });
   };
   const load = () => {
@@ -822,11 +930,22 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
     }
   };
 
+  const returnFromCost = () => {
+    if (!costFrom) return;
+    setActiveProvider(rows.some(row => row.id === costFrom) ? costFrom : null);
+    setCostFrom(null);
+    requestAnimationFrame(() => document.getElementById("admission-" + costFrom)?.focus());
+  };
+
   return (
     <div className="providers-page management-page">
       {returnControl}
       <div className="task-workspace-pane" hidden={activeProvider!==null || catalogVisible || adding}>
-      <div className="page-heading">
+      {costFrom && <div>
+        <button ref={costReturn} disabled={costBusy} onClick={returnFromCost}>返回模型源 · {costFrom}</button>
+        <p>保存费用选择后会返回 {costFrom} 查看可选模型。</p>
+      </div>}
+      {!costFrom && <div className="page-heading">
         <div>
           <h2 className="page-title">模型源</h2>
           <p className="page-description">明确费用范围后，按来源事实管理模型与凭据</p>
@@ -837,9 +956,9 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
             添加模型源
           </button>
         </span>
-      </div>
-      <CostIntentPanel providers={rows} onSaved={load} onBusyChange={setCostBusy} />
-      <div className="data-list" aria-label="模型源列表">
+      </div>}
+      <CostIntentPanel providers={rows} onSaved={() => { load(); returnFromCost(); }} onBusyChange={setCostBusy} />
+      {!costFrom && <div className="data-list" aria-label="模型源列表">
         {rows.map(p => {
           const result = checks[p.id];
           const models = p.models ?? [];
@@ -905,13 +1024,13 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
           <p>两者都没有：先向厂商准备可用账户或 Key；本应用不附送账号或额度。</p>
           <p>准备后仍需可运行的工具、符合条件的模型和明确的费用许可；添加来源不代表已可调用。</p>
         </div>}
-      </div>
+      </div>}
       </div>
       {adding && <TaskView title={preset ? `连接 ${sourceName(preset.id)}` : addChoice === "custom" ? "手动添加自定义来源" : "添加模型源"} busy={addBusy || refreshing}
         backLabel={addChoice ? "返回厂商列表" : "返回模型源"}
         onBack={() => { if (addChoice) setAddChoice(null); else { setAdding(false); window.requestAnimationFrame(() => addTrigger.current?.focus()); } }}>
-        {addChoice === "custom" ? <AddForm onBusyChange={setAddBusy}
-          onDone={() => { setAdding(false);setAddChoice(null);setAddBusy(false); load(); }}
+        {addChoice === "custom" ? <AddForm existing={rows.map(row => row.id)} onBusyChange={setAddBusy}
+          onDone={id => { newlyAdded.current = id; load(); }}
           onFailed={() => {
             // 读取失败时保留原新增错误。
             void loadProviders().catch(() => {});
@@ -935,6 +1054,11 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
         const result=checks[p.id];
         const models=p.models??[];
         const checkModel=models.find(model=>model===checkModels[p.id])??models[0];
+        const lastCheck = result === "checking" ? null : result ?? p.source_health?.last_check;
+        const denied = lastCheck?.model === checkModel && (lastCheck?.status === "credential-rejected" || lastCheck?.status === "access-denied") ? lastCheck : null;
+        const identity = p.source_health?.cost.connection_identity ?? p.base;
+        const retryModel = repair?.id === p.id && repair.identity === identity && models.includes(repair.model) ? repair.model : null;
+        const taskKeyId = "managed-source-key-" + p.id;
         return <div className="task-workspace-pane" hidden={activeProvider!==p.id}
         key={`${p.id}:${p.source_health?.cost.connection_identity ?? p.base}`}>
         <TaskView title={`管理模型源 · ${p.id}`} onBack={() => {setActiveProvider(null);window.requestAnimationFrame(()=>taskTrigger.current?.focus());}}
@@ -946,11 +1070,18 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
           </nav>
           <div className="task-workspace-pane" hidden={purpose!=="manage"}>
               <div className="detail-panel provider-sections">
+                <SourceModelAdmission provider={p} onCost={() => {
+                  setCostFrom(p.id); setActiveProvider(null);
+                  requestAnimationFrame(() => costReturn.current?.focus());
+                }} onOtherSource={() => { setActiveProvider(null); setAddChoice(null); setAdding(true); }}
+                  onRouting={() => document.getElementById("source-toggle-" + p.id)?.focus()} />
                 <SourceHealthFacts provider={p} />
-                {p.id==="zhipu" && <ZhipuPrice provider={p} onRefresh={load}/>}
+                {p.id==="zhipu" && <div tabIndex={-1} id="source-price-zhipu"><ZhipuPrice provider={p} onRefresh={load}/></div>}
                 <section>
                   <h3 className="section-label">凭据</h3>
-                  {p.store_key ? <KeyForm p={p} onBusyChange={keyActivity} onDone={() => { invalidateCheck(p.id); load(); }} setErr={setErr} />
+                  {p.store_key ? <KeyForm p={p} inputId={taskKeyId} onBusyChange={keyActivity}
+                    onSaved={() => { if (denied?.model) setRepair({ id: p.id, model: denied.model, identity }); }}
+                    onDone={() => { invalidateCheck(p.id); load(); }} setErr={setErr} />
                     : <p className="muted">{p.id === "claude-cli" && p.paused ? "来源未启用，启用后读取本机官方 CLI 登录；真实验收待完成。" : p.ready ? "登录凭据已就绪。" : "登录凭据尚未就绪。"}</p>}
                   {p.id === "chatgpt" && <p className="muted">
                     {p.login_source === "opencode" ? "只读取 OpenCode 的当前登录，自动更新仅保存在本应用内。" : p.login_source === "codex" ? "跟随 Codex 的当前登录。" : "登录来源未知，请在设置中确认。"}
@@ -958,7 +1089,7 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
                   </p>}
                   {p.id === "openrouter" && p.key_set && <button className="ghost" onClick={() => showQuota(p.id)}>查看 Key 与额度</button>}
                 </section>
-                {p.id === "openrouter" && <OpenRouterFreeEvidence provider={p} catalog={directory} refreshing={refreshing} onRefresh={refreshDirectory} />}
+                {p.id === "openrouter" && <div tabIndex={-1} id="source-price-openrouter"><OpenRouterFreeEvidence provider={p} catalog={directory} refreshing={refreshing} onRefresh={refreshDirectory} /></div>}
                 <section>
                   <h3 className="section-label">连接检测</h3>
                   <div className="actions">
@@ -971,7 +1102,7 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
                         {models.map(model => <option key={model} value={model}>{model}</option>)}
                       </select>
                     </label>}
-                    <button disabled={!(p.ready || p.source_health?.credential.required === false && p.source_health.credential.usable) || !checkModel || result === "checking"} onClick={() => check(p, checkModel)}>
+                    <button disabled={!(p.ready || p.source_health?.credential.required === false && p.source_health.credential.usable) || !checkModel || result === "checking"} onClick={() => { if (checkModel === retryModel) setRepair(null); void check(p, checkModel); }}>
                       {result === "checking" ? "检测中…" : "检测连接"}
                     </button>
                   </div>
@@ -981,10 +1112,24 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
                     {result.model && ` · ${result.model}`}
                     {result.upstream_status != null && ` · HTTP ${result.upstream_status}`}
                   </p>}
+                  {denied && !retryModel && <div className="guide" aria-label="处理厂商拒绝">
+                    <p>{denied.status === "credential-rejected"
+                      ? `厂商拒绝了访问 ${denied.model} 的凭据。请核对厂商账户中的 Key 是否已失效、撤销或填错。`
+                      : `厂商拒绝访问模型 ${denied.model}。请先在厂商账户核对模型权限与地区限制，再选择已获授权的模型重试。`}</p>
+                    {denied.status === "access-denied" && <button onClick={() => setPurpose("routing")}>查看此来源的模型</button>}
+                    {p.store_key && p.key_source !== "keychain_unavailable" ? <button onClick={() => document.getElementById(taskKeyId)?.focus()}>更换此来源的 Key</button>
+                      : <p>请在原登录工具中核对账户授权，再回来检测。</p>}
+                  </div>}
+                  {retryModel && <div className="guide" role="status">
+                    <p>来源凭据已更新。可再对原模型 {retryModel} 发送一次短请求，可能使用额度。</p>
+                    <button disabled={result === "checking"} onClick={() => {
+                      setRepair(null); setCheckModels(current => ({ ...current, [p.id]: retryModel })); void check(p, retryModel);
+                    }}>重新检测原模型</button>
+                  </div>}
                 </section>
                 <div className="actions">
-                  <button disabled={routingPending} onClick={() => updateRouting(p, "pause")}>{p.id === "claude-cli" ? p.paused ? "启用 Claude CLI（待实机验证）" : "停用" : p.paused ? "恢复推理" : "暂停推理"}</button>
-                  {p.routing_disabled && <button disabled={routingPending} onClick={() => updateRouting(p, "resume-routing")}
+                  <button id={p.routing_disabled ? undefined : "source-toggle-" + p.id} disabled={routingPending} onClick={() => updateRouting(p, "pause")}>{p.id === "claude-cli" ? p.paused ? "启用 Claude CLI（待实机验证）" : "停用" : p.paused ? "恢复推理" : "暂停推理"}</button>
+                  {p.routing_disabled && <button id={"source-toggle-" + p.id} disabled={routingPending} onClick={() => updateRouting(p, "resume-routing")}
                     title="确认上游限制已解除后，允许该源再次参与路由">重新允许路由</button>}
                   {p.source === "custom" && <>
                     <button onClick={() => setEditingProvider(p)}>编辑来源</button>
@@ -1014,7 +1159,7 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
             {models.length ? <ul className="model-list">{models.map(model=><li key={model}>{model}
               {p.model_availability?.[model]===false && <strong className="error"> · 厂商当前目录未列出</strong>}
               <ModelFactsText facts={p.model_facts?.[model]} /></li>)}</ul> : <p>此源没有模型。</p>}
-            <RoutingStatus provider={p} />
+            {p.kind === "subscription" && <RoutingStatus provider={p} />}
           </div>
           <div className="task-workspace-pane" hidden={purpose!=="free"}>
             {!p.free_requests?.length && <p>当前没有免费请求状态记录。</p>}
@@ -1111,6 +1256,8 @@ export function SourceInspection({ providerId, onBack, requestFacts }: {
         <div><dt>凭据</dt><dd>{provider.source_health?.credential.required === false ? "此本地来源无需凭据" : provider.source_health?.credential.required === true ? provider.source_health.credential.usable === true ? "当前本机凭据可读取，不代表本次推理成功" : provider.source_health.credential.usable === false ? "当前本机凭据不可用" : "尚未确认" : "尚未确认"}</dd></div>
         <div><dt>费用依据</dt><dd>{provider.source_health?.cost.basis === "confirmed_free" ? "此来源至少一个模型有当前确认免费依据；本次请求按其记录核对" : provider.source_health?.cost.basis === "authorized_subscription" ? "订阅费用依据" : "尚未确认"}；订阅使用授权{provider.source_health?.cost.authorized === true ? "已确认" : provider.source_health?.cost.authorized === false ? "未确认" : "状态未知"}，仍受当前费用规则约束</dd></div>
       </dl>
+      <RoutingStatus provider={provider} />
+      {provider.quota && <details><summary>查看缓存的厂商额度</summary><QuotaStatus quota={provider.quota}/></details>}
     </section>}
     <button className="ghost" disabled={state === "reading"} onClick={() => setRevision(value => value + 1)}>重新读取本机快照</button>
   </TaskView>;

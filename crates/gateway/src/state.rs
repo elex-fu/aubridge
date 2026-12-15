@@ -2709,7 +2709,7 @@ fn custom_manifest(c: &credentials::settings::CustomProvider) -> Result<Manifest
 
 const INVALID_PROVIDER_BASE: &str = "上游地址必须是合法 HTTP(S) URL，不能含用户信息、查询串或片段";
 
-fn parse_provider_base(raw: &str) -> Option<reqwest::Url> {
+pub(crate) fn parse_provider_base(raw: &str) -> Option<reqwest::Url> {
     manifest::schema::base_host(raw)?;
     let url = reqwest::Url::parse(raw).ok()?;
     (url.has_host()

@@ -6,6 +6,7 @@ import { Pricing } from "./Pricing";
 import { WorkConfigBackup } from "./WorkConfigBackup";
 import { UpdatePanel } from "./UpdatePanel";
 import { TaskView } from "./TaskView";
+import { MacLoginItem } from "./MacLoginItem";
 import "./SettingsPresentation.css";
 
 const CATEGORIES = [
@@ -157,6 +158,7 @@ export function Settings({ setErr, onOpenSources, onOpenAgents }: { setErr: (s: 
       <div id="settings-content-connections" className="settings-content" role="region" aria-labelledby="settings-category-connections" hidden={category !== "connections"}>
         <div className="task-workspace-pane" hidden={infoTask === "login" || infoTask === "share"}>
         <div className="settings-login-workspace">
+      {category === "connections" && infoTask === null && <MacLoginItem />}
       <section className="panel chatgpt-login-panel" aria-labelledby="chatgpt-login-title">
         <div className="panel-header">
           <h3 id="chatgpt-login-title">ChatGPT 登录来源</h3>

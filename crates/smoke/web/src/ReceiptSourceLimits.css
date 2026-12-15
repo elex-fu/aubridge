@@ -1,0 +1,24 @@
+.alert.receipt-limit-note {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+
+.receipt-limit-note.succeeded {
+  background: var(--surface-soft);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+.receipt-limit-note p,
+.receipt-limit-note ul {
+  margin: 0;
+}
+
+.receipt-limit-note ul { padding-left: 20px; }
+.receipt-limit-note button {
+  justify-self: start;
+  max-width: 100%;
+  white-space: normal;
+  text-align: left;
+}

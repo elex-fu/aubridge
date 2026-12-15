@@ -1,0 +1,17 @@
+.client-connection-check fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 8px 12px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.client-connection-check label {
+  display: block;
+  margin-bottom: 8px;
+}
+
+.client-section .client-connection-check input {
+  width: 100%;
+  box-sizing: border-box;
+}

@@ -40,7 +40,7 @@ def check_client_auth_contract(app, data_dir):
         version, = conn.execute("PRAGMA user_version").fetchone()
         if not tables and version == 0:
             return
-        if len(tables) != 2 or version not in range(6):
+        if len(tables) != 2 or version not in range(8):
             raise RuntimeError("Cannot verify saved client access mode")
         row = conn.execute("SELECT mode FROM client_auth_mode WHERE singleton=1").fetchone()
     if row not in (("compat",), ("registered",)):
@@ -52,6 +52,11 @@ def check_client_auth_contract(app, data_dir):
         requirements.append(("client_cost_contract", "per-application cost policy"))
     if version >= 5:
         requirements.append(("client_model_contract", "per-application model permissions"))
+    if version >= 6:
+        requirements.append(("client_expiry_contract", "application key expiry"))
+    if version >= 7:
+        requirements.extend([("client_pause_contract", "paused application keys"),
+                             ("client_weekly_budget_contract", "weekly application limits")])
     if not requirements:
         return
     metadata = Path(app) / "Contents/Resources/aubridge-build.json"

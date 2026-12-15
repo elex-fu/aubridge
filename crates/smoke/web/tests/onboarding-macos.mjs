@@ -11,7 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { chromium } from "playwright-core";
 
 assert.equal(process.platform, "darwin");
-const ui = fileURLToPath(new URL("../../ui/", import.meta.url));
+const ui = process.env.AUBRIDGE_UI_DIST ?? fileURLToPath(new URL("../../ui/", import.meta.url));
 const repo = fileURLToPath(new URL("../../../../", import.meta.url));
 const binary = fs.realpathSync(process.env.AUBRIDGE_DESKTOP_BIN ?? path.join(process.env.CARGO_TARGET_DIR ?? path.join(repo, "target"), "debug/smoke"));
 const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aub-onboarding-")));
@@ -227,6 +227,14 @@ try {
     await button(d,"关闭").click();await warning.waitFor();await page.keyboard.press("Escape");
     assert.equal(await field.innerText(), "••••••••");
     await capture("issued-visible-fields");
+    const clientPicker = d.getByRole("combobox", { name: "要填写的客户端" });
+    await clientPicker.selectOption("magpie");
+    await d.getByText(/在「供应商」点「添加供应商」/).waitFor();
+    await clientPicker.selectOption("cherry");
+    await d.getByText(/将它选为默认助手模型/).waitFor();
+    await clientPicker.selectOption("other");
+    await d.getByText(/分别填入 Base URL、API Key 和模型 ID/).waitFor();
+    assert.equal(await field.innerText(), "••••••••");
     await button(d, "检查本机凭据").click(); await d.getByText(/本机网关已接受这份凭据/).waitFor();
     await button(d, "显示凭据").click(); const key = await field.innerText(); assert.ok(key.startsWith("abk1_"));
     await button(d, "我已填入应用").click(); assert.ok(!(await d.innerText()).includes(key));
@@ -248,7 +256,7 @@ try {
   await budget.getByLabel("每月 API 等值提醒（美元）").fill("0.00001");
   await button(budget,"保存用量保护").click();await budget.getByText(/已保存，只影响这个应用/).waitFor();
   await budget.getByText(/每月 API 等值提醒（美元） 0\.00001/).waitFor();
-  await budget.getByText(/可在.*后重试/).waitFor();await budget.scrollIntoViewIfNeeded();await capture("app-budget");
+  await budget.getByText(/上限设为 0，周期重置后仍会暂停/).waitFor();await budget.scrollIntoViewIfNeeded();await capture("app-budget");
   await button(d,"关闭").click();await card("本机应用 A").getByText("本应用已达到请求次数上限",{exact:true}).waitFor();
   const chat=key=>fetch(session.endpoint+"/v1/chat/completions",{method:"POST",headers:{Authorization:"Bearer "+key,"Content-Type":"application/json"},body:JSON.stringify({model:"aubridge",messages:[{role:"user",content:"offline fixture"}]})});
   let denied=await chat(fresh);assert.equal(denied.status,429);assert.ok(Number(denied.headers.get("retry-after"))>0);

@@ -42,6 +42,51 @@ pub(crate) async fn read(
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReceiptsQuery {
+    start: String,
+    end: String,
+    client_id: String,
+    outcome: Option<String>,
+    failure_reason: Option<String>,
+}
+
+pub(crate) async fn app_receipts(
+    state: Arc<GatewayState>,
+    headers: HeaderMap,
+    query: Result<Query<ReceiptsQuery>, QueryRejection>,
+) -> Response<Body> {
+    if !state.is_valid_admin_key(security::caller_key(&headers).as_deref()) {
+        return error_response(StatusCode::UNAUTHORIZED, "admin key required");
+    }
+    let Ok(Query(query)) = query else {
+        return error(ledger::AnalyticsError::Invalid);
+    };
+    match tokio::task::spawn_blocking(move || {
+        state
+            .ledger
+            .as_ref()
+            .ok_or(ledger::AnalyticsError::Storage)?
+            .lock()
+            .map_err(|_| ledger::AnalyticsError::Storage)?
+            .export_app_receipts(
+                &query.client_id,
+                &query.start,
+                &query.end,
+                query.outcome.as_deref(),
+                query.failure_reason.as_deref(),
+                crate::upstream::unix_now(),
+            )
+    })
+    .await
+    {
+        Ok(Ok(report)) => ([("cache-control", "no-store")], Json(report)).into_response(),
+        Ok(Err(failure)) => error(failure),
+        Err(_) => error(ledger::AnalyticsError::Storage),
+    }
+}
+
 pub(crate) fn error(failure: ledger::AnalyticsError) -> Response<Body> {
     match failure {
         ledger::AnalyticsError::Invalid => error_response(

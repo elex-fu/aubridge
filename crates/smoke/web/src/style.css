@@ -380,11 +380,13 @@ details { min-width: 0; }
   font-variant-numeric: tabular-nums;
 }
 .client-usage-summary strong { font-size: 11px; }
+.client-registry-actions { display: grid; gap: 6px; }
+.scope-model-options { max-height: 14rem; overflow-y: auto; }
 .client-address-notice code { overflow-wrap: anywhere; }
 @media (max-width: 800px) {
   .client-registry li { grid-template-columns: minmax(0, 1fr) auto; }
   .client-registry .client-usage-summary { grid-row: 2; grid-column: 1 / -1; }
-  .client-registry li > button { grid-row: 1; grid-column: 2; }
+  .client-registry-actions { grid-row: 1; grid-column: 2; }
 }
 .client-registry li > div { min-width: 0; overflow-wrap: anywhere; }
 .client-registry li span { display: block; font-size: 11px; }
@@ -608,3 +610,12 @@ button.analytics-day:hover:not(:disabled) { background: var(--surface-soft); }
 .analytics-groups small { display:block; overflow-wrap:anywhere; }
 .app-usage-row { cursor: pointer; }
 .app-usage-row:hover, .app-usage-row:focus-within { background: var(--surface-soft); }
+
+.task-view-body > .custom-source-form { grid-template-columns: minmax(0, 1fr); max-width: 820px; }
+.custom-source-form > .field-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.custom-source-form code { overflow-wrap: anywhere; }
+.draft-model-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 4px 12px; }
+.draft-model-options label { display: flex; align-items: baseline; gap: 6px; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .custom-source-form > .field-grid { grid-template-columns: minmax(0, 1fr); }
+}

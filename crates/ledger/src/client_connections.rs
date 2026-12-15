@@ -3,7 +3,8 @@ use std::{collections::BTreeMap, error::Error, fmt};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::Serialize;
 
-use crate::Ledger;
+use crate::{client_budget::Policy, Ledger};
+use manifest::client_budget::ManualApp;
 
 /// Public metadata. A connection's verifier never enters serializable responses.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -15,9 +16,26 @@ pub struct ClientConnection {
     pub created_at: i64,
     pub rotated_at: Option<i64>,
     pub disabled_at: Option<i64>,
+    pub expires_at: Option<i64>,
+    pub paused: bool,
     pub free_only: bool,
     pub archived: bool,
     pub allowed_models: Option<Vec<String>>,
+}
+
+impl ClientConnection {
+    pub fn active_at(&self, now: i64) -> bool {
+        !self.paused && self.disabled_at.is_none() && self.expires_at.is_none_or(|ts| now < ts)
+    }
+}
+
+pub struct CopyClientProtection<'a> {
+    pub source_id: &'a str,
+    pub source_revision: i64,
+    pub source_budget_revision: u64,
+    pub target_id: &'a str,
+    pub target_name: &'a str,
+    pub target_hash: &'a str,
 }
 
 pub struct ClientConnectionRecord {
@@ -133,10 +151,22 @@ pub(super) fn migrate(tx: &Transaction<'_>, fresh_mode: &str) -> rusqlite::Resul
         (1, 2) => {
             read_mode(tx)?;
         }
+        (7, 3) => {
+            read_mode(tx)?;
+            tx.prepare("SELECT free_only,archived,allowed_models,expires_at,paused FROM client_connections LIMIT 0")?;
+            return super::client_budget::check_schema(tx);
+        }
+        (6, 3) => {
+            read_mode(tx)?;
+            tx.prepare("SELECT free_only,archived,allowed_models,expires_at FROM client_connections LIMIT 0")?;
+            super::client_budget::check_schema(tx)?;
+            return migrate_pause(tx);
+        }
         (5, 3) => {
             read_mode(tx)?;
             tx.prepare("SELECT free_only,archived,allowed_models FROM client_connections LIMIT 0")?;
-            return super::client_budget::check_schema(tx);
+            super::client_budget::check_schema(tx)?;
+            return migrate_expiry(tx);
         }
         (4, 3) => {
             read_mode(tx)?;
@@ -173,7 +203,25 @@ fn migrate_cost_scope(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 }
 fn migrate_models(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch("ALTER TABLE client_connections ADD COLUMN archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1));
-        ALTER TABLE client_connections ADD COLUMN allowed_models TEXT; PRAGMA user_version=5;")
+        ALTER TABLE client_connections ADD COLUMN allowed_models TEXT; PRAGMA user_version=5;")?;
+    migrate_expiry(tx)
+}
+
+fn migrate_expiry(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "ALTER TABLE client_connections ADD COLUMN expires_at INTEGER
+        CHECK(expires_at IS NULL OR (kind='generic' AND expires_at > 0));
+        PRAGMA user_version=6;",
+    )?;
+    migrate_pause(tx)
+}
+
+fn migrate_pause(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "ALTER TABLE client_connections ADD COLUMN paused INTEGER NOT NULL DEFAULT 0
+        CHECK (paused IN (0,1) AND (paused=0 OR (kind='generic' AND disabled_at IS NULL)));
+        PRAGMA user_version=7;",
+    )
 }
 
 fn read_mode(conn: &Connection) -> rusqlite::Result<String> {
@@ -198,6 +246,8 @@ fn metadata(row: &Row<'_>) -> rusqlite::Result<ClientConnection> {
         created_at: row.get("created_at")?,
         rotated_at: row.get("rotated_at")?,
         disabled_at: row.get("disabled_at")?,
+        expires_at: row.get("expires_at")?,
+        paused: row.get("paused")?,
         free_only,
         archived: row.get("archived")?,
         allowed_models: {
@@ -221,6 +271,82 @@ fn get_connection(conn: &Connection, id: &str) -> Result<ClientConnection, Clien
     )
     .optional()?
     .ok_or(ClientConnectionError::NotFound)
+}
+
+fn transaction_time(tx: &Transaction<'_>, as_of: Option<i64>) -> rusqlite::Result<i64> {
+    tx.query_row("SELECT COALESCE(?1,unixepoch())", [as_of], |row| row.get(0))
+}
+
+fn insert_protected_client(
+    tx: &Transaction<'_>,
+    app: &ManualApp,
+    hash: &str,
+    now: i64,
+) -> Result<ClientConnection, ClientConnectionError> {
+    let id = &app.id;
+    let policy = &app.policy;
+    let models = app
+        .allowed_models
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    if app.disabled || !app.valid() || app.expires_at.is_some_and(|ts| now >= ts) {
+        return Err(ClientConnectionError::Conflict);
+    }
+    let inserted = tx.execute(
+        "INSERT INTO client_connections (id, name, kind, revision, credential_hash, created_at, free_only, archived, allowed_models, expires_at, paused)
+               SELECT ?1, ?2, 'generic', 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+               WHERE NOT EXISTS (SELECT 1 FROM pending_client_migrations
+                                  WHERE id=?1 OR credential_hash=?3)",
+        params![id, app.name, hash, now, app.free_only, app.archived, models, app.expires_at, app.paused],
+    )?;
+    if inserted != 1 {
+        return Err(ClientConnectionError::Conflict);
+    }
+    if policy != &Policy::default() {
+        let encoded = serde_json::to_string(policy).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        tx.execute(
+            "INSERT INTO client_budget_config(client,revision,policy) VALUES(?1,1,?2)",
+            params![id, encoded],
+        )?;
+    }
+    get_connection(tx, id)
+}
+
+fn decode_policy(encoded: Option<String>) -> rusqlite::Result<Policy> {
+    let policy: Policy = encoded
+        .map(|json| serde_json::from_str(&json).map_err(|_| rusqlite::Error::InvalidQuery))
+        .transpose()?
+        .unwrap_or_default();
+    if !policy.valid() {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(policy)
+}
+
+fn reviewed_policy(
+    conn: &Connection,
+    id: &str,
+    expected_revision: u64,
+) -> Result<Policy, ClientConnectionError> {
+    let (revision, encoded) = conn
+        .query_row(
+            "SELECT revision,policy FROM client_budget_config WHERE client=?1",
+            [id],
+            |row| Ok((row.get::<_, u64>(0)?, Some(row.get::<_, String>(1)?))),
+        )
+        .optional()?
+        .unwrap_or((0, None));
+    if revision != expected_revision {
+        return Err(ClientConnectionError::Conflict);
+    }
+    Ok(decode_policy(encoded)?)
+}
+
+enum ScopeEdit<'a> {
+    Models(Option<&'a [String]>),
+    Cost(bool),
 }
 
 impl Ledger {
@@ -271,21 +397,17 @@ impl Ledger {
     pub fn manual_client_policies(
         &self,
     ) -> rusqlite::Result<Vec<(ClientConnection, crate::client_budget::Policy)>> {
-        let mut stmt=self.conn.prepare("SELECT c.id,c.name,c.kind,c.revision,c.created_at,c.rotated_at,c.disabled_at,c.free_only,c.archived,c.allowed_models,b.policy
-          FROM client_connections c LEFT JOIN client_budget_config b ON c.id=b.client WHERE c.kind='generic' ORDER BY c.id")?;
-        let rows = stmt.query_map([], |row| {
-            let encoded: Option<String> = row.get("policy")?;
-            let policy = encoded
-                .map(|s| {
-                    serde_json::from_str::<crate::client_budget::Policy>(&s)
-                        .map_err(|_| rusqlite::Error::InvalidQuery)
-                })
-                .transpose()?
-                .unwrap_or_default();
-            if !policy.valid() {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-            Ok((metadata(row)?, policy))
+        self.connection_policies(true)
+    }
+
+    pub fn connection_policies(
+        &self,
+        manual_only: bool,
+    ) -> rusqlite::Result<Vec<(ClientConnection, crate::client_budget::Policy)>> {
+        let mut stmt=self.conn.prepare("SELECT c.id,c.name,c.kind,c.revision,c.created_at,c.rotated_at,c.disabled_at,c.free_only,c.archived,c.allowed_models,c.expires_at,c.paused,b.policy
+          FROM client_connections c LEFT JOIN client_budget_config b ON c.id=b.client WHERE (NOT ?1 OR c.kind='generic') ORDER BY c.id")?;
+        let rows = stmt.query_map([manual_only], |row| {
+            Ok((metadata(row)?, decode_policy(row.get("policy")?)?))
         })?;
         rows.collect()
     }
@@ -297,15 +419,32 @@ impl Ledger {
         hash: &str,
         now: i64,
     ) -> Result<ClientConnection, ClientConnectionError> {
+        self.create_client_with_expiry(id, name, hash, now, None, None)
+    }
+
+    pub fn create_client_with_expiry(
+        &mut self,
+        id: &str,
+        name: &str,
+        hash: &str,
+        now: i64,
+        expires_at: Option<i64>,
+        initial_daily_calls: Option<u64>,
+    ) -> Result<ClientConnection, ClientConnectionError> {
         self.create_protected_client(
             &manifest::client_budget::ManualApp {
                 id: id.into(),
                 name: name.into(),
                 disabled: false,
+                paused: false,
                 free_only: false,
                 archived: false,
                 allowed_models: None,
-                policy: Default::default(),
+                expires_at,
+                policy: crate::client_budget::Policy {
+                    daily_calls: initial_daily_calls,
+                    ..Default::default()
+                },
             },
             hash,
             now,
@@ -319,41 +458,77 @@ impl Ledger {
         hash: &str,
         now: i64,
     ) -> Result<ClientConnection, ClientConnectionError> {
-        let id = &app.id;
-        let policy = &app.policy;
-        let models = app
-            .allowed_models
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|_| rusqlite::Error::InvalidQuery)?;
-        if app.disabled || !app.valid() {
-            return Err(ClientConnectionError::Conflict);
-        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let inserted = tx.execute(
-            "INSERT INTO client_connections (id, name, kind, revision, credential_hash, created_at, free_only, archived, allowed_models)
-               SELECT ?1, ?2, 'generic', 1, ?3, ?4, ?5, ?6, ?7
-               WHERE NOT EXISTS (SELECT 1 FROM pending_client_migrations
-                                  WHERE id=?1 OR credential_hash=?3)",
-            params![id, app.name, hash, now, app.free_only,app.archived,models],
-        )?;
-        if inserted != 1 {
-            return Err(ClientConnectionError::Conflict);
-        }
-        if policy != &crate::client_budget::Policy::default() {
-            let encoded =
-                serde_json::to_string(policy).map_err(|_| rusqlite::Error::InvalidQuery)?;
-            tx.execute(
-                "INSERT INTO client_budget_config(client,revision,policy) VALUES(?1,1,?2)",
-                params![id, encoded],
-            )?;
-        }
-        let connection = get_connection(&tx, id)?;
+        let connection = insert_protected_client(&tx, app, hash, now)?;
         tx.commit()?;
         Ok(connection)
+    }
+
+    /// Copy the source's reviewed protection. A new connection starts its own usage history.
+    pub fn copy_client_protection(
+        &mut self,
+        request: CopyClientProtection<'_>,
+        as_of: Option<i64>,
+    ) -> Result<ClientConnection, ClientConnectionError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = transaction_time(&tx, as_of)?;
+        let source = get_connection(&tx, request.source_id)?;
+        if source.kind != "generic"
+            || !source.active_at(now)
+            || source.revision != request.source_revision
+        {
+            return Err(ClientConnectionError::Conflict);
+        }
+        let policy = reviewed_policy(&tx, request.source_id, request.source_budget_revision)?;
+        let app = ManualApp {
+            id: request.target_id.into(),
+            name: request.target_name.into(),
+            disabled: false,
+            paused: false,
+            archived: false,
+            free_only: source.free_only,
+            expires_at: source.expires_at,
+            allowed_models: source.allowed_models,
+            policy,
+        };
+        let connection = insert_protected_client(&tx, &app, request.target_hash, now)?;
+        tx.commit()?;
+        Ok(connection)
+    }
+
+    /// Pausing suspends admissions while keeping the verifier and its accounting identity.
+    pub fn set_client_paused(
+        &mut self,
+        id: &str,
+        expected_revision: i64,
+        paused: bool,
+        now: i64,
+    ) -> Result<ClientConnection, ClientConnectionError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = get_connection(&tx, id)?;
+        if current.kind != "generic"
+            || current.disabled_at.is_some()
+            || current.expires_at.is_some_and(|end| end <= now)
+            || current.revision != expected_revision
+        {
+            return Err(ClientConnectionError::Conflict);
+        }
+        if current.paused == paused {
+            return Ok(current);
+        }
+        tx.execute(
+            "UPDATE client_connections SET paused=?2, revision=revision+1 WHERE id=?1",
+            params![id, paused],
+        )?;
+        let changed = get_connection(&tx, id)?;
+        tx.commit()?;
+        Ok(changed)
     }
 
     pub fn archive_client(
@@ -385,31 +560,9 @@ impl Ledger {
         revision: i64,
         models: Option<&[String]>,
     ) -> Result<ClientConnection, ClientConnectionError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row = get_connection(&tx, id)?;
-        if row.kind != "generic"
-            || row.disabled_at.is_some()
-            || row.revision != revision
-            || !manifest::client_budget::valid_models(models)
-        {
-            return Err(ClientConnectionError::Conflict);
-        }
-        if row.allowed_models.as_deref() != models {
-            let json = models
-                .map(serde_json::to_string)
-                .transpose()
-                .map_err(|_| rusqlite::Error::InvalidQuery)?;
-            tx.execute(
-                "UPDATE client_connections SET allowed_models=?2,revision=revision+1 WHERE id=?1",
-                params![id, json],
-            )?;
-        }
-        let row = get_connection(&tx, id)?;
-        tx.commit()?;
-        Ok(row)
+        self.set_client_scope(id, revision, ScopeEdit::Models(models), None)
     }
+
     /// Renaming only changes the label. Rotation, counters and credential verification stay intact.
     pub fn rename_client(
         &mut self,
@@ -446,9 +599,38 @@ impl Ledger {
         new_hash: Option<&str>,
         now: i64,
     ) -> Result<ClientConnection, ClientConnectionError> {
+        self.mutate_reviewed_client(id, expected_revision, new_hash, Some(now), None)
+    }
+
+    pub fn rotate_client_reviewed(
+        &mut self,
+        id: &str,
+        expected_revision: i64,
+        new_hash: &str,
+        as_of: Option<i64>,
+        expected_budget_revision: Option<u64>,
+    ) -> Result<ClientConnection, ClientConnectionError> {
+        self.mutate_reviewed_client(
+            id,
+            expected_revision,
+            Some(new_hash),
+            as_of,
+            expected_budget_revision,
+        )
+    }
+
+    fn mutate_reviewed_client(
+        &mut self,
+        id: &str,
+        expected_revision: i64,
+        new_hash: Option<&str>,
+        as_of: Option<i64>,
+        expected_budget_revision: Option<u64>,
+    ) -> Result<ClientConnection, ClientConnectionError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = transaction_time(&tx, as_of)?;
         let current = get_connection(&tx, id)?;
         if current.disabled_at.is_some()
             && new_hash.is_none()
@@ -458,13 +640,19 @@ impl Ledger {
             tx.commit()?;
             return Ok(current);
         }
-        if current.disabled_at.is_some() || current.revision != expected_revision {
+        if current.disabled_at.is_some()
+            || current.revision != expected_revision
+            || (new_hash.is_some() && !current.active_at(now))
+        {
             return Err(ClientConnectionError::Conflict);
+        }
+        if let Some(revision) = expected_budget_revision {
+            reviewed_policy(&tx, id, revision)?;
         }
         let updated = tx.execute(
             "UPDATE client_connections SET revision=revision+1, credential_hash=?3,
                rotated_at=CASE WHEN ?3 IS NOT NULL THEN ?4 ELSE rotated_at END,
-               disabled_at=CASE WHEN ?3 IS NULL THEN ?4 ELSE NULL END
+               disabled_at=CASE WHEN ?3 IS NULL THEN ?4 ELSE NULL END, paused=0
              WHERE id=?1 AND revision=?2 AND disabled_at IS NULL
                AND NOT EXISTS (SELECT 1 FROM pending_client_migrations WHERE credential_hash=?3)",
             params![id, expected_revision, new_hash, now],
@@ -483,20 +671,52 @@ impl Ledger {
         expected_revision: i64,
         free_only: bool,
     ) -> Result<ClientConnection, ClientConnectionError> {
+        self.set_client_scope(id, expected_revision, ScopeEdit::Cost(free_only), None)
+    }
+
+    fn set_client_scope(
+        &mut self,
+        id: &str,
+        revision: i64,
+        edit: ScopeEdit<'_>,
+        as_of: Option<i64>,
+    ) -> Result<ClientConnection, ClientConnectionError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Take the clock reading after obtaining the write lock.
+        let now = transaction_time(&tx, as_of)?;
         let current = get_connection(&tx, id)?;
-        if current.disabled_at.is_some() || current.revision != expected_revision {
+        if current.revision != revision || !current.active_at(now) {
             return Err(ClientConnectionError::Conflict);
         }
-        if current.free_only == free_only {
-            return Ok(current);
+        match edit {
+            ScopeEdit::Models(models) => {
+                if current.kind != "generic" || !manifest::client_budget::valid_models(models) {
+                    return Err(ClientConnectionError::Conflict);
+                }
+                if current.allowed_models.as_deref() == models {
+                    return Ok(current);
+                }
+                let json = models
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                tx.execute(
+                    "UPDATE client_connections SET allowed_models=?2,revision=revision+1 WHERE id=?1",
+                    params![id, json],
+                )?;
+            }
+            ScopeEdit::Cost(free_only) => {
+                if current.free_only == free_only {
+                    return Ok(current);
+                }
+                tx.execute(
+                    "UPDATE client_connections SET free_only=?2,revision=revision+1 WHERE id=?1",
+                    params![id, free_only],
+                )?;
+            }
         }
-        tx.execute(
-            "UPDATE client_connections SET free_only=?2, revision=revision+1 WHERE id=?1",
-            params![id, free_only],
-        )?;
         let updated = get_connection(&tx, id)?;
         tx.commit()?;
         Ok(updated)
@@ -633,18 +853,24 @@ impl Ledger {
 }
 
 #[cfg(test)]
+#[path = "client_protection_tests.rs"]
+mod protection_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn with_database(f: impl FnOnce(&std::path::Path)) {
+    pub(super) fn with_database(f: impl FnOnce(&std::path::Path)) {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
-            "aubridge-client-connections-{}-{}",
+            "aubridge-client-connections-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir(&root).unwrap();
         f(&root.join("ledger.sqlite"));
@@ -702,7 +928,300 @@ mod tests {
     }
 
     #[test]
-    fn v4_registered_connections_keep_verifier_limits_and_usage_on_v5() {
+    fn deadlines_survive_rotation_and_restart_and_do_not_prevent_disabling_expired_keys() {
+        with_database(|path| {
+            let mut db = Ledger::open_personal(path).unwrap();
+            let a = db
+                .create_client_with_expiry(
+                    "a",
+                    "Temporary",
+                    &"a".repeat(64),
+                    100,
+                    Some(102),
+                    Some(1),
+                )
+                .unwrap();
+            assert!(a.active_at(101));
+            assert!(!a.active_at(102));
+            let rotated = db
+                .mutate_client("a", a.revision, Some(&"b".repeat(64)), 101)
+                .unwrap();
+            assert_eq!(rotated.expires_at, a.expires_at);
+            drop(db);
+
+            let mut db = Ledger::open_personal(path).unwrap();
+            let (connection, policy) = db.manual_client_policies().unwrap().pop().unwrap();
+            assert_eq!(connection, rotated);
+            assert_eq!(policy.daily_calls, Some(1));
+            assert!(db
+                .mutate_client("a", connection.revision, Some(&"c".repeat(64)), 102)
+                .is_err());
+            assert!(db.set_client_budget("a", 1, &policy, 102).is_err());
+            assert_eq!(
+                db.client_records().unwrap()[0].secret_hash.as_deref(),
+                Some("b".repeat(64).as_str())
+            );
+            let disabled = db
+                .mutate_client("a", connection.revision, None, 103)
+                .unwrap();
+            assert_eq!(disabled.expires_at, Some(102));
+            assert!(!disabled.active_at(101));
+            assert!(db.client_records().unwrap()[0].secret_hash.is_none());
+            assert!(db
+                .create_client_with_expiry(
+                    "expired",
+                    "Restored",
+                    &"e".repeat(64),
+                    102,
+                    Some(102),
+                    None
+                )
+                .is_err());
+        });
+    }
+
+    #[test]
+    fn model_and_cost_scope_edits_stop_at_the_deadline_but_organization_stays_available() {
+        let mut db = Ledger::open_personal(":memory:").unwrap();
+        let deadline = 123_456_789;
+        let grant = db
+            .create_client_with_expiry(
+                "trial",
+                "Trial",
+                &"d".repeat(64),
+                deadline - 2,
+                Some(deadline),
+                None,
+            )
+            .unwrap();
+        let models = vec!["sonnet".into()];
+        let before = db
+            .set_client_scope(
+                "trial",
+                grant.revision,
+                ScopeEdit::Models(Some(&models)),
+                Some(deadline - 1),
+            )
+            .unwrap();
+        let before = db
+            .set_client_scope(
+                "trial",
+                before.revision,
+                ScopeEdit::Cost(true),
+                Some(deadline - 1),
+            )
+            .unwrap();
+        for now in [deadline, deadline + 1] {
+            assert!(matches!(
+                db.set_client_scope("trial", before.revision, ScopeEdit::Models(None), Some(now)),
+                Err(ClientConnectionError::Conflict)
+            ));
+            assert!(matches!(
+                db.set_client_scope("trial", before.revision, ScopeEdit::Cost(false), Some(now)),
+                Err(ClientConnectionError::Conflict)
+            ));
+        }
+        assert!(matches!(
+            db.set_client_models("trial", before.revision, None),
+            Err(ClientConnectionError::Conflict)
+        ));
+        assert!(matches!(
+            db.set_client_cost_scope("trial", before.revision, false),
+            Err(ClientConnectionError::Conflict)
+        ));
+        assert_eq!(db.client_records().unwrap()[0].connection, before);
+        let renamed = db
+            .rename_client("trial", before.revision, "Expired trial")
+            .unwrap();
+        let archived = db.archive_client("trial", renamed.revision, true).unwrap();
+        assert!(db
+            .mutate_client("trial", archived.revision, None, deadline + 1)
+            .unwrap()
+            .disabled_at
+            .is_some());
+    }
+
+    #[test]
+    fn v5_existing_grants_remain_long_lived_after_upgrade() {
+        with_database(|path| {
+            let mut db = Ledger::open_personal(path).unwrap();
+            let old = db
+                .create_client("existing", "Existing", &"f".repeat(64), 50)
+                .unwrap();
+            db.conn
+                .execute_batch(
+                    "ALTER TABLE client_connections DROP COLUMN paused;
+                     ALTER TABLE client_connections DROP COLUMN expires_at; PRAGMA user_version=5;",
+                )
+                .unwrap();
+            drop(db);
+            let db = Ledger::open_personal(path).unwrap();
+            let record = db.client_records().unwrap().pop().unwrap();
+            assert_eq!(record.connection, old);
+            assert!(record.connection.active_at(i64::MAX));
+            assert_eq!(record.secret_hash, Some("f".repeat(64)));
+            assert!(
+                crate::client_auth_requirements(path.parent().unwrap())
+                    .unwrap()
+                    .expiry
+            );
+        });
+    }
+
+    #[test]
+    fn initial_protection_failure_rolls_back_credential_creation() {
+        let mut db = Ledger::open_personal(":memory:").unwrap();
+        let mut app = manifest::client_budget::ManualApp {
+            id: "a".into(),
+            name: "Chat".into(),
+            disabled: false,
+            paused: false,
+            free_only: false,
+            archived: false,
+            allowed_models: Some(vec!["aubridge".into()]),
+            expires_at: Some(30),
+            policy: manifest::client_budget::Policy {
+                daily_calls: Some(0),
+                ..Default::default()
+            },
+        };
+        let verifier = "a".repeat(64);
+        assert!(matches!(
+            db.create_protected_client(&app, &verifier, 1),
+            Err(ClientConnectionError::Conflict)
+        ));
+        assert!(db.client_records().unwrap().is_empty());
+        app.allowed_models = Some(vec!["model-one".into()]);
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER stop_initial_budget BEFORE INSERT ON client_budget_config
+            BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END",
+            )
+            .unwrap();
+        assert!(db.create_protected_client(&app, &verifier, 1).is_err());
+        assert!(db.client_records().unwrap().is_empty());
+        db.conn
+            .execute_batch("DROP TRIGGER stop_initial_budget")
+            .unwrap();
+        let result = db.create_protected_client(&app, &verifier, 1).unwrap();
+        assert_eq!(result.revision, 1);
+        assert_eq!(result.allowed_models, app.allowed_models);
+        assert_eq!(
+            db.client_budget("a", 1).unwrap().block.unwrap().code,
+            "client-call-limit"
+        );
+    }
+
+    #[test]
+    fn paused_grants_keep_their_verifier_and_usage_across_restart_and_explicit_resume() {
+        with_database(|path| {
+            let mut db = Ledger::open_personal(path).unwrap();
+            let hash = "a".repeat(64);
+            let grant = db
+                .create_client_with_expiry("a", "Chat", &hash, 1, Some(50), Some(2))
+                .unwrap();
+            assert!(db.begin_client_request("a", "first", 2).unwrap().is_none());
+            db.settle_client_budget("first", true, false, &[]).unwrap();
+            let paused = db.set_client_paused("a", grant.revision, true, 3).unwrap();
+            assert!(paused.paused && !paused.active_at(3));
+            assert!(db
+                .mutate_client("a", paused.revision, Some(&"b".repeat(64)), 4)
+                .is_err());
+            assert!(db.set_client_paused("a", grant.revision, false, 4).is_err());
+            assert_eq!(
+                db.set_client_paused("a", paused.revision, true, 4).unwrap(),
+                paused
+            );
+            drop(db);
+            let mut db = Ledger::open_personal(path).unwrap();
+            let record = db.client_records().unwrap().pop().unwrap();
+            assert_eq!(record.connection, paused);
+            assert_eq!(record.secret_hash.as_ref(), Some(&hash));
+            assert_eq!(db.client_budget("a", 4).unwrap().day.calls, 1);
+            let resumed = db
+                .set_client_paused("a", paused.revision, false, 4)
+                .unwrap();
+            assert!(resumed.active_at(4));
+            assert_eq!(
+                db.client_records().unwrap()[0].secret_hash.as_ref(),
+                Some(&hash)
+            );
+            assert_eq!(
+                db.client_budget("a", 4).unwrap().day.remaining_calls,
+                Some(1)
+            );
+            let paused = db
+                .set_client_paused("a", resumed.revision, true, 49)
+                .unwrap();
+            assert!(db
+                .set_client_paused("a", paused.revision, false, 50)
+                .is_err());
+            let disabled = db.mutate_client("a", paused.revision, None, 51).unwrap();
+            assert!(!disabled.paused && disabled.disabled_at.is_some());
+            assert!(db
+                .set_client_paused("a", disabled.revision, false, 52)
+                .is_err());
+            assert!(db.client_records().unwrap()[0].secret_hash.is_none());
+        });
+    }
+
+    #[test]
+    fn restored_paused_grants_remain_suspended_and_v6_grants_keep_their_original_deadline() {
+        with_database(|path| {
+            let mut db = Ledger::open_personal(path).unwrap();
+            let previous = db
+                .create_client_with_expiry(
+                    "existing",
+                    "Existing",
+                    &"f".repeat(64),
+                    50,
+                    Some(90),
+                    None,
+                )
+                .unwrap();
+            db.conn
+                .execute_batch(
+                    "ALTER TABLE client_connections DROP COLUMN paused; PRAGMA user_version=6;",
+                )
+                .unwrap();
+            drop(db);
+            let mut db = Ledger::open_personal(path).unwrap();
+            assert_eq!(db.client_records().unwrap()[0].connection, previous);
+            assert!(
+                crate::client_auth_requirements(path.parent().unwrap())
+                    .unwrap()
+                    .pause
+            );
+            let archived:manifest::client_budget::ManualApp=serde_json::from_value(serde_json::json!({
+                "id":"restored","name":"Restored", "free_only":true, "disabled":false,"paused":true,
+                "expires_at":90,"allowed_models":["model-one"],"policy":{"daily_calls":1,"stop_at_tokens":false}
+            })).unwrap();
+            let grant = db
+                .create_protected_client(&archived, &"e".repeat(64), 60)
+                .unwrap();
+            assert!(grant.paused && !grant.active_at(60));
+            let (public_info, policy) = db.manual_client_policies().unwrap().pop().unwrap();
+            assert_eq!(public_info, grant);
+            assert_eq!(policy.daily_calls, Some(1));
+            assert_eq!(grant.allowed_models, archived.allowed_models);
+            assert_eq!(grant.expires_at, Some(90));
+            let resumed = db
+                .set_client_paused("restored", grant.revision, false, 61)
+                .unwrap();
+            assert!(resumed.active_at(61));
+            assert!(!resumed.active_at(90));
+            let disabled = db
+                .mutate_client("restored", resumed.revision, None, 62)
+                .unwrap();
+            assert!(matches!(
+                db.set_client_paused("restored", disabled.revision, false, 63),
+                Err(ClientConnectionError::Conflict)
+            ));
+        });
+    }
+
+    #[test]
+    fn v4_registered_connections_keep_verifier_limits_and_usage_on_upgrade() {
         with_database(|path| {
             let hash = "e".repeat(64);
             let mut old = Connection::open(path).unwrap();
@@ -733,7 +1252,7 @@ mod tests {
                 db.conn
                     .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                     .unwrap(),
-                5
+                7
             );
             let row = db.client_records().unwrap().pop().unwrap();
             assert_eq!(row.secret_hash, Some(hash));
@@ -862,6 +1381,24 @@ mod tests {
             let mut db = Ledger::open_personal(path).unwrap();
             let activated = db.finish_client_migration("tool", &target, 3).unwrap();
             assert_eq!(activated.kind, "codex");
+            assert!(matches!(
+                db.copy_client_protection(
+                    CopyClientProtection {
+                        source_id: "tool",
+                        source_revision: activated.revision,
+                        source_budget_revision: 0,
+                        target_id: "copy",
+                        target_name: "Copy",
+                        target_hash: &"e".repeat(64),
+                    },
+                    Some(3)
+                ),
+                Err(ClientConnectionError::Conflict)
+            ));
+            assert!(matches!(
+                db.set_client_paused("tool", activated.revision, true, 3),
+                Err(ClientConnectionError::Conflict)
+            ));
             assert!(db.pending_client_migrations().unwrap().is_empty());
             db.mutate_client("tool", activated.revision, None, 4)
                 .unwrap();

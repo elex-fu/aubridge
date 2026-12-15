@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState, type Ref } from "react";
-import { cherryStudio, fetchJson, type DecisionRow, type ValueEstimate } from "./api";
+import { fetchJson, type DecisionRow, type ValueEstimate } from "./api";
+import { isCherryStudioName, OpenCherryStudio } from "./OpenCherryStudio";
 import { fmtRouteReason, fmtTime } from "./format";
 import { RequestTrace } from "./Proxy";
 import { ClientBudget } from "./ClientBudget";
+import { ReceiptSourceLimits } from "./ReceiptSourceLimits";
+import { ReceiptSupportDiagnostic } from "./ReceiptSupportDiagnostic";
 
 type ClientDecision = DecisionRow & { client_id: string };
 type Usage = {
@@ -56,8 +59,7 @@ export function ReceiptDetail({ client, requestId, focusVersion = 0, disabled = 
     row?.outcome === "no-candidate" ? "当时没有符合条件的模型。请核对来源凭据、目录和费用范围。" :
     row?.outcome === "cost-unconfirmed-free" ? "费用保护已阻止调用。OpenRouter 可刷新免费模型目录，智谱可重新核对官方价格，再检查可用模型。" :
     row?.outcome === "cost-subscription-not-authorized" || row?.outcome === "cost-intent-required" || row?.outcome === "cost-policy-invalid" ?
-      "费用保护已阻止调用。请在模型源核对并明确保存全局费用范围。" :
-    row?.outcome === "rate-limited" ? "来源当时受到限流。可检查额度与重试时间，再决定何时重新发送。" : null;
+      "费用保护已阻止调用。请在模型源核对并明确保存全局费用范围。" : null;
   return <section className="client-detail" aria-label="本次调用详情">
     <div className="panel-heading"><h4 ref={title} tabIndex={-1}>本次调用</h4><button className="ghost" onClick={() => setRevision(value => value + 1)}>重新读取详情</button></div>
     <p>请求 ID <code>{requestId}</code></p>
@@ -65,6 +67,8 @@ export function ReceiptDetail({ client, requestId, focusVersion = 0, disabled = 
       <p role="status">这份连接下没有找到该请求。请核对请求 ID，已清除的历史无法再关联。</p> :
       <>
         <p>{fmtTime(row.ts)} · {outcomeLabel(row.outcome)} · 网关记录的来源 {row.provider || "未记录"} · 请求模型 {row.model || "未记录"} · 服务模型 {row.served_model || "未记录"}</p>
+        <ReceiptSupportDiagnostic decision={row}/>
+        <ReceiptSourceLimits key={requestId} decision={row}/>
         {(row.outcome === "client-token-limit" || row.outcome === "client-call-limit") &&
           <ClientBudget id={client} disabled={disabled} receiptLimit={row.outcome} onObserve={onObserve}
             refreshRevision={budgetRevision} onSaved={onBudgetSaved}/>}
@@ -104,23 +108,6 @@ export function ClientReceipts({ client, name, disabled, onSources, onAppCosts, 
   const [lookup, setLookup] = useState("");
   const loadMore = useRef<AbortController | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
-  const [canOpen, setCanOpen] = useState(false);
-  const [openError, setOpenError] = useState("");
-  const knownCherry = /^cherry\s*studio$/i.test(name.trim());
-  useEffect(() => {
-    let active = true;
-    setCanOpen(false); setOpenError("");
-    if (!knownCherry || disabled) return;
-    const detect = () => { cherryStudio(false).then(found => { if (active) setCanOpen(found); }).catch(() => {}); };
-    detect(); window.addEventListener("focus", detect);
-    return () => { active = false; window.removeEventListener("focus", detect); };
-  }, [knownCherry, disabled]);
-  async function openClient() {
-    setOpenError("");
-    try {
-      if (!await cherryStudio(true)) { setCanOpen(false); setOpenError("未找到 Cherry Studio，请手动打开应用发送消息。"); }
-    } catch { setOpenError("未能打开 Cherry Studio，请手动打开应用发送消息。"); }
-  }
 
   useEffect(() => {
     const request = new AbortController();
@@ -189,8 +176,7 @@ export function ClientReceipts({ client, name, disabled, onSources, onAppCosts, 
   return <section ref={sectionRef} tabIndex={-1} className="client-section" aria-label="应用调用回执">
     <div className="panel-heading"><h3 ref={heading} tabIndex={-1}>调用回执</h3><button className="ghost" disabled={watching} onClick={() => setReadPlan({ observe: false })}>刷新回执</button></div>
     {!disabled && <div className="actions"><button className="ghost" disabled={watching || status !== "ready"} onClick={() => setReadPlan({ observe: true })}>{watching ? "正在等待回执" : "开始等待回执"}</button>
-      {canOpen && <button className="ghost" onClick={() => void openClient()}>打开 Cherry Studio</button>}</div>}
-    {openError && <p role="alert">{openError}</p>}
+      {isCherryStudioName(name) && <OpenCherryStudio/>}</div>}
     {message && <p role="status">{message}</p>}
     {status === "loading" && <p role="status">正在读取回执…</p>}
     {status === "error" && <p className="alert error" role="alert">调用历史暂不可读取，请重新刷新。</p>}

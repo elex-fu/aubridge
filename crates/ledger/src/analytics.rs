@@ -2,6 +2,7 @@
 use super::{Accounting, Ledger, UsageRecord};
 use rusqlite::params;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub struct AnalyticsContext<'a> {
@@ -142,17 +143,37 @@ pub struct Comparison {
 #[derive(Debug, Serialize)]
 pub struct AppReceipts {
     pub id: String,
+    pub report_id: String,
     pub name: Option<String>,
     pub requests: u64,
     pub ok: u64,
     pub input: Option<u64>,
     pub output: Option<u64>,
     pub missing_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_reasons: Option<Vec<FailureCount>>,
+}
+#[derive(Debug, Serialize)]
+pub struct FailureCount {
+    pub reason: String,
+    pub label: &'static str,
+    pub count: u64,
 }
 #[derive(Debug, Serialize)]
 pub struct LocalApplicationUsage {
     pub today: Vec<AppReceipts>,
     pub month: Vec<AppReceipts>,
+}
+#[derive(Debug, Serialize)]
+pub struct ReceiptExport {
+    pub report_id: String,
+    pub count: usize,
+    pub csv: String,
+}
+
+fn app_report_id(id: &str) -> String {
+    let digest = format!("{:x}", Sha256::digest(id.as_bytes()));
+    format!("app-{}", &digest[..20])
 }
 #[derive(Debug, Serialize)]
 pub struct AnalyticsReport {
@@ -460,7 +481,11 @@ impl Ledger {
         } else {
             None
         };
-        let applications = self.application_receipts(window.start_ts, window.end_ts)?;
+        let mut applications = self.application_receipts(window.start_ts, window.end_ts)?;
+        let mut reasons = self.failure_counts(window.start_ts, window.end_ts)?;
+        for app in &mut applications {
+            app.failure_reasons = Some(reasons.remove(&app.id).unwrap_or_default());
+        }
         transaction.commit()?;
         Ok(AnalyticsReport {
             applications,
@@ -495,17 +520,110 @@ impl Ledger {
              FROM decisions d LEFT JOIN client_connections c ON c.id=d.client_id
              WHERE d.ts>=?1 AND d.ts<?2 AND d.client_id IS NOT NULL GROUP BY d.client_id,c.name ORDER BY COUNT(*) DESC,d.client_id")?;
         let rows = stmt.query_map(params![start_ts, end_ts], |r| {
+            let id: String = r.get(0)?;
             Ok(AppReceipts {
-                id: r.get(0)?,
+                report_id: app_report_id(&id),
+                id,
                 name: r.get(1)?,
                 requests: r.get(2)?,
                 ok: r.get(3)?,
                 input: r.get(4)?,
                 output: r.get(5)?,
                 missing_tokens: r.get(6)?,
+                failure_reasons: None,
             })
         })?;
         rows.collect()
+    }
+    fn failure_counts(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> rusqlite::Result<BTreeMap<String, Vec<FailureCount>>> {
+        let reason_sql = &*crate::receipt_reasons::REASON_SQL;
+        let mut stmt = self.conn.prepare(&format!("SELECT client_id, {reason_sql}, COUNT(*) FROM decisions
+             WHERE client_id IS NOT NULL AND ts>=?1 AND ts<?2 AND COALESCE(outcome,'') NOT IN ('ok','cancelled')
+             GROUP BY 1,2 ORDER BY 1,3 DESC,2"))?;
+        let mut grouped = BTreeMap::<String, Vec<FailureCount>>::new();
+        let mut rows = stmt.query(params![start, end])?;
+        while let Some(row) = rows.next()? {
+            let reason: String = row.get(1)?;
+            let label = crate::receipt_reasons::result_label(&reason);
+            grouped.entry(row.get(0)?).or_default().push(FailureCount {
+                reason,
+                label,
+                count: row.get(2)?,
+            });
+        }
+        Ok(grouped)
+    }
+    /// A single SQLite SELECT keeps all export rows in the same read snapshot.
+    pub fn export_app_receipts(
+        &self,
+        client: &str,
+        start: &str,
+        end: &str,
+        outcome: Option<&str>,
+        failure_reason: Option<&str>,
+        now: u64,
+    ) -> Result<ReceiptExport, AnalyticsError> {
+        if client.is_empty()
+            || client.len() > 64
+            || !matches!(outcome, None | Some("ok" | "failed" | "cancelled"))
+            || failure_reason
+                .is_some_and(|r| outcome != Some("failed") || !crate::valid_failure_reason(r))
+        {
+            return Err(AnalyticsError::Invalid);
+        }
+        let range = self.analytics_window(start, end, now)?;
+        let reason_sql = &*crate::receipt_reasons::REASON_SQL;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT strftime('%Y-%m-%d %H:%M:%S',ts,'unixepoch','localtime'),
+                    strftime('%Y-%m-%dT%H:%M:%SZ',ts,'unixepoch'),outcome,input_tokens,output_tokens
+             FROM decisions WHERE client_id=?1 AND ts>=?2 AND ts<?3
+               AND (?4 IS NULL OR outcome=?4 OR (?4='failed' AND COALESCE(outcome,'') NOT IN ('ok','cancelled')))
+               AND (?5 IS NULL OR {reason_sql}=?5)
+             ORDER BY ts DESC,rowid DESC LIMIT 100001",
+        ))?;
+        let mut rows = stmt.query(params![
+            client,
+            range.start_ts,
+            range.end_ts,
+            outcome,
+            failure_reason
+        ])?;
+        let report_id = app_report_id(client);
+        let mut csv = String::from("\u{feff}开始日期（含）,结束日期（不含）,对账编号,本机时间,UTC 时间,结果,已报告输入 token,已报告输出 token\r\n");
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            count += 1;
+            if count > 100_000 {
+                return Err(AnalyticsError::TooLarge);
+            }
+            let local: String = row.get(0)?;
+            let utc: String = row.get(1)?;
+            let outcome = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+            let label = crate::receipt_reasons::result_label(&outcome);
+            let input = row
+                .get::<_, Option<u64>>(3)?
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            let output = row
+                .get::<_, Option<u64>>(4)?
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            use std::fmt::Write;
+            write!(
+                csv,
+                "{start},{end},{report_id},{local},{utc},{label},{input},{output}\r\n"
+            )
+            .expect("writing to a string");
+        }
+        Ok(ReceiptExport {
+            report_id,
+            count,
+            csv,
+        })
     }
     fn aggregate_window(
         &self,

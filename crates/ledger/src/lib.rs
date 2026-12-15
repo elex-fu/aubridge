@@ -9,16 +9,20 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 mod analytics;
+mod receipt_reasons;
 pub use analytics::{AnalyticsContext, AnalyticsError, AnalyticsReport, AnalyticsWindow};
+pub use receipt_reasons::valid_failure_reason;
 
 mod client_auth_contract;
 pub mod client_budget;
 mod client_connections;
 pub use client_auth_contract::{
-    client_auth_requirements, CLIENT_COST_CONTRACT, CLIENT_MODEL_CONTRACT, REGISTERED_AUTH_CONTRACT,
+    client_auth_requirements, CLIENT_COST_CONTRACT, CLIENT_EXPIRY_CONTRACT, CLIENT_MODEL_CONTRACT,
+    CLIENT_PAUSE_CONTRACT, CLIENT_WEEKLY_BUDGET_CONTRACT, REGISTERED_AUTH_CONTRACT,
 };
 pub use client_connections::{
-    ClientConnection, ClientConnectionError, ClientConnectionRecord, PendingClientMigration,
+    ClientConnection, ClientConnectionError, ClientConnectionRecord, CopyClientProtection,
+    PendingClientMigration,
 };
 mod quota;
 mod session;
@@ -110,6 +114,7 @@ pub struct DecisionFilter<'a> {
     pub provider: Option<&'a str>,
     pub related_provider: Option<&'a str>,
     pub outcome: Option<&'a str>,
+    pub failure_reason: Option<&'a str>,
     pub kind: Option<&'a str>,
     pub model: Option<&'a str>,
     /// Exclusive cursor ordered by (timestamp, rowid).
@@ -649,6 +654,7 @@ impl Ledger {
         } else {
             ("decisions", "?10 IS NULL")
         };
+        let reason_sql = &*receipt_reasons::REASON_SQL;
         let sql = format!(
             "SELECT rowid, ts, model, agent, provider, attempts, outcome, served_model,
                     input_tokens, output_tokens, skipped, first_content_ms, duration_ms,
@@ -658,7 +664,8 @@ impl Ledger {
                AND (?1 IS NULL OR agent = ?1)
                AND (?2 IS NULL OR provider = ?2)
                AND (?3 IS NULL OR outcome = ?3
-                    OR (?3 = 'failed' AND outcome NOT IN ('ok', 'cancelled')))
+                    OR (?3 = 'failed' AND COALESCE(outcome,'') NOT IN ('ok', 'cancelled')))
+               AND (?15 IS NULL OR {reason_sql} = ?15)
                AND ts <= ?4 AND (?5 IS NULL OR (ts, rowid) < (?4, ?5))
                AND (?8 IS NULL OR model = ?8 OR served_model = ?8)
                AND {request_predicate}
@@ -699,6 +706,7 @@ impl Ledger {
                 bounds.map(|range| range.0),
                 bounds.map(|range| range.1),
                 filter.client_id,
+                filter.failure_reason,
             ],
             |row| {
                 Ok((
@@ -709,7 +717,7 @@ impl Ledger {
                         agent: row.get(3)?,
                         provider: row.get(4)?,
                         attempts: row.get(5)?,
-                        outcome: row.get(6)?,
+                        outcome: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
                         served_model: row.get(7)?,
                         input_tokens: row.get(8)?,
                         output_tokens: row.get(9)?,

@@ -9,6 +9,10 @@ on:
         options: [development, distribution]
         default: development
         required: true
+      prepare_release_draft:
+        description: Prepare a GitHub Release draft from a signed distribution build on its vX.Y.Z tag
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,6 +24,9 @@ jobs:
     env:
       AUBRIDGE_RELEASE_MODE: ${{ inputs.mode }}
     steps:
+      - name: Check draft request
+        if: inputs.prepare_release_draft && (inputs.mode != 'distribution' || github.ref_type != 'tag')
+        run: exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -87,3 +94,26 @@ jobs:
             .local/releases/*/checks.log
             .local/releases/*/bundle.log
           if-no-files-found: warn
+
+  draft:
+    needs: package
+    if: inputs.prepare_release_draft && inputs.mode == 'distribution' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: macos-distribution-${{ github.sha }}
+          path: ${{ runner.temp }}/package
+      - name: Check download and prepare release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python3 scripts/prepare-macos-release.py "$RUNNER_TEMP/package" \
+            --tag "$RELEASE_TAG" --revision "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" \
+            --notes "$RUNNER_TEMP/RELEASE.md" --create-draft

@@ -2,7 +2,7 @@
 //! request. Clearing receipt history must never reset these counters or reuse a grant.
 use crate::{Accounting, ClientConnectionError, Ledger, UsageRecord};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> rusqlite::Result<()> {
@@ -48,6 +48,7 @@ pub struct Report {
     pub revision: u64,
     pub policy: Policy,
     pub day: Window,
+    pub week: Window,
     pub month: Window,
     pub tracking_since: u64,
     pub block: Option<Block>,
@@ -58,8 +59,45 @@ pub struct Block {
     pub retry_at: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallLimitSnapshot {
+    pub day_reset_at: u64,
+    pub week_reset_at: Option<u64>,
+    pub month_reset_at: u64,
+    pub day_calls: u64,
+    pub week_calls: Option<u64>,
+    pub month_calls: u64,
+}
+
+#[derive(Default)]
+pub struct BudgetEditGuard<'a> {
+    pub snapshot: Option<&'a CallLimitSnapshot>,
+    pub preserve_weekly_calls: bool,
+    pub preserve_weekly_tokens: bool,
+}
+
+impl CallLimitSnapshot {
+    fn still_blocked_at(&self, report: &Report) -> bool {
+        report
+            .block
+            .is_some_and(|block| block.code == "client-call-limit")
+            && report.day.reset_at == self.day_reset_at
+            && report.month.reset_at == self.month_reset_at
+            && report.day.calls == self.day_calls
+            && report.month.calls == self.month_calls
+            && report.day.pending == 0
+            && report.month.pending == 0
+            && (!report.policy.has_weekly_limits()
+                || (Some(report.week.reset_at) == self.week_reset_at
+                    && Some(report.week.calls) == self.week_calls
+                    && report.week.pending == 0))
+    }
+}
+
 struct Periods {
     day: u64,
+    next_week: u64,
     month: u64,
     next_month: u64,
     tracking_since: u64,
@@ -69,7 +107,8 @@ impl Periods {
     fn read(conn: &Connection, now: u64) -> rusqlite::Result<Self> {
         conn.query_row(
             "SELECT unixepoch(?1,'unixepoch','start of month'),
-                    unixepoch(?1,'unixepoch','start of month','+1 month'), started
+                    unixepoch(?1,'unixepoch','start of month','+1 month'),
+                    unixepoch(?1,'unixepoch','start of day','+1 day','weekday 1'), started
              FROM client_budget_epoch",
             [now],
             |r| {
@@ -77,7 +116,8 @@ impl Periods {
                     day: now / 86400 * 86400,
                     month: r.get(0)?,
                     next_month: r.get(1)?,
-                    tracking_since: r.get(2)?,
+                    next_week: r.get(2)?,
+                    tracking_since: r.get(3)?,
                 })
             },
         )
@@ -85,6 +125,11 @@ impl Periods {
 
     fn next_day(&self) -> u64 {
         self.day + 86400
+    }
+
+    fn week(&self) -> u64 {
+        // The first week containing Unix timestamps starts before the epoch.
+        self.next_week.saturating_sub(7 * 86_400)
     }
 }
 
@@ -103,8 +148,7 @@ fn read_window(row: &Row<'_>, offset: usize) -> rusqlite::Result<Window> {
 
 fn build_report(
     config: Option<(u64, String)>,
-    mut day: Window,
-    mut month: Window,
+    windows: [Window; 3],
     tracking_since: u64,
     now: u64,
 ) -> rusqlite::Result<Report> {
@@ -118,19 +162,16 @@ fn build_report(
     if !policy.valid() {
         return Err(rusqlite::Error::InvalidQuery);
     }
-    for (window, cap) in [
-        (&mut day, policy.daily_calls),
-        (&mut month, policy.monthly_calls),
-    ] {
-        window.remaining_calls =
-            cap.map(|cap| cap.saturating_sub(window.calls.saturating_add(window.pending)));
-    }
-    let mut block = None;
-    // If both are exhausted, returning the later reset avoids an unusable retry.
+    let [mut day, mut week, mut month] = windows;
+    let mut block: Option<Block> = None;
+    let mut waiting = false;
+    // A week can extend past month end. Use the latest exhausted window's reset.
     for (w, tokens, calls) in [
-        (&month, policy.monthly_tokens, policy.monthly_calls),
-        (&day, policy.daily_tokens, policy.daily_calls),
+        (&mut month, policy.monthly_tokens, policy.monthly_calls),
+        (&mut week, policy.weekly_tokens, policy.weekly_calls),
+        (&mut day, policy.daily_tokens, policy.daily_calls),
     ] {
+        w.remaining_calls = calls.map(|cap| cap.saturating_sub(w.calls.saturating_add(w.pending)));
         let code = if calls.is_some_and(|n| w.calls >= n) {
             "client-call-limit"
         } else if policy.stop_at_tokens && tokens.is_some_and(|n| w.tokens >= n) {
@@ -138,26 +179,18 @@ fn build_report(
         } else if policy.stop_at_tokens && tokens.is_some() && w.incomplete > 0 {
             "client-usage-unknown"
         } else {
+            waiting |= w.pending > 0
+                && ((tokens.is_some() && policy.stop_at_tokens) || w.remaining_calls == Some(0));
             continue;
         };
-        block = Some(Block {
-            code,
-            retry_at: w.reset_at,
-        });
-        break;
+        if block.is_none_or(|active| w.reset_at > active.retry_at) {
+            block = Some(Block {
+                code,
+                retry_at: w.reset_at,
+            });
+        }
     }
-    if block.is_none()
-        && [
-            (&day, policy.daily_tokens, policy.daily_calls),
-            (&month, policy.monthly_tokens, policy.monthly_calls),
-        ]
-        .into_iter()
-        .any(|(w, t, c)| {
-            w.pending > 0
-                && ((t.is_some() && policy.stop_at_tokens)
-                    || c.is_some_and(|n| w.calls.saturating_add(w.pending) >= n))
-        })
-    {
+    if block.is_none() && waiting {
         block = Some(Block {
             code: "client-usage-pending",
             retry_at: now + 3,
@@ -167,6 +200,7 @@ fn build_report(
         revision,
         policy,
         day,
+        week,
         month,
         tracking_since,
         block,
@@ -194,8 +228,11 @@ fn report(conn: &Connection, client: &str, now: u64) -> rusqlite::Result<Report>
     };
     build_report(
         config,
-        window(periods.day, periods.next_day())?,
-        window(periods.month, periods.next_month)?,
+        [
+            window(periods.day, periods.next_day())?,
+            window(periods.week(), periods.next_week)?,
+            window(periods.month, periods.next_month)?,
+        ],
         periods.tracking_since,
         now,
     )
@@ -204,29 +241,30 @@ fn report(conn: &Connection, client: &str, now: u64) -> rusqlite::Result<Report>
 impl Ledger {
     pub fn client_budgets(&self, now: u64) -> rusqlite::Result<BTreeMap<String, Report>> {
         let periods = Periods::read(&self.conn, now)?;
-        // The per-client day indexes bound every lookup to the two visible windows.
+        // The per-client day indexes bound each lookup to the requested UTC window.
         let mut statement = self.conn.prepare(
-            "WITH periods (monthly, start_day, end_day) AS (VALUES (0,?1,?2), (1,?3,?4))
-             SELECT c.id, p.monthly, p.end_day, IFNULL(SUM(d.calls),0),
+            "WITH periods (slot, start_day, end_day) AS (VALUES (0,?1,?2), (1,?3,?4), (2,?5,?6))
+             SELECT c.id, p.slot, p.end_day, IFNULL(SUM(d.calls),0),
                     IFNULL(SUM(d.tokens),0), IFNULL(SUM(d.incomplete),0),
                     CASE WHEN SUM(d.priced)>0 THEN SUM(d.equivalent) END, IFNULL(SUM(d.unpriced),0),
                     (SELECT COUNT(*) FROM client_budget_pending
                      WHERE client=c.id AND day>=p.start_day AND day<p.end_day)
                FROM client_connections c CROSS JOIN periods p
                LEFT JOIN client_budget_daily d ON d.client=c.id AND d.day>=p.start_day AND d.day<p.end_day
-               GROUP BY c.id, p.monthly",
+               GROUP BY c.id, p.slot",
         )?;
         let mut rows = statement.query(params![
             periods.day,
             periods.next_day(),
+            periods.week(),
+            periods.next_week,
             periods.month,
             periods.next_month
         ])?;
-        let mut windows = BTreeMap::<String, (Window, Window)>::new();
+        let mut windows = BTreeMap::<String, [Window; 3]>::new();
         while let Some(row) = rows.next()? {
-            let (day, month) = windows.entry(row.get(0)?).or_default();
-            let window = if row.get::<_, bool>(1)? { month } else { day };
-            *window = read_window(row, 2)?;
+            let periods = windows.entry(row.get(0)?).or_default();
+            periods[row.get::<_, usize>(1)?] = read_window(row, 2)?;
         }
         let mut configs = self.conn.prepare(
             "SELECT c.id, b.revision, b.policy FROM client_connections c
@@ -240,10 +278,10 @@ impl Ledger {
                 Some(revision) => Some((revision, row.get(2)?)),
                 None => None,
             };
-            let (day, month) = windows.remove(&id).ok_or(rusqlite::Error::InvalidQuery)?;
+            let windows = windows.remove(&id).ok_or(rusqlite::Error::InvalidQuery)?;
             reports.insert(
                 id,
-                build_report(config, day, month, periods.tracking_since, now)?,
+                build_report(config, windows, periods.tracking_since, now)?,
             );
         }
         Ok(reports)
@@ -263,20 +301,47 @@ impl Ledger {
         policy: &Policy,
         now: u64,
     ) -> Result<Report, ClientConnectionError> {
+        self.set_client_budget_if_current(
+            client,
+            revision,
+            policy,
+            BudgetEditGuard::default(),
+            || now,
+        )
+    }
+
+    pub fn set_client_budget_if_current(
+        &mut self,
+        client: &str,
+        revision: u64,
+        policy: &Policy,
+        guard: BudgetEditGuard<'_>,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Report, ClientConnectionError> {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = clock();
         let active: Option<bool> = tx
             .query_row(
-                "SELECT disabled_at IS NULL FROM client_connections WHERE id=?1",
-                [client],
+                "SELECT disabled_at IS NULL AND paused=0 AND (expires_at IS NULL OR expires_at > ?2)
+                 FROM client_connections WHERE id=?1",
+                params![client, now],
                 |r| r.get(0),
             )
             .optional()?;
         if active.is_none() {
             return Err(ClientConnectionError::NotFound);
         }
-        if active != Some(true) || !policy.valid() || report(&tx, client, now)?.revision != revision
+        let current = report(&tx, client, now)?;
+        if active != Some(true)
+            || !policy.valid()
+            || current.revision != revision
+            || guard.preserve_weekly_calls && current.policy.weekly_calls != policy.weekly_calls
+            || guard.preserve_weekly_tokens && current.policy.weekly_tokens != policy.weekly_tokens
+            || guard
+                .snapshot
+                .is_some_and(|expected| !expected.still_blocked_at(&current))
         {
             return Err(ClientConnectionError::Conflict);
         }
@@ -370,6 +435,7 @@ impl Ledger {
 
 #[cfg(test)]
 mod tests {
+    mod weekly;
     use super::*;
     fn setup(db: &mut Ledger) {
         for (id, h) in [("a", "1"), ("b", "2")] {
@@ -391,6 +457,65 @@ mod tests {
             input_includes_cache: Some(true),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn extra_call_confirmation_cannot_raise_the_limit_in_a_new_window() {
+        let mut db = Ledger::open_personal(":memory:").unwrap();
+        setup(&mut db);
+        // The last second of January. The next second resets both windows.
+        let end = 31 * 86_400;
+        let original = Policy {
+            daily_calls: Some(0),
+            monthly_calls: Some(0),
+            ..Default::default()
+        };
+        let next = Policy {
+            daily_calls: Some(1),
+            monthly_calls: Some(1),
+            ..original.clone()
+        };
+        let report = db.set_client_budget("a", 0, &original, end - 1).unwrap();
+        let mut snapshot = CallLimitSnapshot {
+            day_reset_at: report.day.reset_at,
+            week_reset_at: None,
+            month_reset_at: report.month.reset_at,
+            day_calls: report.day.calls,
+            week_calls: None,
+            month_calls: report.month.calls,
+        };
+        let save = |db: &mut Ledger, s: &CallLimitSnapshot| {
+            db.set_client_budget_if_current(
+                "a",
+                report.revision,
+                &next,
+                BudgetEditGuard {
+                    snapshot: Some(s),
+                    ..Default::default()
+                },
+                || end,
+            )
+        };
+        assert!(matches!(
+            save(&mut db, &snapshot),
+            Err(ClientConnectionError::Conflict)
+        ));
+        let fresh = db.client_budget("a", end).unwrap();
+        assert_eq!(fresh.policy, original);
+        assert_eq!(fresh.revision, report.revision);
+        snapshot.day_reset_at = fresh.day.reset_at;
+        snapshot.month_reset_at = fresh.month.reset_at;
+        snapshot.day_calls += 1;
+        assert!(matches!(
+            save(&mut db, &snapshot),
+            Err(ClientConnectionError::Conflict)
+        ));
+        snapshot.day_calls = fresh.day.calls;
+        let saved = save(&mut db, &snapshot).unwrap();
+        assert_eq!(saved.policy, next);
+        assert_eq!(saved.day.remaining_calls, Some(1));
+        assert_eq!(saved.month.remaining_calls, Some(1));
+        assert!(saved.block.is_none());
     }
 
     #[test]

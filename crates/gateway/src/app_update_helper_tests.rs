@@ -82,6 +82,26 @@ fn registered_install_requires_a_bundle_that_can_keep_legacy_access_disabled() {
         }),
     )
     .unwrap();
+    assert_eq!(
+        check_client_auth_contract(&journal.app, &journal.data_dir).unwrap_err(),
+        "package-does-not-support-client-key-expiry"
+    );
+    let mut info: serde_json::Value =
+        serde_json::from_slice(&fs::read(&metadata).unwrap()).unwrap();
+    info["client_expiry_contract"] = ledger::CLIENT_EXPIRY_CONTRACT.into();
+    atomic_json(&metadata, &info).unwrap();
+    assert_eq!(
+        check_client_auth_contract(&journal.app, &journal.data_dir).unwrap_err(),
+        "package-does-not-support-client-pause"
+    );
+    info["client_pause_contract"] = ledger::CLIENT_PAUSE_CONTRACT.into();
+    atomic_json(&metadata, &info).unwrap();
+    assert_eq!(
+        check_client_auth_contract(&journal.app, &journal.data_dir).unwrap_err(),
+        "package-does-not-support-weekly-budget"
+    );
+    info["client_weekly_budget_contract"] = ledger::CLIENT_WEEKLY_BUDGET_CONTRACT.into();
+    atomic_json(&metadata, &info).unwrap();
     assert!(check_client_auth_contract(&journal.app, &journal.data_dir).is_ok());
 }
 

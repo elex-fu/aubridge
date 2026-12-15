@@ -194,7 +194,12 @@ pub(crate) fn cutover_idle() -> Result<()> {
 /// The caller already bound this bundle's manifest to the verified package.
 pub(crate) fn check_client_auth_contract(app: &Path, data_dir: &Path) -> Result<()> {
     let required = ledger::client_auth_requirements(data_dir).map_err(err)?;
-    if !required.registered && !required.cost_scope && !required.model_scope {
+    if !required.registered
+        && !required.cost_scope
+        && !required.model_scope
+        && !required.expiry
+        && !required.pause
+    {
         return Ok(());
     }
     let path = app.join("Contents/Resources/aubridge-build.json");
@@ -217,6 +222,21 @@ pub(crate) fn check_client_auth_contract(app: &Path, data_dir: &Path) -> Result<
         && info["client_model_contract"].as_str() != Some(ledger::CLIENT_MODEL_CONTRACT)
     {
         return Err("package-does-not-support-client-model-scope".into());
+    }
+    if required.expiry
+        && info["client_expiry_contract"].as_str() != Some(ledger::CLIENT_EXPIRY_CONTRACT)
+    {
+        return Err("package-does-not-support-client-key-expiry".into());
+    }
+    if required.pause {
+        if info["client_pause_contract"].as_str() != Some(ledger::CLIENT_PAUSE_CONTRACT) {
+            return Err("package-does-not-support-client-pause".into());
+        }
+        if info["client_weekly_budget_contract"].as_str()
+            != Some(ledger::CLIENT_WEEKLY_BUDGET_CONTRACT)
+        {
+            return Err("package-does-not-support-weekly-budget".into());
+        }
     }
     Ok(())
 }

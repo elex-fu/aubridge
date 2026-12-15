@@ -5,8 +5,12 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub daily_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_tokens: Option<u64>,
     pub monthly_tokens: Option<u64>,
     pub daily_calls: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_calls: Option<u64>,
     pub monthly_calls: Option<u64>,
     pub monthly_usd_alert: Option<f64>,
     pub stop_at_tokens: bool,
@@ -16,8 +20,10 @@ impl Policy {
     pub fn valid(&self) -> bool {
         [
             self.daily_tokens,
+            self.weekly_tokens,
             self.monthly_tokens,
             self.daily_calls,
+            self.weekly_calls,
             self.monthly_calls,
         ]
         .into_iter()
@@ -28,7 +34,12 @@ impl Policy {
                 .is_none_or(|v| v.is_finite() && v > 0.0 && v <= 1_000_000_000.0)
             && (!self.stop_at_tokens
                 || self.daily_tokens.is_some()
+                || self.weekly_tokens.is_some()
                 || self.monthly_tokens.is_some())
+    }
+
+    pub fn has_weekly_limits(&self) -> bool {
+        self.weekly_calls.is_some() || self.weekly_tokens.is_some()
     }
 }
 
@@ -45,6 +56,10 @@ pub struct ManualApp {
     pub archived: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_models: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
 }
 
 impl ManualApp {
@@ -59,6 +74,7 @@ impl ManualApp {
             && self.name.chars().count() <= 80
             && !self.name.contains(char::is_control)
             && valid_models(self.allowed_models.as_deref())
+            && self.expires_at.is_none_or(|ts| ts > 0)
             && self.policy.valid()
     }
 }

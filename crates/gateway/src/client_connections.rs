@@ -107,6 +107,12 @@ impl GatewayState {
         if !app.valid() || app.disabled {
             return Err("原应用已停用或信息无效，不会签发凭据".into());
         }
+        if app
+            .expires_at
+            .is_some_and(|deadline| deadline <= crate::upstream::unix_now() as i64)
+        {
+            return Err("原应用 Key 已到期，请在应用页创建新连接".into());
+        }
         let secret = format!(
             "{SECRET_PREFIX}{}",
             crate::runtime::random_token().map_err(|_| "无法生成应用凭据")?
@@ -143,7 +149,7 @@ impl GatewayState {
             return false;
         };
         !matches!(r.mode, Mode::Unavailable)
-            && c.disabled_at.is_none()
+            && c.active_at(crate::upstream::unix_now() as i64)
             && c.allowed_models.as_ref().is_none_or(|list| {
                 list.iter().any(|m| m == model) && self.group_of(model).is_none()
             })
@@ -161,11 +167,12 @@ impl GatewayState {
         if matches!(registry.mode, Mode::Unavailable) {
             return None;
         }
+        let now = crate::upstream::unix_now() as i64;
         Some(
             registry
                 .connections
                 .values()
-                .filter(|c| c.disabled_at.is_none())
+                .filter(|c| c.active_at(now))
                 .count(),
         )
     }
@@ -176,7 +183,7 @@ impl GatewayState {
             return None;
         }
         let connection = registry.connections.get(id)?;
-        if require_active && connection.disabled_at.is_some() {
+        if require_active && !connection.active_at(crate::upstream::unix_now() as i64) {
             return None;
         }
         Some(connection.free_only)
@@ -226,6 +233,9 @@ impl GatewayState {
             }
             let id = registry.by_hash.get(&verifier(key))?;
             let connection = registry.connections.get(id)?;
+            if !connection.active_at(crate::upstream::unix_now() as i64) {
+                return None;
+            }
             let agent = if connection.kind == "generic" {
                 "external-app"
             } else {
@@ -288,7 +298,12 @@ pub(crate) fn routes(state: Arc<GatewayState>) -> Router {
         )
         .route("/admin/client-connections/mode", post(migration::cutover))
         .route("/admin/client-connections/{id}/disable", post(disable))
+        .route("/admin/client-connections/{id}/pause", post(pause))
         .route("/admin/client-connections/{id}/rotate", post(rotate))
+        .route(
+            "/admin/client-connections/{id}/copy-protection",
+            post(copy_protection),
+        )
         .route("/admin/client-connections/{id}/rename", post(rename))
         .route("/admin/client-connections/{id}/archive", post(archive))
         .route("/admin/client-connections/{id}/models", post(model_scope))
@@ -305,7 +320,23 @@ pub(crate) fn routes(state: Arc<GatewayState>) -> Router {
             post(crate::zhipu_price::admin),
         )
         .route_layer(from_fn_with_state(state.clone(), require_admin))
+        .route("/v1/aubridge/connection", get(inspect_caller))
         .with_state(state)
+}
+
+async fn inspect_caller(
+    State(state): State<Arc<GatewayState>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    // The outer gateway guard supplies this identity only for a live registered grant.
+    let Some(id) = crate::diagnostics::client_id(&headers) else {
+        return crate::unauthorized();
+    };
+    (
+        [("cache-control", "no-store")],
+        Json(json!({"client_id": id, "models": state.listed_client_models(&headers)})),
+    )
+        .into_response()
 }
 
 async fn require_admin(
@@ -398,14 +429,33 @@ async fn list(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Create {
     id: String,
     name: String,
+    lifetime_days: Option<u8>,
+    initial_daily_calls: Option<u64>,
+    allowed_models: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
 struct Revision {
     expected_revision: i64,
+}
+
+#[derive(Deserialize)]
+struct Rotation {
+    expected_revision: i64,
+    expected_budget_revision: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CopyProtection {
+    id: String,
+    name: String,
+    expected_revision: i64,
+    expected_budget_revision: u64,
 }
 
 #[derive(Deserialize)]
@@ -416,31 +466,64 @@ struct CostScopeEdit {
 
 enum Change {
     Create(Create),
+    Copy(String, CopyProtection),
     Archive(String, i64, bool),
     Models(String, i64, Option<Vec<String>>),
     Rename(String, i64, String),
     Disable(String, i64),
-    Rotate(String, i64),
+    Pause(String, i64, bool),
+    Rotate(String, Rotation),
     CostScope(String, CostScopeEdit),
 }
 
 async fn create(State(state): State<Arc<GatewayState>>, Json(input): Json<Create>) -> Response {
     let name = input.name.trim();
+    let policy = manifest::client_budget::Policy {
+        daily_calls: input.initial_daily_calls,
+        ..Default::default()
+    };
     if !identifier(&input.id)
         || name.is_empty()
         || name.chars().count() > 80
         || input.name.chars().any(char::is_control)
+        || !matches!(input.lifetime_days, None | Some(1 | 7))
+        || !policy.valid()
     {
         return error(StatusCode::BAD_REQUEST, "invalid-client-connection");
+    }
+    if let Err(code) = validate_models(&state, input.allowed_models.as_deref()) {
+        return error(StatusCode::BAD_REQUEST, code);
     }
     run_change(
         state,
         Change::Create(Create {
             id: input.id,
             name: name.to_owned(),
+            lifetime_days: input.lifetime_days,
+            initial_daily_calls: input.initial_daily_calls,
+            allowed_models: input.allowed_models,
         }),
     )
     .await
+}
+
+async fn copy_protection(
+    State(state): State<Arc<GatewayState>>,
+    Path(source): Path<String>,
+    Json(mut input): Json<CopyProtection>,
+) -> Response {
+    let name = input.name.trim();
+    if !identifier(&source)
+        || !identifier(&input.id)
+        || source == input.id
+        || name.is_empty()
+        || name.chars().count() > 80
+        || input.name.chars().any(char::is_control)
+    {
+        return error(StatusCode::BAD_REQUEST, "invalid-client-connection");
+    }
+    input.name = name.to_owned();
+    run_change(state, Change::Copy(source, input)).await
 }
 
 #[derive(Deserialize)]
@@ -499,18 +582,44 @@ async fn model_scope(
             models,
         } => (expected_revision, Some(models)),
     };
-    if !manifest::client_budget::valid_models(list.as_deref()) {
-        return error(StatusCode::BAD_REQUEST, "invalid-model-scope");
+    if let Err(code) = validate_models(&s, list.as_deref()) {
+        return error(StatusCode::BAD_REQUEST, code);
     }
-    if let Some(v) = &list {
+    run_change(s, Change::Models(id, rev, list)).await
+}
+
+fn validate_models(s: &GatewayState, list: Option<&[String]>) -> Result<(), &'static str> {
+    if !manifest::client_budget::valid_models(list) {
+        return Err("invalid-model-scope");
+    }
+    if let Some(v) = list {
         let known = s.literal_models();
         if v.iter()
             .any(|m| !known.contains(m) || s.group_of(m).is_some())
         {
-            return error(StatusCode::BAD_REQUEST, "unknown-literal-model");
+            return Err("unknown-literal-model");
         }
     }
-    run_change(s, Change::Models(id, rev, list)).await
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PauseEdit {
+    expected_revision: i64,
+    paused: bool,
+}
+
+async fn pause(
+    State(state): State<Arc<GatewayState>>,
+    Path(id): Path<String>,
+    Json(edit): Json<PauseEdit>,
+) -> Response {
+    run_change(
+        state,
+        Change::Pause(id, edit.expected_revision, edit.paused),
+    )
+    .await
 }
 
 async fn disable(
@@ -524,9 +633,9 @@ async fn disable(
 async fn rotate(
     State(state): State<Arc<GatewayState>>,
     Path(id): Path<String>,
-    Json(input): Json<Revision>,
+    Json(input): Json<Rotation>,
 ) -> Response {
-    run_change(state, Change::Rotate(id, input.expected_revision)).await
+    run_change(state, Change::Rotate(id, input)).await
 }
 
 async fn set_cost_scope(
@@ -547,12 +656,16 @@ fn change(state: &GatewayState, change: Change) -> Response {
     let Ok(_wiring) = state.agents_io.lock() else {
         return unavailable();
     };
-    let create = matches!(change, Change::Create(_));
+    let create = matches!(change, Change::Create(_) | Change::Copy(..));
     let metadata_only = matches!(
         change,
-        Change::CostScope(..) | Change::Rename(..) | Change::Models(..) | Change::Archive(..)
+        Change::CostScope(..)
+            | Change::Rename(..)
+            | Change::Models(..)
+            | Change::Archive(..)
+            | Change::Pause(..)
     );
-    let secret = if matches!(change, Change::Create(..) | Change::Rotate(..)) {
+    let secret = if create || matches!(change, Change::Rotate(..)) {
         match crate::runtime::random_token() {
             Ok(random) => Some(format!("{SECRET_PREFIX}{random}")),
             Err(_) => return unavailable(),
@@ -561,7 +674,6 @@ fn change(state: &GatewayState, change: Change) -> Response {
         None
     };
     let hash = secret.as_deref().map(verifier);
-    let now = crate::upstream::unix_now() as i64;
     let Some(store) = &state.ledger else {
         return unavailable();
     };
@@ -577,6 +689,7 @@ fn change(state: &GatewayState, change: Change) -> Response {
     if matches!(registry.mode, Mode::Unavailable) {
         return unavailable();
     }
+    let now = crate::upstream::unix_now() as i64;
     if let Change::Rotate(id, _) = &change {
         if registry
             .connections
@@ -587,18 +700,49 @@ fn change(state: &GatewayState, change: Change) -> Response {
         }
     }
     let result = match change {
-        Change::Create(input) => ledger.create_client(
-            &input.id,
-            &input.name,
+        Change::Copy(source, input) => ledger.copy_client_protection(
+            ledger::CopyClientProtection {
+                source_id: &source,
+                source_revision: input.expected_revision,
+                source_budget_revision: input.expected_budget_revision,
+                target_id: &input.id,
+                target_name: &input.name,
+                target_hash: hash.as_deref().expect("copy verifier"),
+            },
+            None,
+        ),
+        Change::Create(input) => ledger.create_protected_client(
+            &manifest::client_budget::ManualApp {
+                id: input.id,
+                name: input.name,
+                disabled: false,
+                paused: false,
+                free_only: false,
+                archived: false,
+                allowed_models: input.allowed_models,
+                expires_at: input
+                    .lifetime_days
+                    .map(|days| now + i64::from(days) * 86_400),
+                policy: manifest::client_budget::Policy {
+                    daily_calls: input.initial_daily_calls,
+                    ..Default::default()
+                },
+            },
             hash.as_deref().expect("create verifier"),
             now,
         ),
+        Change::Pause(id, rev, paused) => ledger.set_client_paused(&id, rev, paused, now),
         Change::Models(id, rev, models) => ledger.set_client_models(&id, rev, models.as_deref()),
         Change::Archive(id, rev, archived) => ledger.archive_client(&id, rev, archived),
         Change::Rename(id, revision, name) => ledger.rename_client(&id, revision, &name),
-        Change::Rotate(id, revision) | Change::Disable(id, revision) => {
-            ledger.mutate_client(&id, revision, hash.as_deref(), now)
-        }
+        Change::Rotate(id, input) => ledger.rotate_client_reviewed(
+            &id,
+            input.expected_revision,
+            hash.as_deref().expect("rotate verifier"),
+            None,
+            input.expected_budget_revision,
+        ),
+        Change::Disable(id, revision) => ledger.mutate_client(&id, revision, None, now),
         Change::CostScope(id, edit) => {
             ledger.set_client_cost_scope(&id, edit.expected_revision, edit.free_only)
         }
@@ -677,6 +821,9 @@ mod tests {
             Change::Create(Create {
                 id: id.into(),
                 name: "客户端".into(),
+                lifetime_days: None,
+                initial_daily_calls: None,
+                allowed_models: None,
             }),
         );
         assert_eq!(response.status(), StatusCode::CREATED);
@@ -698,7 +845,19 @@ mod tests {
         assert!(!text.contains("separate-management-secret"));
 
         let outcomes = std::thread::scope(|scope| {
-            let rotate = scope.spawn(|| change(&state, Change::Rotate(id.into(), 1)).status());
+            let rotate = scope.spawn(|| {
+                change(
+                    &state,
+                    Change::Rotate(
+                        id.into(),
+                        Rotation {
+                            expected_revision: 1,
+                            expected_budget_revision: None,
+                        },
+                    ),
+                )
+                .status()
+            });
             let disable = scope.spawn(|| change(&state, Change::Disable(id.into(), 1)).status());
             [rotate.join().unwrap(), disable.join().unwrap()]
         });

@@ -1,0 +1,95 @@
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import "./ClientConnectionCheck.css";
+
+type Result = { address: string; key: string; model?: string };
+
+export function ConnectionCheckForm({ endpoint, clientId }: { endpoint: string; clientId: string }) {
+  const keyInput = useRef<HTMLInputElement>(null);
+  const addressInput = useRef<HTMLInputElement>(null);
+  const modelInput = useRef<HTMLInputElement>(null);
+  const pending = useRef<AbortController | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<Result | null>(null);
+  useEffect(() => () => { pending.current?.abort(); pending.current = null; }, []);
+
+  async function check(event: FormEvent) {
+    event.preventDefault();
+    if (pending.current || !keyInput.current || !addressInput.current || !modelInput.current) return;
+    const key = keyInput.current.value;
+    keyInput.current.value = "";
+    const enteredAddress = addressInput.current.value.trim().replace(/\/$/, "");
+    const model = modelInput.current.value;
+    let base: URL;
+    try {
+      base = new URL(endpoint);
+      if (base.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]"].includes(base.hostname) ||
+        base.username || base.password || base.href !== base.origin + "/") throw new Error();
+    } catch {
+      setResult({ address: "暂时无法读取本机网关地址。", key: "请确认 Aubridge 正在运行，重新打开连接详情再试。" });
+      return;
+    }
+    const address = enteredAddress === base.origin + "/v1" ? "地址一致。" : "地址与本机不同。请把上方的 API 地址完整复制到原应用。";
+    if (!/^abk1_[a-fA-F0-9]{64}$/.test(key)) {
+      setResult({ address, key: "格式与应用 Key 不符。请从原应用复制完整的 Aubridge 应用 Key，检查前后空格。" });
+      return;
+    }
+    const request = new AbortController();
+    pending.current = request;
+    setBusy(true);
+    setResult(null);
+    const timer = window.setTimeout(() => request.abort(), 5000);
+    try {
+      // Only the desktop-provided loopback origin receives the credential. Never fetch the pasted address.
+      const response = await fetch(new URL("/v1/aubridge/connection", base), {
+        headers: { Authorization: "Bearer " + key }, credentials: "omit", cache: "no-store",
+        redirect: "error", signal: request.signal,
+      });
+      let checked: Result;
+      if (response.status === 401) {
+        checked = { address, key: "本机未接受这份应用 Key。请核对连接是否已暂停、到期、换发、停用，或 Key 来自另一台电脑。" };
+      } else {
+        if (!response.ok) throw new Error();
+        const info = await response.json();
+        if (typeof info?.client_id !== "string" || !Array.isArray(info.models)) throw new Error();
+        checked = info.client_id === clientId
+          ? { address, key: "属于这个连接。", model: info.models.includes(model)
+            ? "模型可用，已列在此连接的模型范围内。"
+            : "此连接没有列出该模型。请核对模型 ID 或修改模型范围。" }
+          : { address, key: "属于本机的另一个连接。请确认原应用选中的服务商和所用 Key。" };
+      }
+      if (pending.current === request) setResult(checked);
+    } catch {
+      if (pending.current === request) setResult({ address, key: "未能读取本机网关。请检查 Aubridge 是否正在运行，再试一次。" });
+    } finally {
+      window.clearTimeout(timer);
+      if (pending.current === request) { pending.current = null; setBusy(false); }
+    }
+  }
+
+  return <form className="client-preview client-connection-check" autoComplete="off" onSubmit={event => void check(event)}
+    onChange={() => setResult(null)}>
+    <p>从原应用的服务商设置复制三项。Aubridge 只在本机核对，不发送消息。核对后自动清空 Key。</p>
+    <fieldset disabled={busy}>
+      <legend>原应用当前使用的配置</legend>
+      <label>原应用的 API 地址<input ref={addressInput} required autoCapitalize="none" spellCheck={false} /></label>
+      <label>原应用的模型 ID<input ref={modelInput} required autoCapitalize="none" spellCheck={false} /></label>
+      <label>原应用的 API Key<input ref={keyInput} type="password" required autoComplete="off" autoCapitalize="none" spellCheck={false} /></label>
+      <button type="submit" className="ghost">{busy ? "正在核对…" : "开始核对"}</button>
+    </fieldset>
+    {result && <section aria-label="设置核对结果" aria-live="polite">
+      <p><strong>API 地址</strong>　{result.address}</p>
+      <p><strong>应用 Key</strong>　{result.key}</p>
+      <p><strong>模型 ID</strong>　{result.model ?? "待确认此连接的应用 Key 后核对。"}</p>
+    </section>}
+  </form>;
+}
+
+export function ClientConnectionCheck({ endpoint, clientId }: { endpoint: string; clientId: string }) {
+  const [open, setOpen] = useState(false);
+  return <div>
+    <button type="button" className="ghost" aria-expanded={open} onClick={() => setOpen(!open)}>
+      {open ? "收起设置核对" : "核对原应用设置"}
+    </button>
+    {open && <ConnectionCheckForm key={endpoint + clientId} endpoint={endpoint} clientId={clientId} />}
+  </div>;
+}

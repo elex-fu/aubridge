@@ -66,7 +66,19 @@ pub use manifest::client_budget::ManualApp;
 pub struct PendingRestore {
     pub payload: Payload,
     pub archive_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_payload_digest: Option<String>,
     pub bound_sources: Vec<String>,
+}
+impl PendingRestore {
+    pub fn verify_selection(&self) -> io::Result<()> {
+        if let Some(expected) = &self.selected_payload_digest {
+            if digest(&bytes(&self.payload)?) != *expected {
+                return Err(invalid("已选的恢复清单发生变化，请取消后重新预览"));
+            }
+        }
+        Ok(())
+    }
 }
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -82,6 +94,22 @@ fn invalid_json(error: serde_json::Error) -> io::Error {
 }
 
 impl Archive {
+    pub const MAX_VERSION: u32 = 4;
+    fn minimum_version(apps: &[ManualApp]) -> u32 {
+        if apps
+            .iter()
+            .any(|app| app.paused || app.policy.has_weekly_limits())
+        {
+            4
+        } else if apps.iter().any(|app| app.expires_at.is_some()) {
+            3
+        } else if apps.is_empty() {
+            1
+        } else {
+            2
+        }
+    }
+
     pub fn encode(mut payload: Payload) -> io::Result<Vec<u8>> {
         payload.validate()?;
         // Source ordering has no preference meaning; group member order does.
@@ -89,7 +117,7 @@ impl Archive {
         payload.paused_providers.sort();
         payload.client_wiring.sort_by(|a, b| a.agent.cmp(&b.agent));
         payload.manual_apps.sort_by(|a, b| a.id.cmp(&b.id));
-        let version = if payload.manual_apps.is_empty() { 1 } else { 2 };
+        let version = Self::minimum_version(&payload.manual_apps);
         let sha256 = digest(&bytes(&payload)?);
         bytes(&Self {
             format: "aubridge-work-config".into(),
@@ -103,10 +131,21 @@ impl Archive {
             return Err(invalid("归档过大"));
         }
         let value = strict_json(input)?;
+        if value["format"].as_str() == Some("aubridge-work-config") {
+            if let Some(version) = value["version"]
+                .as_u64()
+                .filter(|v| *v > u64::from(Self::MAX_VERSION))
+            {
+                return Err(invalid(format!(
+                    "这份备份使用 v{version}，当前支持 v1–v{}。请用支持该格式的 Aubridge 打开。",
+                    Self::MAX_VERSION
+                )));
+            }
+        }
         let archive: Self = serde_json::from_value(value).map_err(invalid_json)?;
         if archive.format != "aubridge-work-config"
-            || !matches!(archive.version, 1 | 2)
-            || (archive.version == 1 && !archive.payload.manual_apps.is_empty())
+            || archive.version > Self::MAX_VERSION
+            || archive.version < Self::minimum_version(&archive.payload.manual_apps)
         {
             return Err(invalid("不支持的工作配置归档版本"));
         }
@@ -161,6 +200,21 @@ impl Source {
     }
 }
 impl Payload {
+    pub fn select_manual_apps(&mut self, ids: &[String]) -> io::Result<()> {
+        let selected: BTreeSet<_> = ids.iter().collect();
+        if selected.len() != ids.len()
+            || self
+                .manual_apps
+                .iter()
+                .filter(|app| selected.contains(&app.id))
+                .count()
+                != ids.len()
+        {
+            return Err(invalid("所选应用编号重复或已不在清单中，请重新核对应用"));
+        }
+        self.manual_apps.retain(|app| selected.contains(&app.id));
+        Ok(())
+    }
     pub fn validate(&self) -> io::Result<()> {
         if self.sources.len() > 256 || self.groups.len() > 256 || self.client_wiring.len() > 4 {
             return Err(invalid("归档条目过多"));
@@ -421,10 +475,16 @@ impl RestorePlan {
             pending: PendingRestore {
                 payload: archive.payload.clone(),
                 archive_digest: archive.sha256.clone(),
+                selected_payload_digest: None,
                 bound_sources: Vec::new(),
             },
             target_revision: digest(&bytes(target)?),
         })
+    }
+    pub fn select_manual_apps(&mut self, ids: &[String]) -> io::Result<()> {
+        self.pending.payload.select_manual_apps(ids)?;
+        self.pending.selected_payload_digest = Some(digest(&bytes(&self.pending.payload)?));
+        Ok(())
     }
     pub fn commit(&self, config: &Path) -> io::Result<Undo> {
         patch_if_revision(
@@ -598,25 +658,29 @@ pub fn save_private(path: &Path, value: &impl Serialize) -> io::Result<()> {
 }
 pub fn load_private<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
     reject_symlink(path)?;
-    serde_json::from_value(strict_json(&read_limited_file(path, 32 * 1024 * 1024)?)?)
+    serde_json::from_value(strict_json(&read_limited_file(path, 32 * 1024 * 1024)?.0)?)
         .map_err(invalid_json)
 }
 
 /// Bound memory before reading an untrusted user-selected archive or local receipt.
 pub fn read_archive_file(path: &Path) -> io::Result<Vec<u8>> {
+    Ok(read_archive_with_metadata(path)?.0)
+}
+pub fn read_archive_with_metadata(path: &Path) -> io::Result<(Vec<u8>, std::fs::Metadata)> {
     read_limited_file(path, 4 * 1024 * 1024)
 }
-fn read_limited_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+fn read_limited_file(path: &Path, limit: u64) -> io::Result<(Vec<u8>, std::fs::Metadata)> {
     use std::io::Read;
     let metadata = std::fs::metadata(path)?;
     if !metadata.is_file() || metadata.len() > limit {
         return Err(invalid("归档需要大小受限的普通文件"));
     }
     let file = std::fs::File::open(path)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(invalid("归档需要普通文件"));
     }
-    if file.metadata()?.len() > limit {
+    if metadata.len() > limit {
         return Err(invalid("归档过大"));
     }
     let mut content = Vec::new();
@@ -624,5 +688,5 @@ fn read_limited_file(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     if content.len() as u64 > limit {
         return Err(invalid("归档过大"));
     }
-    Ok(content)
+    Ok((content, metadata))
 }

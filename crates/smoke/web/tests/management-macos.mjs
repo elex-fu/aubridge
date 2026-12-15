@@ -8,18 +8,35 @@ import path from "node:path";
 import {fileURLToPath} from "node:url";
 import {setTimeout as delay} from "node:timers/promises";
 import {chromium} from "playwright-core";
+import {checkExportedFile, checkReconnectProgress} from "./backup-workflows.mjs";
+import { verifyAppLimitActions } from "./app-limit-actions.mjs";
+import { verifyConnectionCheck } from "./connection-check.mjs";
+import { verifyAppUsageHistory } from "./app-usage-history.mjs";
+import { verifyConnectionExpiry } from "./connection-expiry.mjs";
+import { verifyFirstCallProtection } from "./first-call-protection.mjs";
+import { verifyNoIdRecovery } from "./no-id-recovery.mjs";
+import { verifyInitialScopeAndPause } from "./initial-scope-pause.mjs";
+import { verifyWeekBudgetActions } from "./week-budget-actions.mjs";
+import { verifyReceiptSourceDiagnostics } from "./receipt-source-diagnostics.mjs";
+import { verifyGrantHandoff } from "./grant-handoff.mjs";
+import { verifyAppFailureReasons } from "./app-failure-reasons.mjs";
+import { verifyLocalCalendarPresets } from "./local-calendar-presets.mjs";
+import { verifyAppReceiptExports } from "./app-receipt-exports.mjs";
+import { verifyLoginItem } from "./login-item.mjs";
+import { verifyRestoreSelection } from "./restore-selection.mjs";
+import { confirmExport, verifyExportSelection } from "./backup-export-selection.mjs";
 
 assert.equal(process.platform,"darwin");
 const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),"aub-management-")));
 const repo=fileURLToPath(new URL("../../../../",import.meta.url));
-const ui=fileURLToPath(new URL("../../ui/",import.meta.url));
+const ui=process.env.AUBRIDGE_UI_DIST ?? fileURLToPath(new URL("../../ui/",import.meta.url));
 const binary=fs.realpathSync(process.env.AUBRIDGE_DESKTOP_BIN ?? path.join(process.env.CARGO_TARGET_DIR ?? path.join(repo,"target"),"debug/smoke"));
 const out=process.env.AUBRIDGE_UI_EVIDENCE_DIR, report={}, processes=[];
 const btn=(p,label)=>p.getByRole("button",{name:label,exact:true});
 let browser,stage="prepare";
 function record(name,value){report[name]=value;if(out){fs.mkdirSync(out,{recursive:true});fs.writeFileSync(path.join(out,"management-result.json"),JSON.stringify(report,null,2)+"\n");}}
 async function until(fn,label){for(let n=0;n<120;n++){const x=await fn();if(x)return x;await delay(150);}throw Error("Timed out waiting for "+label);}
-async function start(label){
+async function start(label, prepareHome){
   const home=path.join(root,label);fs.mkdirSync(home);fs.mkdirSync(path.join(home,"Downloads"));
   const env={HOME:home,CFFIXED_USER_HOME:home,LANG:"en_US.UTF-8",PATH:"/usr/bin:/bin:/usr/sbin:/sbin",XDG_CONFIG_HOME:path.join(home,".config"),XDG_DATA_HOME:path.join(home,".local/share"),HTTP_PROXY:"http://127.0.0.1:1",HTTPS_PROXY:"http://127.0.0.1:1",ALL_PROXY:"http://127.0.0.1:1",NO_PROXY:"127.0.0.1,localhost,::1"};
   const sec=(...a)=>spawnSync("/usr/bin/security",a,{env,encoding:"utf8"});
@@ -27,6 +44,7 @@ async function start(label){
   const kd=path.join(home,"Library/Keychains");fs.mkdirSync(kd,{recursive:true});assert.equal(sec("create-keychain","-p","",path.join(kd,"login.keychain")).status,0);
   const current=sec("default-keychain","-d","user");assert.equal(current.status,0);assert.equal(path.dirname(fs.realpathSync(current.stdout.trim().replaceAll('"',""))),kd);
   const cli=path.join(home,"fixture-cli");fs.copyFileSync(new URL("./budget-upstream.py",import.meta.url),cli);fs.chmodSync(cli,0o700);
+  await prepareHome?.(home);
   const proc=spawn(binary,[],{env:{...env,AUBRIDGE_CLAUDE_BIN:cli},cwd:home,stdio:"ignore"});processes.push(proc);
   const session=await until(()=>{assert.equal(proc.exitCode,null);try{return JSON.parse(fs.readFileSync(path.join(home,".aubridge/gateway-session.json")));}catch{return null;}},"private desktop");
   assert.equal(new URL(session.endpoint).hostname,"127.0.0.1");
@@ -38,13 +56,39 @@ async function start(label){
   const page=await ctx.newPage();page.setDefaultTimeout(9000);
   await page.route(origin+"/**",r=>{const asset=new URL(r.request().url()).pathname;return asset==="/"||/^\/assets\/[\w.-]+$/.test(asset)?r.fulfill({path:path.join(ui,asset==="/"?"index.html":asset)}):r.abort();});
   const file=path.join(home,"test-dispatches");
-  return {home,page,req,admin,authorize,session,open:()=>page.goto(origin),count:()=>fs.existsSync(file)?fs.readFileSync(file,"utf8").trim().split("\n").length:0};
+  const close = async () => {
+    await ctx.close();
+    if (proc.exitCode === null && !proc.signalCode) {
+      const stopped = once(proc, "exit");
+      proc.kill("SIGTERM");
+      await stopped;
+    }
+  };
+  return {home,page,req,admin,authorize,session,close,open:()=>page.goto(origin),count:()=>fs.existsSync(file)?fs.readFileSync(file,"utf8").trim().split("\n").length:0};
 }
 const chat=(host,k,model)=>host.req("/v1/chat/completions",k,{model,messages:[{role:"user",content:"Reply HELLO."}],max_tokens:32});
+// Each independent scenario owns its WebViews, browser contexts and gateways.
+async function runIsolated(verify) {
+  const hosts = [];
+  const startHost = async (...options) => {
+    const host = await start(...options);
+    hosts.push(host);
+    return host;
+  };
+  try {
+    await verify({start:startHost, chat, btn, until, record, shot});
+  } finally {
+    await Promise.all(hosts.map(host => host.close()));
+  }
+}
 async function shot(page,name){if(out)await page.screenshot({path:path.join(out,name+".png")});}
 async function backup(page,action){await btn(page,"设置").click();await page.locator("#settings-category-backup").click();await btn(page,action).click();}
 try {
   browser=await chromium.launch({channel:"chrome",headless:true});
+  stage="preview and write a selected-app export";
+  await runIsolated(verifyExportSelection);
+  stage="preview destination conflicts and select apps for recovery";
+  await runIsolated(verifyRestoreSelection);
   const src=await start("source"),dst=await start("target");await src.authorize();
   const grants=[];
   for(let i=0;i<12;i++)grants.push(await src.admin("client-connections",{id:"desk-test-"+String(i+1).padStart(2,"0"),name:["桌面问答","日常笔记","待停用设备","可归档设备"][i] ?? "历史应用 "+i}));
@@ -90,12 +134,17 @@ try {
   const fieldOut=p.getByLabel("导出文件的绝对路径"),locked=path.join(src.home,"no-write");
   fs.mkdirSync(locked,{mode:0o500});
   try {
-    await fieldOut.fill(path.join(locked,"backup.json"));await btn(p,"导出工作配置").click();
+    await fieldOut.fill(path.join(locked,"backup.json"));await confirmExport(p);
     await p.getByRole("alert").filter({hasText:"请选择有写入权限的文件夹"}).first().waitFor();assert.equal(fs.existsSync(path.join(locked,"backup.json")),false);
   } finally {fs.chmodSync(locked,0o700);}
-  await fieldOut.fill(file);await btn(p,"导出工作配置").click();await until(()=>fs.existsSync(file),"archive");
+  await fieldOut.fill(file);await confirmExport(p);await until(()=>fs.existsSync(file),"archive");
   const raw=fs.readFileSync(file,"utf8"),data=JSON.parse(raw);assert.equal(data.version,2);assert.equal(data.payload.manual_apps.length,12);
-  await btn(p,"导出工作配置").click();await p.getByRole("alert").filter({hasText:"原文件已保留"}).first().waitFor();assert.equal(fs.readFileSync(file,"utf8"),raw);
+  const alternate = path.join(dst.home,"Downloads","other-valid-backup.json");
+  await dst.admin("work-config/export",{path:alternate});
+  const sourceBeforeCheck = await src.admin("work-config");
+  await checkExportedFile(p,file,alternate,record,shot);
+  assert.deepEqual(await src.admin("work-config"),sourceBeforeCheck);
+  await confirmExport(p);await p.getByRole("alert").filter({hasText:"原文件已保留"}).first().waitFor();assert.equal(fs.readFileSync(file,"utf8"),raw);
   const intent=g=>data.payload.manual_apps.find(app=>app.id===id(g));assert.equal(intent(A).policy.daily_calls,1);assert.deepEqual(intent(A).allowed_models,["sonnet"]);assert.ok(intent(B).free_only);assert.ok(intent(C).disabled);assert.ok(intent(D).archived);
   for(const secret of [...grants.map(k),src.session.admin_token,dst.session.admin_token])assert.ok(!raw.includes(secret));
   await backup(q,"从归档恢复");const field=q.getByLabel("要恢复的归档绝对路径");await field.fill("relative.json");assert.ok(await btn(q,"预览归档").isDisabled());
@@ -112,6 +161,7 @@ try {
   const keyField=e.locator(".client-field").filter({hasText:"应用访问凭据"}).locator("code");
   const fresh=await keyField.innerText();assert.ok(fresh.startsWith("abk1_") && fresh!==k(A));
   stage="close issued key, observe same ID";await btn(e,"我已填入应用").click();await e.waitFor({state:"hidden"});await row(A).getByText(/本机已有同编号连接/).waitFor();
+  await row(A).getByText(/请用当前凭据在原应用发一条消息/).waitFor();
   stage="verify original scope and cap";const initial=await budget(dst,A);assert.equal(initial.policy.daily_calls,1);assert.equal(initial.day.calls,0);assert.deepEqual(await models(dst,fresh),["sonnet"]);
   assert.equal((await dst.req("/v1/models",k(A))).status,401);assert.equal((await src.req("/v1/models",k(A))).status,200);
   const state=await dst.admin("work-config");assert.ok(state.needs_cost_confirmation);const dup=await dst.req("/admin/work-config/reconnect-app",dst.session.admin_token,{app_id:id(A),target_revision:state.target_revision,confirm_fresh_usage:true});assert.equal(dup.status,409);
@@ -125,7 +175,16 @@ try {
   await btn(q.getByRole("alertdialog"),"结束显示并关闭").click();await e.waitFor({state:"hidden"});
   assert.equal((await chat(dst,freeKey,"aubridge")).status,403);assert.equal(dst.count()-startCalls,1);assert.equal((await budget(dst,B)).day.calls,0);
   record("second_reconnection",{same_name_distinct_ids:true,stale_confirmation_issued_nothing:true,requires_new_confirmation:true,free_only_retained:true,paid_fallback_blocked:403,extra_dispatches:0});
-  stage="refresh after first successful reply";await until(async()=>(await dst.admin("client-connections")).latest_receipts?.[id(A)]?.outcome==="ok","persisted success on destination");await btn(pending,"刷新重连状态").click();await row(A).getByText(/最近一次请求成功/).waitFor();await shot(q,"reconnected-success");
+  stage="refresh after the successful and rejected replies settle";
+  await until(async () => {
+    const receipts = (await dst.admin("client-connections")).latest_receipts;
+    return receipts?.[id(A)]?.outcome === "ok" && receipts?.[id(B)] && receipts[id(B)].outcome !== "ok";
+  }, "both destination receipts");
+  await btn(pending,"刷新重连状态").click();
+  await row(A).getByText(/最近一次请求成功/).waitFor();
+  await row(B).getByText(/最近一次请求未成功/).waitFor();
+  await shot(q,"reconnected-success");
+  await checkReconnectProgress(pending,{success:id(A),failed:id(B),disabled:id(C)},record,shot,q);
   const next=await chat(dst,fresh,"sonnet");assert.equal(next.status,429);assert.ok(next.headers.get("retry-after"));assert.equal(dst.count()-startCalls,1);assert.equal((await budget(dst,A)).day.calls,1);assert.equal((await budget(src,A)).day.calls,1);
   record("reconnection",{same_id:true,changed_key:true,previous_key_on_target:401,previous_key_on_source:200,repeated_issue:409,restored_daily_limit:1,initial_calls:0,first_reply:"HELLO",next:429,target_dispatches:1,source_counter_unchanged:true,subscription_reauthorized_separately:true});
   stage="today shortcut and repair from the original 429 receipt";
@@ -162,6 +221,36 @@ try {
   await q.clock.fastForward(31000);
   await until(async()=>await rangeStart.inputValue()===isoDay(midnight),"today automatically rolled over");
   record("local_midnight",{new_local_date_selected:true,without_reopening:true});
+  stage="login item approval, revocation and read recovery";
+  await verifyLoginItem(p);
+  record("login_item_ui",{first_install:true,approval:true,system_focus_refresh:true,read_retry:true});
+  await Promise.all([src.close(),dst.close()]);
+  stage="app limit actions";
+  await runIsolated(verifyAppLimitActions);
+  stage="diagnose original connection settings";
+  await runIsolated(verifyConnectionCheck);
+  stage="rank application usage and filter scoped receipts";
+  await runIsolated(verifyAppUsageHistory);
+  stage="temporary application credentials";
+  await runIsolated(verifyConnectionExpiry);
+  stage="protected initial issuance and error lookup";
+  await runIsolated(verifyFirstCallProtection);
+  stage="identify and check the app after a client error without a request ID";
+  await runIsolated(verifyNoIdRecovery);
+  stage="scope the first key, pause and continue with the same key";
+  await runIsolated(verifyInitialScopeAndPause);
+  stage="enforce weekly call and token budgets";
+  await runIsolated(verifyWeekBudgetActions);
+  stage="look up report aliases and export filtered application receipts";
+  await runIsolated(verifyAppReceiptExports);
+  stage="key rotation impact and independent protection copy";
+  await runIsolated(verifyGrantHandoff);
+  stage="source receipt diagnosis and support summary";
+  await runIsolated(verifyReceiptSourceDiagnostics);
+  stage="failure reason drilldown and CSV";
+  await runIsolated(verifyAppFailureReasons);
+  stage="local week and month presets";
+  await runIsolated(verifyLocalCalendarPresets);
   console.log("PASS · two desktops, management, app usage, limits, recovery and protected reconnection");
 } catch(error){
   record("failed_stage",stage);console.error("Failed during "+stage+" · "+String(error?.message).split("\n").slice(0,4).join(" ").replace(/abk1_[\da-f]+/gi,"[redacted]"));process.exitCode=1;

@@ -88,5 +88,9 @@ const ROUTE_REASONS: Record<string, string> = {
 };
 
 export function fmtRouteReason(reason: string): string {
-  return ROUTE_REASONS[reason] ?? reason;
+  return isKnownRouteReason(reason) ? ROUTE_REASONS[reason] : reason;
+}
+
+export function isKnownRouteReason(reason: unknown): reason is string {
+  return typeof reason === "string" && Object.hasOwn(ROUTE_REASONS, reason);
 }

@@ -95,6 +95,12 @@ pub fn app(state: Arc<GatewayState>) -> Router {
                 analytics::read(state, headers, query)
             })
         })
+        .route("/admin/analytics/app-receipts", {
+            let state = state.clone();
+            get(move |headers: HeaderMap, query: Result<Query<analytics::ReceiptsQuery>, QueryRejection>| {
+                analytics::app_receipts(state, headers, query)
+            })
+        })
         .route("/healthz", get(|| async { "ok" }))
         .route("/admin/build", {
             let state = state.clone();
@@ -407,6 +413,15 @@ pub fn app(state: Arc<GatewayState>) -> Router {
                         provider_delete_route(state.clone(), headers, id).await
                     },
                 )
+            },
+        )
+        .route(
+            "/admin/model-catalog/preview",
+            {
+                let state = state.clone();
+                post(move |headers: HeaderMap, body: String| async move {
+                    model_catalog::preview_route(&state, &headers, &body).await
+                })
             },
         )
         .route(
@@ -1380,7 +1395,13 @@ fn routing_preview_route(
         },
     );
     if request.model != AUTO_MODEL && !plan.saved_group {
-        return error_response(StatusCode::NOT_FOUND, "saved model group not found");
+        // The application form can select a concrete model from the local directory.
+        // The group editor still previews only saved groups and automatic routing.
+        if purpose == route_plan::PlanPurpose::ReadOnly
+            || !state.literal_models().contains(&request.model)
+        {
+            return error_response(StatusCode::NOT_FOUND, "saved model group not found");
+        }
     }
     let candidates: Vec<_> = plan
         .ordered
@@ -1465,6 +1486,7 @@ struct GatewayHistoryQuery {
     provider: Option<String>,
     related_provider: Option<String>,
     outcome: Option<String>,
+    failure_reason: Option<String>,
     kind: Option<String>,
     model: Option<String>,
     before: Option<String>,
@@ -1518,6 +1540,14 @@ async fn gateway_route(
     if !matches!(outcome, None | Some("ok" | "failed" | "cancelled")) {
         return error_response(StatusCode::BAD_REQUEST, "invalid history outcome");
     }
+    if query.failure_reason.as_deref().is_some_and(|r| {
+        outcome != Some("failed") || query.client_id.is_none() || !ledger::valid_failure_reason(r)
+    }) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid application failure reason",
+        );
+    }
     let kind = query.kind.as_deref();
     if !matches!(kind, None | Some("free_tier" | "subscription")) {
         return error_response(StatusCode::BAD_REQUEST, "invalid history kind");
@@ -1566,6 +1596,7 @@ async fn gateway_route(
                 .map(str::trim)
                 .filter(|s| !s.is_empty()),
             outcome,
+            failure_reason: query.failure_reason.as_deref(),
             kind,
             model: query
                 .model

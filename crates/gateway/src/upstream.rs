@@ -2325,6 +2325,11 @@ impl RequestLog {
         if outcome != "ok" {
             entry["reason"] = Value::String(outcome.into());
         }
+        if let Some(limit) = &attempt.stream_limit {
+            // Keep the HTTP handshake and terminal stream outcome intact. Only the
+            // classified reason is useful to the receipt, never the provider's error body.
+            entry["stream_limit_reason"] = Value::String(limit.reason.into());
+        }
         // A dispatched request with no definitive rejection can have consumed tokens even
         // when its stream/transport disappeared. Do not permit a second budgeted call on a guess.
         if !matches!(attempt.status, 400..=499)

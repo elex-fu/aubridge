@@ -9,7 +9,7 @@ pub(super) async fn read(
         Ok(registry) => registry
             .connections
             .get(&id)
-            .is_some_and(|c| c.disabled_at.is_none()),
+            .is_some_and(|c| c.active_at(crate::upstream::unix_now() as i64)),
         Err(_) => return unavailable(),
     };
     let Some(ledger) = state.ledger.as_ref() else {
@@ -39,7 +39,8 @@ pub(super) async fn read(
 #[derive(Deserialize)]
 pub(super) struct Edit {
     expected_revision: u64,
-    policy: Policy,
+    policy: serde_json::Value,
+    expected_call_limit: Option<ledger::client_budget::CallLimitSnapshot>,
 }
 
 pub(super) async fn update(
@@ -47,7 +48,12 @@ pub(super) async fn update(
     Path(id): Path<String>,
     Json(edit): Json<Edit>,
 ) -> Response {
-    if !edit.policy.valid() {
+    let includes_weekly_calls = edit.policy.get("weekly_calls").is_some();
+    let includes_weekly_tokens = edit.policy.get("weekly_tokens").is_some();
+    let Ok(policy) = serde_json::from_value::<Policy>(edit.policy) else {
+        return error(StatusCode::BAD_REQUEST, "invalid-client-budget");
+    };
+    if !policy.valid() {
         return error(StatusCode::BAD_REQUEST, "invalid-client-budget");
     }
     let Some(ledger) = state.ledger.as_ref() else {
@@ -56,11 +62,17 @@ pub(super) async fn update(
     let Ok(mut db) = ledger.lock() else {
         return unavailable();
     };
-    match db.set_client_budget(
+    match db.set_client_budget_if_current(
         &id,
         edit.expected_revision,
-        &edit.policy,
-        crate::upstream::unix_now(),
+        &policy,
+        // Older forms omit weekly fields. Only an explicit null may remove a saved limit.
+        ledger::client_budget::BudgetEditGuard {
+            snapshot: edit.expected_call_limit.as_ref(),
+            preserve_weekly_calls: !includes_weekly_calls,
+            preserve_weekly_tokens: !includes_weekly_tokens,
+        },
+        crate::upstream::unix_now,
     ) {
         Ok(data) => ([("cache-control", "no-store")], Json(data)).into_response(),
         Err(ClientConnectionError::Conflict) => {

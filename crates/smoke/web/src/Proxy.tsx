@@ -45,6 +45,7 @@ function DecisionTrace({ trace }: { trace: ReturnType<typeof projectTrace> }) {
                 {[
                   attempt.status ? `HTTP ${attempt.status}` : "",
                   attempt.reason ? fmtRouteReason(attempt.reason) : "",
+                  attempt.stream_limit_reason ? `流中限制 · ${fmtRouteReason(attempt.stream_limit_reason)}` : "",
                   attempt.duration_ms != null ? fmtDuration(attempt.duration_ms) : "",
                 ].filter(Boolean).join(" · ") || "此尝试未提供状态或原因"}
               </div>
@@ -92,11 +93,11 @@ function diagnosticEntries(entries: unknown, fields: Record<string, "string" | "
   });
 }
 
-function projectTrace(d: DecisionRow) {
+export function projectTrace(d: DecisionRow) {
   const legacy = typeof d.attempts === "string" ? d.attempts : null;
   const attempts = diagnosticEntries(d.attempts, {
     id: "string", model: "string", requested_model: "string", kind: "string", status: "number",
-    reason: "string", chosen: "boolean", duration_ms: "number",
+    reason: "string", stream_limit_reason: "string", chosen: "boolean", duration_ms: "number",
     cache_read_tokens: "number", cache_write_tokens: "number", upstream_request_id: "string",
   }) as Partial<DecisionAttempt>[] | null;
   const skipped = diagnosticEntries(d.skipped, {

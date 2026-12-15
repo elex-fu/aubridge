@@ -37,7 +37,7 @@ impl<'a> CostAccess<'a> {
 }
 
 pub(crate) struct EffectiveCostPolicy {
-    global: UsagePolicy,
+    pub(crate) global: UsagePolicy,
     free_only: bool,
     pub(crate) issue: Option<&'static str>,
 }

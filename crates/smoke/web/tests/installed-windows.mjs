@@ -286,7 +286,8 @@ try {
   await chooseFile(source, "选择保存位置…", "Cancel");
   assert.equal(await exportPath.inputValue(), "");
   const nativeSave = await selectBackupPath(source, "选择保存位置…", exportPath, file, "save");
-  await button(page, "导出工作配置").click();
+  await button(page, "预览导出内容").click();
+  await button(page.getByRole("dialog", {name:"确认导出工作配置"}), "确认写入备份").click();
   await until(() => fs.existsSync(file), "exported archive");
   const raw = fs.readFileSync(file, "utf8");
   assert.equal(fs.readFileSync(unc, "utf8"), raw);

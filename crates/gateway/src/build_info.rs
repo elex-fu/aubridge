@@ -42,6 +42,9 @@ pub fn current() -> BuildInfo {
             ledger::REGISTERED_AUTH_CONTRACT,
             ledger::CLIENT_COST_CONTRACT,
             ledger::CLIENT_MODEL_CONTRACT,
+            ledger::CLIENT_EXPIRY_CONTRACT,
+            ledger::CLIENT_PAUSE_CONTRACT,
+            ledger::CLIENT_WEEKLY_BUDGET_CONTRACT,
         ],
     }
 }

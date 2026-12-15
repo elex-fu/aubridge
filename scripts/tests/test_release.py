@@ -279,6 +279,25 @@ class RecoveryTests(unittest.TestCase):
         common.write_json(metadata, {"client_cost_contract": "per-app-free-only-v1",
                                      "client_model_contract": "per-app-literal-models-v1"})
         install.check_client_auth_contract(self.source, self.installer.data_dir)
+        with closing(sqlite3.connect(database)) as conn:
+            conn.execute("PRAGMA user_version=6")
+        with self.assertRaisesRegex(RuntimeError, "application key expiry"):
+            install.check_client_auth_contract(self.source, self.installer.data_dir)
+        info = json.loads(metadata.read_text())
+        info["client_expiry_contract"] = "per-app-key-expiry-v1"
+        common.write_json(metadata, info)
+        install.check_client_auth_contract(self.source, self.installer.data_dir)
+        with closing(sqlite3.connect(database)) as conn:
+            conn.execute("PRAGMA user_version=7")
+        with self.assertRaisesRegex(RuntimeError, "paused application keys"):
+            install.check_client_auth_contract(self.source, self.installer.data_dir)
+        info["client_pause_contract"] = "per-app-key-pause-v1"
+        common.write_json(metadata, info)
+        with self.assertRaisesRegex(RuntimeError, "weekly application limits"):
+            install.check_client_auth_contract(self.source, self.installer.data_dir)
+        info["client_weekly_budget_contract"] = "per-app-weekly-budget-v1"
+        common.write_json(metadata, info)
+        install.check_client_auth_contract(self.source, self.installer.data_dir)
 
     def journal(self, phase):
         transaction = self.root / ".aubridge-upgrade-fixture"

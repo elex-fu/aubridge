@@ -3,6 +3,7 @@ use manifest::schema::Manifest;
 use serde_json::{json, Value};
 
 use super::{ConnectionVersion, GatewayState};
+use crate::usage_policy::CostAccess;
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
@@ -104,10 +105,21 @@ impl GatewayState {
             .iter()
             .filter(|model| self.confirmed_free(manifest, model, now))
             .collect();
-        let policy = self.cost_policy();
+        // Match a newly registered application's fee checks without resolving a
+        // particular client, dispatching a request or consuming any allowance.
+        let policy = self.effective_cost_policy(CostAccess::UnissuedApplication);
+        let model_admission: BTreeMap<_, _> = manifest
+            .free_models
+            .iter()
+            .map(|model| {
+                let reason = self.cost_block_for(&policy, manifest, model, now);
+                (model, reason.unwrap_or("allowed"))
+            })
+            .collect();
         let identity = credentials::usage_policy::connection_identity(manifest);
         let authorized = self.subscription_transport(manifest)
             && policy
+                .global
                 .subscription_authorizations
                 .iter()
                 .any(|authorization| {
@@ -143,6 +155,8 @@ impl GatewayState {
             },
             "quota":source.map(|source|source.quota.view(now)),
             "cost":{
+                "model_admission":model_admission,
+                "intent":policy.global.cost_intent,
                 "basis":if !confirmed.is_empty() {"confirmed_free"} else if authorized {"authorized_subscription"} else {"unconfirmed"},
                 "confirmed_free_models":confirmed,
                 "price_evidence":crate::zhipu_price::applies(manifest).then(|| self.zhipu_price.view(now)),
@@ -164,6 +178,7 @@ mod tests {
     #[test]
     fn free_models_match_the_effective_price_proof() {
         use crate::catalog::{Model, OpenRouterCatalog, Snapshot, OPENROUTER_MODELS};
+        use credentials::usage_policy::CostIntent;
         let mut manifest = registry::openrouter();
         manifest.free_models = vec!["vendor/ready:free".into(), "vendor/unproven:free".into()];
         let mut state = GatewayState::from_manifests(
@@ -187,13 +202,27 @@ mod tests {
                 .collect(),
         }));
         state.openrouter_catalog = Some(catalog);
+        assert_eq!(
+            state.source_health(&manifest, 100)["cost"]["model_admission"]["vendor/ready:free"],
+            "cost-intent-required"
+        );
+        state.usage_policy.write().unwrap().cost_intent = Some(CostIntent::ConfirmedFreeOnly);
         let health = state.source_health(&manifest, 100);
+        assert_eq!(health["cost"]["intent"], "confirmed_free_only");
+        assert_eq!(
+            health["cost"]["model_admission"],
+            json!({"vendor/ready:free":"allowed", "vendor/unproven:free":"cost-unconfirmed-free"})
+        );
         assert_eq!(
             health["cost"]["confirmed_free_models"],
             json!(["vendor/ready:free"])
         );
         let expired = state.source_health(&manifest, 100 + 86400);
         assert_eq!(expired["cost"]["confirmed_free_models"], json!([]));
+        assert_eq!(
+            expired["cost"]["model_admission"]["vendor/ready:free"],
+            "cost-unconfirmed-free"
+        );
         state
             .openrouter_catalog
             .as_ref()
@@ -202,6 +231,35 @@ mod tests {
         let failed = state.source_health(&manifest, 101);
         assert_eq!(failed["cost"]["confirmed_free_models"], json!([]));
         assert_eq!(failed["directory"]["fetched_at"], 100);
+    }
+
+    #[test]
+    fn source_cost_admission_follows_current_subscription_authorization() {
+        use credentials::usage_policy::{
+            connection_identity, CostIntent, SubscriptionAuthorization, SubscriptionBasis,
+        };
+        let manifest = registry::kimi_code();
+        let state = GatewayState::from_manifests(
+            BTreeMap::from([(manifest.id.clone(), manifest.clone())]),
+            "test",
+        );
+        let model = &manifest.free_models[0];
+        let admission =
+            || state.source_health(&manifest, 100)["cost"]["model_admission"][model].clone();
+        state.usage_policy.write().unwrap().cost_intent = Some(CostIntent::FreeThenSubscription);
+        assert_eq!(admission(), "cost-subscription-not-authorized");
+        state
+            .usage_policy
+            .write()
+            .unwrap()
+            .subscription_authorizations = vec![SubscriptionAuthorization {
+            provider: manifest.id.clone(),
+            connection_identity: connection_identity(&manifest),
+            basis: SubscriptionBasis::PersonalChannel,
+        }];
+        assert_eq!(admission(), "allowed");
+        state.usage_policy.write().unwrap().cost_intent = Some(CostIntent::ConfirmedFreeOnly);
+        assert_eq!(admission(), "cost-unconfirmed-free");
     }
 
     #[test]
