@@ -1,3 +1,4 @@
+import { rankModels } from "./modelIdentity";
 import { useState } from "react";
 import type { ProviderSourceRow } from "./api";
 
@@ -47,7 +48,8 @@ export function sourceName(id: string) { return presets[id]?.name ?? id; }
 export function matchesSource(row: ProviderSourceRow, term: string) {
   const normalize = (value: string) => value.toLocaleLowerCase().replace(/[\s_-]+/g, "");
   const query = normalize(term);
-  return [sourceName(row.id),row.id,...(row.models ?? [])].some(value => normalize(value).includes(query));
+  return [sourceName(row.id),row.id].some(value => normalize(value).includes(query)) ||
+    rankModels(row.models ?? [], term, id => row.model_facts?.[id]?.name).length > 0;
 }
 
 export function PresetHelp({ provider }: { provider: ProviderSourceRow }) {

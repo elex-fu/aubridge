@@ -11,7 +11,7 @@ export function CopyBtn({ text, id, label = "复制" }: { text: string | null; i
   }, [feedback, pending]);
 
   return (
-    <button
+    <button type="button"
       className="copy"
       disabled={text == null || pending}
       onClick={async () => {

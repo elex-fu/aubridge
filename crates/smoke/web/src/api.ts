@@ -288,6 +288,7 @@ export interface DecisionAttempt {
   status: number;
   model?: string;
   requested_model?: string;
+  model_evidence?: "reported" | "requested" | "conflict";
   kind?: string;
   chosen?: boolean;
   reason?: string;
@@ -643,6 +644,7 @@ export interface ProviderCheck {
 
 export interface ProviderModelCatalog {
   models: string[];
+  names?: Record<string, string>;
 }
 
 export interface OpenRouterCatalog extends OpenCodeSyncReceipt {

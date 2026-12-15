@@ -38,7 +38,9 @@ function DecisionTrace({ trace }: { trace: ReturnType<typeof projectTrace> }) {
               {(attempt.requested_model || attempt.model) && (
                 <div className="muted">
                   {attempt.requested_model || attempt.model}
-                  {attempt.requested_model && attempt.model && attempt.requested_model !== attempt.model ? ` → ${attempt.model}` : ""}
+                  {attempt.model_evidence === "conflict" ? " · 来源回报不一致" :
+                    attempt.model_evidence === "requested" ? " · 来源未回报模型" :
+                    attempt.requested_model && attempt.model && attempt.requested_model !== attempt.model ? ` → ${attempt.model}` : ""}
                 </div>
               )}
               <div className="muted">
@@ -96,7 +98,7 @@ function diagnosticEntries(entries: unknown, fields: Record<string, "string" | "
 export function projectTrace(d: DecisionRow) {
   const legacy = typeof d.attempts === "string" ? d.attempts : null;
   const attempts = diagnosticEntries(d.attempts, {
-    id: "string", model: "string", requested_model: "string", kind: "string", status: "number",
+    id: "string", model: "string", requested_model: "string", model_evidence: "string", kind: "string", status: "number",
     reason: "string", stream_limit_reason: "string", chosen: "boolean", duration_ms: "number",
     cache_read_tokens: "number", cache_write_tokens: "number", upstream_request_id: "string",
   }) as Partial<DecisionAttempt>[] | null;

@@ -2276,6 +2276,7 @@ impl RequestLog {
             return;
         };
         let now = unix_now();
+        let model_evidence = attempt.usage.model_evidence();
         let model = attempt
             .usage
             .model
@@ -2292,12 +2293,14 @@ impl RequestLog {
         let price = attempt
             .price_snapshot
             .as_ref()
-            .filter(|price| price.model == model)
+            .filter(|price| model_evidence != "conflict" && price.model == model)
             .cloned();
         let benchmark = attempt
             .benchmark_snapshot
             .as_ref()
-            .filter(|price| price.model == model && price.provider == attempt.id)
+            .filter(|price| {
+                model_evidence != "conflict" && price.model == model && price.provider == attempt.id
+            })
             .cloned();
         let upstream_request_id = attempt
             .headers
@@ -2317,7 +2320,7 @@ impl RequestLog {
             });
         let mut entry = serde_json::json!({
             "id":attempt.id, "status":attempt.status, "model":model,
-            "requested_model":attempt.model, "kind":attempt.kind, "chosen":chosen,
+            "model_evidence":model_evidence, "requested_model":attempt.model, "kind":attempt.kind, "chosen":chosen,
             "duration_ms":attempt.started.elapsed().as_millis() as u64,
             "cache_read_tokens":cache_read,"cache_write_tokens":cache_write,"upstream_request_id":upstream_request_id,
             "price_snapshot":price,"benchmark_snapshot":benchmark,

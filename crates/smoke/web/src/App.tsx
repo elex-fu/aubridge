@@ -101,7 +101,7 @@ export function App() {
           {tab === "providers" && <Providers setErr={setErr} onBusyChange={setSourceBusy} startAdding={returnIntent?.kind === "source" && returnIntent.startAdding}
             target={returnIntent?.kind === "source" ? returnIntent.target : undefined} onReturn={returnIntent?.kind === "source" ? resumeOrigin : undefined}
             returnLabel={returnIntent?.kind === "source" ? returnIntent.agent ? `返回 ${returnIntent.agent.agentName} 验证` : returnIntent.target ? "返回应用概览" : "返回应用连接" : undefined} />}
-          {tab === "models" && <Models setErr={setErr} onBusyChange={setModelsBusy} />}
+          {tab === "models" && <Models setErr={setErr} onBusyChange={setModelsBusy} onSources={() => navigate("providers")} />}
           {tab === "proxy" && <Proxy setErr={setErr} go={navigate} initialHistoryRange={historyEntry?.range} historyEntryKey={historyEntry?.sequence} onBackToAnalytics={returnIntent?.kind === "analytics" ? resumeOrigin : undefined} />}
           {tab === "plugins" && <Plugins setErr={setErr} onBusyChange={setPluginsBusy} />}
           {tab === "settings" && <Settings setErr={setErr} onOpenSources={() => navigate("providers")} onOpenAgents={() => navigate("agents")} />}

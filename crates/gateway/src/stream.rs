@@ -18,6 +18,7 @@ const WHOLE_MESSAGE_LIMIT: usize = 16 * 1024 * 1024;
 #[derive(Default)]
 pub(crate) struct ReportedUsage {
     pub model: Option<String>,
+    pub model_conflict: bool,
     pub input: Option<u64>,
     pub output: Option<u64>,
     pub cache_read: u64,
@@ -27,6 +28,16 @@ pub(crate) struct ReportedUsage {
 }
 
 impl ReportedUsage {
+    pub(crate) fn model_evidence(&self) -> &'static str {
+        if self.model_conflict {
+            "conflict"
+        } else if self.model.is_some() {
+            "reported"
+        } else {
+            "requested"
+        }
+    }
+
     pub(crate) fn input_with_cache(&self, protocol: WireProtocol) -> Option<u64> {
         self.input.map(|input| {
             if protocol == WireProtocol::Anthropic {
@@ -57,7 +68,14 @@ impl ReportedUsage {
                 (&event["message"], usage, "input_tokens", "output_tokens")
             }
         };
-        if let Some(model) = message["model"].as_str().filter(|model| !model.is_empty()) {
+        if let Some(model) = message["model"]
+            .as_str()
+            .filter(|v| !v.trim().is_empty() && v.len() <= 512 && !v.contains(char::is_control))
+        {
+            self.model_conflict |= self
+                .model
+                .as_deref()
+                .is_some_and(|previous| previous != model);
             self.model = Some(model.to_string());
         }
         // Counts remain unknown until the provider reports them. The translator's
@@ -932,4 +950,37 @@ fn block_index(event: &Value) -> Result<usize, &'static str> {
         .as_u64()
         .and_then(|index| usize::try_from(index).ok())
         .ok_or("invalid-content-block")
+}
+
+#[cfg(test)]
+mod model_evidence_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn only_upstream_models_count_and_conflicts_stick() {
+        for protocol in [
+            WireProtocol::Chat,
+            WireProtocol::Anthropic,
+            WireProtocol::Responses,
+        ] {
+            let mut usage = ReportedUsage::default();
+            let event = |model: &str| match protocol {
+                WireProtocol::Chat => json!({"model":model}),
+                WireProtocol::Anthropic => {
+                    json!({"type":"message_start","message":{"model":model}})
+                }
+                WireProtocol::Responses => json!({"response":{"model":model}}),
+            };
+            usage.observe(protocol, &event("   "));
+            assert_eq!(usage.model_evidence(), "requested");
+            for _ in 0..2 {
+                usage.observe(protocol, &event("a-v1"));
+            }
+            usage.observe(protocol, &json!({}));
+            assert_eq!(usage.model_evidence(), "reported");
+            usage.observe(protocol, &event("a-v2"));
+            usage.observe(protocol, &event("a-v1"));
+            assert_eq!(usage.model_evidence(), "conflict");
+        }
+    }
 }

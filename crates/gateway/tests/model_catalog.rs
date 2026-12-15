@@ -357,3 +357,89 @@ async fn saved_model_catalog_bounds_errors_redirects_and_stale_connections() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn draft_paginates_same_anthropic_origin_and_returns_only_unambiguous_names() {
+    use axum::extract::Query;
+    let (upstream, task) = serve(Router::new().route("/v1/models",get(
+        |headers:HeaderMap, Query(query):Query<BTreeMap<String,String>>|async move {
+            assert_eq!(headers["x-api-key"],"directory-fixture");
+            assert_eq!(headers["anthropic-version"],"2023-06-01");
+            assert!(!headers.contains_key("authorization"));
+            if query.is_empty(){
+                Json(json!({"data":[{"id":"a","display_name":"Alpha"},{"id":"x","name":"old"}],"has_more":true,"last_id":"A/+&B"}))
+            }else{
+                assert_eq!(query["after"],"A/+&B");
+                Json(json!({"models":["b",{"slug":"c","displayName":"Charlie"},{"model":"d","name":"directory-fixture"},
+                    {"id":"x","name":"new"},{"id":"directory-fixture"},{"name":"not-a-model"}],"has_more":false}))
+            }
+        }))).await;
+    let (base, admin) = serve(gateway::app(Arc::new(GatewayState::from_manifests(
+        BTreeMap::new(),
+        "fixture",
+    ))))
+    .await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for include in [true, false] {
+        let reply=client.post(format!("{base}/admin/model-catalog/preview")).bearer_auth("fixture-admin")
+            .json(&json!({"protocol":"anthropic","base":upstream,"key":"directory-fixture","include_names":include})).send().await.unwrap();
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.headers()["cache-control"], "no-store");
+        let body: Value = reply.json().await.unwrap();
+        assert_eq!(body["models"], json!(["a", "b", "c", "d", "x"]));
+        assert_eq!(
+            body.get("names").cloned(),
+            include.then(|| json!({"a":"Alpha","c":"Charlie"}))
+        );
+        assert!(!body.to_string().contains("directory-fixture"));
+    }
+    task.abort();
+    admin.abort();
+}
+
+#[tokio::test]
+async fn preview_rejects_incomplete_and_cyclic_catalogs_without_returning_partial_ids() {
+    let input = Arc::new(std::sync::Mutex::new(Value::Null));
+    let body = input.clone();
+    let (upstream, task) = serve(Router::new().route(
+        "/models",
+        get(move || async move { Json(body.lock().unwrap().clone()) }),
+    ))
+    .await;
+    let (base, admin) = serve(gateway::app(Arc::new(GatewayState::from_manifests(
+        BTreeMap::new(),
+        "fixture",
+    ))))
+    .await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for extra in [
+        json!({"has_more":true}),
+        json!({"has_more":true,"last_id":"cycle"}),
+        json!({"error":{"code":401}}),
+        json!({"hasMore":true,"has_more":false}),
+        json!({"next":"https://example.invalid/private"}),
+        json!({"next_page_token":"private"}),
+        json!({"data":[{"name":"name-only"}]}),
+        json!({"models":["ambiguous"]}),
+    ] {
+        let mut payload = json!({"data":["partial"]});
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        *input.lock().unwrap() = payload;
+        let reply = client
+            .post(format!("{base}/admin/model-catalog/preview"))
+            .bearer_auth("fixture-admin")
+            .json(&json!({"protocol":"chat","base":upstream,"include_names":true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), 502, "{extra}");
+        let body: Value = reply.json().await.unwrap();
+        assert_eq!(body["code"], "invalid-directory");
+        assert!(body.get("models").is_none());
+    }
+    task.abort();
+    admin.abort();
+}

@@ -18,7 +18,7 @@ use crate::route_plan::Credential;
 const STALE_AFTER: u64 = 86_400;
 const BODY_LIMIT: usize = 4 * 1024 * 1024;
 const MODEL_LIMIT: usize = 1000;
-const PAGE_LIMIT: usize = 10;
+pub(crate) const PAGE_LIMIT: usize = 10;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Model {
@@ -383,6 +383,9 @@ impl GatewayState {
                         _ => facts.reasoning = common,
                     }
                 }
+                if values.iter().any(|value| value.name != facts.name) {
+                    facts.name = None;
+                }
                 if values.iter().any(|value| value.protocol != facts.protocol) {
                     facts.protocol = None;
                 }
@@ -558,8 +561,12 @@ pub(crate) async fn route(
 }
 
 pub(crate) fn price_source(manifest: &Manifest) -> String {
-    let base = manifest.provider.base.trim_end_matches('/');
-    if manifest.provider.protocol == WireProtocol::Anthropic
+    catalog_url(&manifest.provider.base, manifest.provider.protocol)
+}
+
+pub(crate) fn catalog_url(base: &str, protocol: WireProtocol) -> String {
+    let base = base.trim_end_matches('/');
+    if protocol == WireProtocol::Anthropic
         && reqwest::Url::parse(base)
             .ok()
             .is_some_and(|url| url.path().trim_matches('/').is_empty())
@@ -590,6 +597,11 @@ async fn fetch(
     let mut duplicates = BTreeSet::new();
     let mut bytes_left = BODY_LIMIT;
     let at = crate::upstream::unix_now();
+    let key = match credential {
+        Credential::Key(key) => key.as_str(),
+        Credential::ChatGpt => login.ok_or(Issue::MissingCredential)?.access_token.as_str(),
+        _ => "",
+    };
     for _ in 0..PAGE_LIMIT {
         let mut request = state.http().get(url.clone());
         request = match credential {
@@ -632,35 +644,25 @@ async fn fetch(
             })?;
         bytes_left = bytes_left.saturating_sub(bytes.len());
         let payload: Value = serde_json::from_slice(&bytes).map_err(|_| Issue::InvalidDirectory)?;
-        if payload.get("error").is_some()
-            || payload["success"].as_bool() == Some(false)
-            || payload
-                .get("code")
-                .is_some_and(|code| !matches!(code.as_i64(), Some(0 | 200)))
-        {
-            return Err(Issue::InvalidDirectory);
-        }
-        let entries = payload
-            .get("data")
-            .or_else(|| payload.get("models"))
-            .and_then(Value::as_array)
-            .ok_or(Issue::InvalidDirectory)?;
+        let (entries, next) = catalog_page(&payload).ok_or(Issue::InvalidDirectory)?;
         for entry in entries {
-            let Some(id) = entry
-                .get("id")
-                .or_else(|| entry.get("slug"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|id| valid_id(id))
-            else {
+            let Some(id) = catalog_id(entry).filter(|id| !echoes_key(id, key)) else {
                 return Err(Issue::InvalidDirectory);
             };
             if duplicates.contains(id) {
                 continue;
             }
+            let mut facts = parse_facts(entry, manifest.kind, manifest.provider.protocol, at);
+            if facts
+                .name
+                .as_deref()
+                .is_some_and(|name| echoes_key(name, key))
+            {
+                facts.name = None;
+            }
             let model = Model {
                 id: id.into(),
-                facts: parse_facts(entry, manifest.kind, manifest.provider.protocol, at),
+                facts,
             };
             if let Some(previous) = models.get(id) {
                 if serde_json::to_value(previous).ok() != serde_json::to_value(&model).ok() {
@@ -674,16 +676,10 @@ async fn fetch(
                 return Err(Issue::TooLarge);
             }
         }
-        match payload.get("has_more") {
-            None | Some(Value::Bool(false)) => return Ok(models.into_values().collect()),
-            Some(Value::Bool(true)) => {}
-            _ => return Err(Issue::InvalidDirectory),
-        }
-        let cursor = payload["last_id"]
-            .as_str()
-            .filter(|id| valid_id(id))
-            .ok_or(Issue::InvalidDirectory)?;
-        if !cursors.insert(cursor.to_string()) || bytes_left == 0 {
+        let Some(cursor) = next else {
+            return Ok(models.into_values().collect());
+        };
+        if echoes_key(cursor, key) || !cursors.insert(cursor.to_string()) || bytes_left == 0 {
             return Err(Issue::InvalidDirectory);
         }
         // Replace only our own cursor, retaining the original vendor query.
@@ -698,6 +694,78 @@ async fn fetch(
             .append_pair("after", cursor);
     }
     Err(Issue::InvalidDirectory)
+}
+
+// The same identifiers must survive draft import and full directory refresh.
+// Reject error envelopes and incomplete pagination. Never follow vendor-provided URLs.
+pub(crate) fn catalog_page(payload: &Value) -> Option<(&[Value], Option<&str>)> {
+    if payload.get("error").is_some_and(|v| !v.is_null())
+        || payload["success"].as_bool() == Some(false)
+        || payload
+            .get("code")
+            .is_some_and(|v| !matches!(v.as_i64(), Some(0 | 200)))
+        || ["next", "nextPageToken", "next_page_token", "next_cursor"]
+            .iter()
+            .any(|k| {
+                let v = &payload[*k];
+                !v.is_null() && v.as_str() != Some("") && v.as_bool() != Some(false)
+            })
+    {
+        return None;
+    }
+    let entries = match (payload.get("data"), payload.get("models")) {
+        (Some(rows), None) | (None, Some(rows)) => rows.as_array()?,
+        _ => return None,
+    };
+    if let (Some(left), Some(right)) = (payload.get("has_more"), payload.get("hasMore")) {
+        if left != right {
+            return None;
+        }
+    }
+    let next = match payload.get("has_more").or_else(|| payload.get("hasMore")) {
+        None | Some(Value::Bool(false)) => None,
+        Some(Value::Bool(true)) if !entries.is_empty() => {
+            Some(payload["last_id"].as_str().filter(|s| valid_id(s))?)
+        }
+        _ => return None,
+    };
+    Some((entries, next))
+}
+
+pub(crate) fn echoes_key(value: &str, key: &str) -> bool {
+    !key.is_empty() && (value == key || key.len() >= 8 && value.contains(key))
+}
+
+pub(crate) fn catalog_id(entry: &Value) -> Option<&str> {
+    let id = if entry.is_string() {
+        entry.as_str()?
+    } else {
+        entry
+            .get("id")
+            .or_else(|| entry.get("slug"))
+            .or_else(|| entry.get("model"))?
+            .as_str()?
+    }
+    .trim();
+    (valid_id(id) && !id.contains(hidden_direction)).then_some(id)
+}
+
+// A visually reordered namespace or price suffix cannot be reviewed reliably.
+fn hidden_direction(c: char) -> bool {
+    matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+}
+
+pub(crate) fn display_name(row: &Value) -> Option<&str> {
+    ["display_name", "displayName", "name"]
+        .iter()
+        .find_map(|key| {
+            row[*key].as_str().map(str::trim).filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 160
+                    && !s.contains(char::is_control)
+                    && !s.contains(hidden_direction)
+            })
+        })
 }
 
 fn valid_id(id: &str) -> bool {
@@ -733,7 +801,11 @@ pub(crate) fn parse_facts(
             .get("output_modalities")
             .unwrap_or(&row["output_modalities"]),
     );
-    let parameters = row["supported_parameters"].as_array();
+    let parameters = row["supported_parameters"].as_array().filter(|items| {
+        items
+            .iter()
+            .all(|value| value.as_str().is_some_and(|s| !s.trim().is_empty()))
+    });
     let efforts = row["supported_reasoning_levels"]
         .as_array()
         .map_or_else(Vec::new, |levels| {
@@ -745,11 +817,27 @@ pub(crate) fn parse_facts(
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         });
-    let number = |names: &[&str]| {
-        names
-            .iter()
-            .find_map(|name| row[*name].as_u64().filter(|value| *value > 0))
+    let positive = |value: &Value| {
+        value
+            .as_u64()
+            .or_else(|| {
+                let s = value.as_str()?;
+                if !s.bytes().all(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                s.parse().ok()
+            })
+            .filter(|n| *n > 0 && *n <= 9_007_199_254_740_991)
     };
+    let capability = |name: &str| {
+        row["capabilities"][name]
+            .as_bool()
+            .or_else(|| row["capabilities"][name]["supported"].as_bool())
+    };
+    // An explicit "no" takes precedence over an incompatible positive flag.
+    // Missing metadata stays unknown. Parameter lists are fallback evidence.
+    let supported = |signals: &[Option<bool>]| signals.iter().flatten().copied().min();
+    let number = |names: &[&str]| names.iter().filter_map(|name| positive(&row[*name])).min();
     let rate = |name: &str| {
         row["pricing"][name]
             .as_str()
@@ -769,40 +857,34 @@ pub(crate) fn parse_facts(
             });
     ModelFacts {
         source: manifest::model::FactSource::VendorDirectory,
-        name: row
-            .get("display_name")
-            .or_else(|| row.get("name"))
-            .and_then(Value::as_str)
-            .filter(|name| name.len() <= 160 && !name.contains(char::is_control))
-            .map(str::to_owned),
-        context: number(&["context_window", "context_length"]),
-        output: number(&["max_output_tokens", "max_completion_tokens"]).or_else(|| {
-            row["top_provider"]["max_completion_tokens"]
-                .as_u64()
-                .filter(|value| *value > 0)
-        }),
-        tools: row["capabilities"]["tools"]
-            .as_bool()
-            .or_else(|| row["supports_tools"].as_bool())
-            .or_else(|| {
-                parameters.map(|parameters| parameters.iter().any(|value| value == "tools"))
-            }),
-        image_input: row["supports_image_input"]
-            .as_bool()
-            .or_else(|| (!input.is_empty()).then(|| input.iter().any(|value| value == "image"))),
-        reasoning: row["supports_reasoning"]
-            .as_bool()
-            .or_else(|| {
-                parameters.map(|values| {
-                    values
-                        .iter()
-                        .any(|value| value == "reasoning" || value == "include_reasoning")
-                })
+        name: display_name(row).map(str::to_owned),
+        context: number(&["context_window", "context_length", "contextWindow"]),
+        output: number(&[
+            "max_output_tokens",
+            "max_completion_tokens",
+            "outputTokenLimit",
+        ])
+        .or_else(|| positive(&row["top_provider"]["max_completion_tokens"])),
+        tools: supported(&[capability("tools"), row["supports_tools"].as_bool()])
+            .or_else(|| parameters.map(|values| values.iter().any(|v| v == "tools"))),
+        image_input: supported(&[
+            row["supports_image_input"].as_bool(),
+            capability("image_input"),
+        ])
+        .or_else(|| (!input.is_empty()).then(|| input.iter().any(|v| v == "image"))),
+        reasoning: supported(&[
+            row["supports_reasoning"].as_bool(),
+            capability("reasoning"),
+            capability("thinking"),
+        ])
+        .or_else(|| (!efforts.is_empty()).then_some(true))
+        .or_else(|| {
+            parameters.map(|values| {
+                values
+                    .iter()
+                    .any(|v| v == "reasoning" || v == "include_reasoning")
             })
-            .or_else(|| {
-                row.get("supported_reasoning_levels")
-                    .map(|_| !efforts.is_empty())
-            }),
+        }),
         reasoning_efforts: efforts,
         input_modalities: input,
         output_modalities: output,
@@ -814,5 +896,49 @@ pub(crate) fn parse_facts(
             FreeEvidence::DeclaredQuota
         },
         observed_at: Some(at),
+    }
+}
+
+#[cfg(test)]
+mod facts_alias_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn hidden_namespace_and_echoed_credentials_are_not_aliases() {
+        assert!(catalog_id(&json!({"id":"a/\u{202e}eerf:"})).is_none());
+        assert!(display_name(&json!({"name":"a\u{200b}b"})).is_none());
+        assert!(echoes_key("service/synthetic-secret", "synthetic-secret"));
+        assert!(!echoes_key("normal", ""));
+    }
+    #[test]
+    fn explicit_vendor_facts_preserve_unknowns_and_safe_limits() {
+        let parse =
+            |row: Value| parse_facts(&row, ProviderKind::Subscription, WireProtocol::Chat, 12);
+        let facts = parse(
+            json!({"displayName":" Example ","contextWindow":"131072","context_length":65536,
+            "outputTokenLimit":"4096","capabilities":{"tools":{"supported":true},"thinking":false,"image_input":true}}),
+        );
+        assert_eq!(facts.name.as_deref(), Some("Example"));
+        assert_eq!(facts.context, Some(65536));
+        assert_eq!(facts.output, Some(4096));
+        assert_eq!(
+            (facts.tools, facts.reasoning, facts.image_input),
+            (Some(true), Some(false), Some(true))
+        );
+        let conflicting = parse(
+            json!({"supports_tools":false,"supports_reasoning":true,"capabilities":{"tools":{"supported":true},"thinking":false}}),
+        );
+        assert_eq!(
+            (conflicting.tools, conflicting.reasoning),
+            (Some(false), Some(false))
+        );
+        let unknown = parse(
+            json!({"name":"Vision Pro","context_length":"100k","outputTokenLimit":-5,"supported_parameters":[null],"capabilities":{"tools":"true"}}),
+        );
+        assert_eq!((unknown.context, unknown.output), (None, None));
+        assert_eq!(
+            (unknown.tools, unknown.reasoning, unknown.image_input),
+            (None, None, None)
+        );
     }
 }

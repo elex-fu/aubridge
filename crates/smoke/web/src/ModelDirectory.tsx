@@ -1,3 +1,4 @@
+import { rankModels } from "./modelIdentity";
 import { useEffect, useRef, useState } from "react";
 import { fetchJson, ModelDirectory as Directory, ModelFacts, OpenCodeSyncReceipt, postJson, ProviderSourceRow, reportOpenCodeSync } from "./api";
 import { fmtTime } from "./format";
@@ -41,6 +42,10 @@ export function ModelDirectory({ provider, onDone, setErr, onBusyChange }: {
   const [directory,setDirectory]=useState<Directory | null>(null);
   const [pending,setPending]=useState(false);
   const [selected,setSelected]=useState<string[]>(provider.models ?? []);
+  const [search, setSearch] = useState("");
+  const [limit, setLimit] = useState(40);
+  const byId = new Map((directory?.models ?? []).map(model => [model.id, model]));
+  const matches = rankModels([...byId.keys()], search, id => byId.get(id)?.facts.name);
   const generation=useRef(0);
   useEffect(()=>{onBusyChange?.(provider.id,pending);},[provider.id,pending,onBusyChange]);
   const identity=JSON.stringify([provider.id,provider.base,provider.kind,provider.source_health?.cost.connection_identity,provider.models]);
@@ -50,6 +55,7 @@ export function ModelDirectory({ provider, onDone, setErr, onBusyChange }: {
     const revision=++generation.current;
     setPending(false);
     setDirectory(null);
+    setSearch(""); setLimit(40);
     setSelected(provider.models ?? []);
     fetchJson<Directory>(endpoint,{signal:request.signal}).then(value=> {
       if (revision===generation.current) setDirectory(value);
@@ -83,12 +89,15 @@ export function ModelDirectory({ provider, onDone, setErr, onBusyChange }: {
     <button disabled={pending || (!provider.ready && provider.id!=="openrouter")} onClick={refresh}>{pending ? "处理中…" : "刷新厂商目录"}</button>
     {directory && directory.models.length>0 && <>
       <p className="muted">能力和 API 价格来自厂商声明；不代表所有输入形式均已通过当前代理协议验收，也不代表订阅额外计费。</p>
-      <ul className="model-list">{directory.models.map(model=><li key={model.id}>
+      <input type="search" aria-label="查找厂商目录模型" placeholder="搜索厂商目录中的模型名或 ID" value={search} onChange={e=>{setSearch(e.target.value);setLimit(40);}}/>
+      <p role="status" className="muted">匹配 {matches.length} 个{provider.kind==="subscription" && " · 已选 " + selected.length + " 个"}</p>
+      <ul className="model-list">{matches.slice(0,limit).map(hit=>byId.get(hit.id)!).map(model=><li key={model.id}>
         {provider.kind==="subscription" && <input type="checkbox" aria-label={`启用 ${model.id}`} disabled={pending}
           checked={selected.includes(model.id)} onChange={event=>setSelected(current=>event.target.checked ? [...current,model.id] : current.filter(id=>id!==model.id))} />}
         {model.facts?.name ?? model.id}{model.facts?.name && ` (${model.id})`}
         <ModelFactsText facts={model.facts} />
       </li>)}</ul>
+      {matches.length>limit && <button type="button" className="ghost" onClick={()=>setLimit(limit+40)}>显示更多目录模型</button>}
       {provider.kind==="subscription" && <button disabled={pending || directory.stale || !!directory.issue || !selected.length} onClick={save}>保存选中模型</button>}
     </>}
   </section>;

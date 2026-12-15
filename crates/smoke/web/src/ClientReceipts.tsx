@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type Ref } from "react";
 import { fetchJson, type DecisionRow, type ValueEstimate } from "./api";
 import { isCherryStudioName, OpenCherryStudio } from "./OpenCherryStudio";
 import { fmtRouteReason, fmtTime } from "./format";
-import { RequestTrace } from "./Proxy";
+import { projectTrace, RequestTrace } from "./Proxy";
 import { ClientBudget } from "./ClientBudget";
 import { ReceiptSourceLimits } from "./ReceiptSourceLimits";
 import { ReceiptSupportDiagnostic } from "./ReceiptSupportDiagnostic";
@@ -33,6 +33,24 @@ export async function readHistory(client: string, signal: AbortSignal, filters: 
 
 function outcomeLabel(outcome: string) {
   return outcome === "failed" ? "失败" : fmtRouteReason(outcome);
+}
+
+function ReceiptModels({ row }: { row: ClientDecision }) {
+  const attempts = projectTrace(row).attempts;
+  const chosen = attempts?.filter(item => item.chosen);
+  const sent = chosen?.length === 1 && chosen[0].id === row.provider && row.provider ? chosen[0] : undefined;
+  if (!sent) return <p>请求模型 <bdi>{row.model || "未记录"}</bdi> · {attempts?.length === 0 ? "没有记录上游尝试" : "无法确认来源回报的模型"}</p>;
+  const confirmed = sent.model_evidence === "reported" && sent.model && sent.model === row.served_model;
+  const mismatch = confirmed && sent.requested_model && sent.requested_model !== sent.model;
+  return <section className="receipt-models" aria-label="模型核对">
+    <strong>{sent.model_evidence === "conflict" ? "同一回复出现多个模型 ID，无法确认" :
+      sent.model_evidence === "requested" ? "来源未回报模型" :
+      mismatch ? "来源回报的 ID 与发送值不同" :
+      confirmed && sent.requested_model ? "来源回报与网关发送一致" : "回执缺少模型核对依据"}</strong>
+    <p>请求模型 <bdi>{row.model || "未记录"}</bdi> · 网关发送 <bdi>{sent.requested_model || "未记录"}</bdi>
+      {confirmed && <> · 来源回报 <bdi>{sent.model}</bdi></>}</p>
+    {mismatch && <p>版本快照或别名映射可能改变 ID，请核对来源目录和费用。</p>}
+  </section>;
 }
 
 export function ReceiptDetail({ client, requestId, focusVersion = 0, disabled = false, onSources, onAppCosts, onObserve, budgetRevision, onBudgetSaved }: {
@@ -75,7 +93,8 @@ export function ReceiptDetail({ client, requestId, focusVersion = 0, disabled = 
     {error ? <p role="alert">回执暂不可读取，请稍后重试。</p> : !detail ? <p role="status">正在读取回执…</p> : !row ?
       <p role="status">这份连接下没有找到该请求。请核对请求 ID，已清除的历史无法再关联。</p> :
       <>
-        <p>{fmtTime(row.ts)} · {outcomeLabel(row.outcome)} · 网关记录的来源 {row.provider || "未记录"} · 请求模型 {row.model || "未记录"} · 服务模型 {row.served_model || "未记录"}</p>
+        <p>{fmtTime(row.ts)} · {outcomeLabel(row.outcome)} · 网关记录的来源 {row.provider || "未记录"}</p>
+        <ReceiptModels row={row}/>
         <ReceiptDiagnosis row={row}/>
         <ReceiptSupportDiagnostic decision={row}/>
         <ReceiptSourceLimits key={requestId} decision={row}/>

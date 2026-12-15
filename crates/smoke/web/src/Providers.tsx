@@ -1,3 +1,4 @@
+import { rankModels } from "./modelIdentity";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { clientStatus, type ClientAccess } from "./client-access";
 import {
@@ -615,11 +616,13 @@ function ProviderEditor({ provider, onClose, onSaved }: {
   useEffect(() => () => catalogRequest.current?.abort(), []);
   const address = base.trim();
   const models = text.split(/[\n,]/).map(model => model.trim()).filter(Boolean);
-  const matchingModels = (catalog ?? []).filter(model => model.toLocaleLowerCase().includes(search.toLocaleLowerCase()));
+  const [limit, setLimit] = useState(100);
+  const matchingModels = rankModels(catalog ?? [], search, id => provider.model_facts?.[id]?.name).map(hit => hit.id);
 
   const clearCatalog = () => {
     catalogRequest.current?.abort();
     catalogRequest.current = null;
+    setLimit(100);
     setReading(false);
     setCatalog(null);
     setCatalogError("");
@@ -703,17 +706,18 @@ function ProviderEditor({ provider, onClose, onSaved }: {
             {catalog && (catalog.length === 0 ? <p role="status">来源模型目录为空。</p> : (
               <>
                 <label className="field">搜索来源模型
-                  <input aria-label="搜索来源模型" value={search} disabled={saving} onChange={e => setSearch(e.target.value)} />
+                  <input aria-label="搜索来源模型" value={search} disabled={saving} onChange={e => {setLimit(100); setSearch(e.target.value);}} />
                 </label>
-                <p className="muted">匹配 {matchingModels.length} 个，最多显示前 100 个；已选择 {selected.length} 个。</p>
+                <p className="muted">匹配 {matchingModels.length} 个 · 已选择 {selected.length} 个。</p>
                 <ul className="catalog-list" aria-label="来源模型目录">
-                  {matchingModels.slice(0, 100).map(model => (
+                  {matchingModels.slice(0, limit).map(model => (
                     <li key={model}>
                       <label><input type="checkbox" aria-label={`选择模型 ${model}`} checked={selected.includes(model)} disabled={saving}
                         onChange={() => setSelected(current => current.includes(model) ? current.filter(id => id !== model) : [...current, model])} /> {model}</label>
                     </li>
                   ))}
                 </ul>
+                {matchingModels.length > limit && <button type="button" className="ghost" onClick={() => setLimit(limit + 100)}>显示更多来源模型</button>}
                 <button type="button" className="ghost" disabled={saving || selected.length === 0} onClick={() => {
                   setText([...new Set([...models, ...selected])].join("\n"));
                   setSelected([]);

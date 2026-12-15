@@ -1,7 +1,9 @@
+import { rankModels } from "./modelIdentity";
+import { CopyBtn } from "./CopyButton";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import "./ClientConnectionCheck.css";
 
-type Result = { area?: string; address: string; key: string; model?: string };
+type Result = { area?: string; address: string; key: string; model?: string; candidates?: string[] };
 
 export function ConnectionCheckForm({ endpoint, clientId }: { endpoint: string; clientId: string }) {
   const keyInput = useRef<HTMLInputElement>(null);
@@ -52,11 +54,13 @@ export function ConnectionCheckForm({ endpoint, clientId }: { endpoint: string; 
       } else {
         if (!response.ok) throw new Error();
         const info = await response.json();
-        if (typeof info?.client_id !== "string" || !Array.isArray(info.models)) throw new Error();
+        if (typeof info?.client_id !== "string" || !Array.isArray(info.models) || !info.models.every((id: unknown) => typeof id === "string")) throw new Error();
         checked = info.client_id === clientId
           ? { area: enteredAddress !== expected || !info.models.includes(model) ? "客户端设置" : "本机核对通过", address, key: "属于这个连接。", model: info.models.includes(model)
             ? "模型可用，已列在此连接的模型范围内。"
-            : "此连接没有列出该模型。请核对模型 ID 或修改模型范围。" }
+            : "此连接没有列出该模型。请核对模型 ID 或修改模型范围。",
+            candidates: !model.trim() || info.models.includes(model) ? [] :
+              rankModels(info.models, model).slice(0, 3).map(hit => hit.id) }
           : { area: "客户端设置", address, key: "属于本机的另一个连接。请确认原应用选中的服务商和所用 Key。" };
       }
       if (pending.current === request) setResult(checked);
@@ -85,6 +89,10 @@ export function ConnectionCheckForm({ endpoint, clientId }: { endpoint: string; 
       <p><strong>API 地址</strong>　{result.address}</p>
       <p><strong>应用 Key</strong>　{result.key}</p>
       <p><strong>模型 ID</strong>　{result.model ?? "待确认此连接的应用 Key 后核对。"}</p>
+      {!!result.candidates?.length && <div className="model-suggestions">
+        <strong>{result.candidates.length > 1 ? "此连接有多个相近结果，请核对后选择" : "请核对此连接中的相近 ID"}</strong>
+        {result.candidates.map(id => <p key={id}><bdi>{id}</bdi> <CopyBtn text={id} label="复制 ID" id={"复制候选 " + id}/></p>)}
+      </div>}
     </section>}
   </form>;
 }

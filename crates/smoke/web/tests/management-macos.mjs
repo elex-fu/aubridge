@@ -13,6 +13,7 @@ import { verifyAppLimitActions } from "./app-limit-actions.mjs";
 import { verifyProtectionProfiles } from "./protection-profiles.mjs";
 import { verifyClientControl } from "./client-control.mjs";
 import { verifyPersonalWorkspace } from "./personal-workspace.mjs";
+import { verifyModelIdentity } from "./model-identity.mjs";
 import { verifyConnectionCheck } from "./connection-check.mjs";
 import { verifyAppUsageHistory } from "./app-usage-history.mjs";
 import { verifyConnectionExpiry } from "./connection-expiry.mjs";
@@ -93,23 +94,33 @@ async function shot(page,name){
 async function backup(page,action){await btn(page,"设置").click();await page.locator("#settings-category-backup").click();await btn(page,action).click();}
 try {
   browser=await chromium.launch({channel:"chrome",headless:true});
-  const controlOnly = process.argv.includes("--control-only");
-  if (!process.argv.includes("--workspace-only") && !process.argv.includes("--profiles-only")) {
-    stage="proactive usage, atomic profiles, guided diagnostics and Magpie configuration";
-    await runIsolated(verifyClientControl);
-    if (controlOnly) {
-      stage="diagnose source attempts, cooldown, recovery and local limits";
-      await runIsolated(verifyReceiptSourceDiagnostics);
+  if (process.argv.includes("--models-only")) {
+    stage="directory search, grouping and model evidence";
+    await runIsolated(verifyModelIdentity);
+  } else await runManagementSuites();
+  async function runManagementSuites() {
+    const controlOnly = process.argv.includes("--control-only");
+    if (!process.argv.includes("--workspace-only") && !process.argv.includes("--profiles-only")) {
+      stage="proactive usage, atomic profiles, guided diagnostics and Magpie configuration";
+      await runIsolated(verifyClientControl);
+      if (controlOnly) {
+        stage="diagnose source attempts, cooldown, recovery and local limits";
+        await runIsolated(verifyReceiptSourceDiagnostics);
+      }
     }
-  }
-  if (!controlOnly && !process.argv.includes("--workspace-only")) {
-    stage="compact issuance, named profiles and atomic protection";
-    await runIsolated(verifyProtectionProfiles);
-  }
-  if (!controlOnly && !process.argv.includes("--profiles-only")) {
-    stage="guided setup, atomic protection, first receipt and compact app management";
-    await runIsolated(verifyPersonalWorkspace);
-    if (!process.argv.includes("--workspace-only")) await verifyManagement();
+    if (!controlOnly && !process.argv.includes("--workspace-only")) {
+      stage="compact issuance, named profiles and atomic protection";
+      await runIsolated(verifyProtectionProfiles);
+    }
+    if (!controlOnly && !process.argv.includes("--profiles-only")) {
+      stage="guided setup, atomic protection, first receipt and compact app management";
+      await runIsolated(verifyPersonalWorkspace);
+      if (!process.argv.includes("--workspace-only")) {
+        stage="directory search, grouping and model evidence";
+        await runIsolated(verifyModelIdentity);
+        await verifyManagement();
+      }
+    }
   }
 } catch(error){
   record("failed_stage",stage);console.error("Failed during "+stage+" · "+String(error?.message).split("\n").slice(0,4).join(" ").replace(/abk1_[\da-f]+/gi,"[redacted]"));process.exitCode=1;

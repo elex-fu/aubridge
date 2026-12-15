@@ -19,6 +19,8 @@ partial=(root/"test-no-usage").exists()
 zero_usage=(root/"test-zero-usage").exists()
 def event(t,**v): print(json.dumps(dict(type="stream_event",event=dict(type=t,**v))),flush=True)
 msg=dict(id="msg_offline",model="sonnet",role="assistant",type="message",content=[])
+if (root/"test-no-model").exists(): msg.pop("model")
+if (root/"test-snapshot").exists(): msg["model"]="sonnet-20250929"
 if not partial: msg["usage"]=dict(input_tokens=0 if zero_usage else 11,cache_read_input_tokens=0 if zero_usage else 2,output_tokens=0)
 event("message_start",message=msg)
 event("content_block_start",index=0,content_block=dict(type="text",text=""))

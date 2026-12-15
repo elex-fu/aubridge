@@ -1,3 +1,4 @@
+import { rankModels } from "./modelIdentity";
 import { useState } from "react";
 import { postJson } from "./api";
 
@@ -6,8 +7,8 @@ export function ModelScopeFields({options, selected, onChange, disabled = false}
 }) {
   const [query, setQuery] = useState("");
   const allOptions = [...new Set([...options, ...(selected ?? [])])];
-  const searchable = allOptions.length > 12;
-  const shown = searchable ? allOptions.filter(model=>model.toLowerCase().includes(query.trim().toLowerCase())) : allOptions;
+  const searchable = allOptions.length > 5;
+  const shown = searchable ? rankModels(allOptions, query).map(hit => hit.id) : allOptions;
   return <fieldset disabled={disabled}><legend>此应用可用的模型</legend>
     <label className="check"><input type="radio" name="app-model-policy" checked={selected===null} onChange={()=>onChange(null)}/>允许网关的全部模型</label>
     <label className="check"><input type="radio" name="app-model-policy" checked={selected!==null} onChange={()=>onChange([])}/>只允许选定的具体模型</label>

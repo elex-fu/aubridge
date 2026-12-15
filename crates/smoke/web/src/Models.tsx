@@ -1,3 +1,5 @@
+import { ModelFinder } from "./ModelFinder";
+import { rankModels } from "./modelIdentity";
 import { useEffect, useRef, useState } from "react";
 import {
   ModelGroup,
@@ -66,6 +68,7 @@ function GroupForm({
   const [name, setName] = useState(initial?.name ?? "");
   const [members, setMembers] = useState<string[]>(initial?.members ?? []);
   const [rule, setRule] = useState(initial?.rule ?? "free_first");
+  const [search, setSearch] = useState("");
   const options = [...new Set([...literalModels, ...(initial?.members ?? [])])];
   const memberOccurrences = new Map<string, number>();
   const freeOnly = rule === "free_only";
@@ -116,8 +119,9 @@ function GroupForm({
       </div>
       <p className="muted">{RULE_HELP[rule] ?? "规则说明未知。"}</p>
       <p className="section-label">选择成员 <span className="muted">· 新选成员添加到末尾</span></p>
+      {options.length > 5 && <input type="search" aria-label="查找分组成员" placeholder="按模型 ID 查找" value={search} onChange={e => setSearch(e.target.value)} />}
       <div className="member-options">
-        {options.map(m => (
+        {rankModels(options, options.length > 5 ? search : "").map(({id: m}) => (
           <label key={m} className="check">
             <input
               type="checkbox"
@@ -278,8 +282,10 @@ function RoutePreview({ name, onClose }: { name: string; onClose: () => void }) 
 // = 字面模型名,对外无感)+ 跨模型合并(自定义对外名)。自动
 // (aubridge)内置行不可删。字面模型默认免费优先(网关天然行为),
 // 想换规则 = 建同名分组。
-export function Models({ setErr, onBusyChange }: { setErr: (s: string) => void; onBusyChange?: (busy: boolean) => void }) {
+export function Models({ setErr, onBusyChange, onSources }: { onSources: () => void; setErr: (s: string) => void; onBusyChange?: (busy: boolean) => void }) {
   const [groups, setGroups] = useState<ModelGroupsPage | null>(null);
+  const [advanced, setAdvanced] = useState(false);
+  const [ruleSearch, setRuleSearch] = useState("");
   const [provs, setProvs] = useState<ProvidersPage | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [form, setForm] = useState<ModelGroup | null>(null); // null = 新建草稿
@@ -439,6 +445,8 @@ export function Models({ setErr, onBusyChange }: { setErr: (s: string) => void; 
     }
   }
   const literalModels = [...byModel.keys()].sort();
+  const rules = new Map(list.map(group => [group.name, group]));
+  const visibleRules = advanced ? rankModels([...new Set([...rules.keys(),...literalModels])], ruleSearch).map(hit => hit.id) : [];
   const membersLabel = (group: ModelGroup) => {
     const freeOnly = group.rule === "free_only";
     const labels = group.members.map(member => {
@@ -471,7 +479,17 @@ export function Models({ setErr, onBusyChange }: { setErr: (s: string) => void; 
     <div className="models-page management-page">
       <div className="task-workspace-pane" hidden={showForm || detail!==null}>
       <div className="page-heading">
-        <div><h2 className="page-title">模型</h2><p className="page-description">组合模型，选择固定的调度规则</p></div>
+        <div><h2 className="page-title">模型</h2><p className="page-description">{advanced ? "设置模型分组、优先顺序与备用来源" : "复制完整 ID 到应用，或先查看可用来源"}</p></div>
+        <div className="model-segments" role="group" aria-label="模型视图">
+          <button aria-pressed={!advanced} onClick={() => setAdvanced(false)}>查找模型</button>
+          <button aria-pressed={advanced} onClick={() => setAdvanced(true)}>分组与规则</button>
+        </div>
+      </div>
+      {!advanced ? <ModelFinder providers={rows} groups={list} onSources={onSources}
+        preview={(name, tools) => <RoutePreviewResult key={JSON.stringify([name,tools])} name={name} tools={tools} clientAccess="registered" compact/>}/>
+        : <>
+      <div className="model-search-bar">
+        <input type="search" aria-label="搜索模型和分组" placeholder="搜索分组名或模型 ID" value={ruleSearch} onChange={e => setRuleSearch(e.target.value)}/>
         <button className="button-primary" disabled={saving} onClick={() => { taskTrigger.current=document.activeElement instanceof HTMLElement?document.activeElement:null;setShowForm(true);setFormVisited(true); setForm(null); }}>
           新建分组
         </button>
@@ -492,8 +510,8 @@ export function Models({ setErr, onBusyChange }: { setErr: (s: string) => void; 
           </tr>
         </thead>
         <tbody>
-          {literalModels.map(m => {
-            const g = list.find(x => x.name === m);
+          {visibleRules.filter(m => byModel.has(m)).map(m => {
+            const g = rules.get(m);
             const srcs = byModel.get(m) ?? [];
             return (
               <tr key={m}>
@@ -535,8 +553,7 @@ export function Models({ setErr, onBusyChange }: { setErr: (s: string) => void; 
               </tr>
             );
           })}
-          {list
-            .filter(g => !literalModels.includes(g.name))
+          {visibleRules.filter(name => !byModel.has(name)).map(name => rules.get(name)!)
             .map(g => (
               <tr key={g.name}>
                 <td>
@@ -575,7 +592,8 @@ export function Models({ setErr, onBusyChange }: { setErr: (s: string) => void; 
             ))}
         </tbody>
       </table>
-      </div>
+      {!visibleRules.length && <p className="finder-empty">没有匹配的模型或分组。</p>}
+      </div></>}
       </div>
       {formVisited && <div className="task-workspace-pane" hidden={!showForm}><TaskView title={form ? `编辑模型分组 · ${form.name}` : "新建模型分组"} busy={saving} onBack={()=>{setShowForm(false);returnFocus();}}>
         <GroupForm
@@ -589,7 +607,7 @@ export function Models({ setErr, onBusyChange }: { setErr: (s: string) => void; 
           blocked={blocked}
           statusFor={name => writes.get(statusKey(name))}
           onRead={name => retryRead(statusKey(name))}
-          onDone={async () => { finishDraft(); }}
+          onDone={async () => { setRuleSearch(""); finishDraft(); }}
           onCancel={finishDraft}
           setErr={setErr}
         />
