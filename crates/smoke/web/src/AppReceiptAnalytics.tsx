@@ -80,6 +80,6 @@ export function AppReceiptAnalytics({ report, rangePending }: { report: Analytic
       <p className="muted">CSV 按当前日期、查找结果和排序导出。可粘贴 CSV 的对账编号查找本机应用。文件省略应用名称和原连接编号，未知用量留空，已报告的零保留为 0。</p>
       {rangePending && <p role="status">日期已修改，请先点「查看这个范围」再导出。</p>}
       {saveNote && <p role="status">{saveNote}</p>}</div>}
-    <p className="muted">输入和输出分别累计有报告的数值。未报告的用途、用量和价格均保留未知。实际计费以厂商记录为准。</p>
+    <p className="muted">输入和输出分别累计已报告的数值，缺失的用量保留为未知。</p>
   </div>;
 }

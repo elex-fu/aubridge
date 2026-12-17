@@ -27,8 +27,8 @@ coding agent 使用:
 推理请求体上限为 32 MiB，支持 identity、gzip 和 zstd；解压后同样受限。
 读取与解码最多 60 秒，入口容量占用时返回 503 和重试提示。完整响应或取消后归还占用。
 
-用量保留缓存读取/创建的报告状态，界面展示计价覆盖率、缓存命中率与 API 等值估算。
-未知价格保持空金额，订阅费未扣除。代理页可按本机请求 ID 查找并复制脱敏诊断。
+首页可切换今日和本月，查看请求次数、Token 数和成功率。Token 按上游报告的输入与输出合计，
+缓存读写另列。成功率按成功次数除以非取消请求次数计算。代理页可按本机请求 ID 查找并复制脱敏诊断。
 
 ## macOS 下载安装
 
@@ -52,6 +52,14 @@ cargo run -p smoke
 ```
 
 桌面壳启动同进程的回环网关。只接入本机聊天软件时，无需先安装命令行工具。
+
+**代理已安装的 Agent**　打开「应用」会自动检测 Claude Code、Codex CLI、OpenCode 和 Gemini CLI。
+检测不会启动工具或发出模型请求。连接模型源并选择使用范围后，选中工具，核对改动并点「确认代理」。
+Aubridge 会为该工具写入专属凭据。Codex 使用独立配置，Claude Code 可在新会话选择自动路由。
+请按首页给出的命令启动这两款工具。其他工具请重新打开，
+发一条消息后查看「调用回执」。需要还原时，可在「命令行工具」中断开。要使凭据失效，请另行停用。
+
+**手动接入聊天软件**
 
 1. 在「应用」点「选择账号或厂商 Key」，按厂商名搜索。内置来源已填好地址、协议和模型。将厂商 Key 保存到系统钥匙串，或使用本机已有的订阅登录。OpenRouter 和智谱首次填 Key 时可选择「验证并保存」。自定义来源可直接粘贴完整的 Chat Completions、Messages 或 Responses 地址，核对识别出的基础地址和协议后保存。
 2. 返回「应用」，点「连接其他应用」，保存全局费用范围。「发消息前检查」会显示当前能尝试的模型，或提示缺少凭据、免费定价依据、订阅授权等原因。OpenRouter 可在来源页刷新免费模型目录。智谱国内标准接口可在同页核对 [官方价目](https://docs.bigmodel.cn/cn/guide/start/pricing)，当前只对 GLM-4.7-Flash 的基础文本对话采信该价格。预览不会消耗模型额度。
@@ -161,6 +169,7 @@ npm --prefix crates/smoke/web run test:management:macos
 
 只验证用量管家、批量保护、Magpie 文件写入与撤销和诊断，可运行 `npm --prefix crates/smoke/web run test:management:macos -- --control-only`。此命令使用临时配置与本机模型夹具，不需要启动 Magpie。
 
+验证首页 Agent 检测、确认接入、配置还原和用量显示，可运行 `npm --prefix crates/smoke/web run test:management:macos -- --agents-only`。
 只验证极简签发、方案复用和导入，可运行 `npm --prefix crates/smoke/web run test:management:macos -- --profiles-only`。
 
 另外可对已安装或只读挂载的 Cherry Studio 运行独立桌面验收。脚本从全新配置完成添加服务商、验证模型、选默认助手、聊天、超限和单独停用。它使用隔离的本机上游，不接触日常聊天记录或厂商 Key。测试过的 macOS ARM64 客户端版本为 2.2.7。

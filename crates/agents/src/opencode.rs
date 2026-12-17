@@ -114,6 +114,10 @@ impl OpenCode {
     }
 
     pub fn apply(&self) -> io::Result<()> {
+        self.apply_provider(None)
+    }
+
+    fn apply_provider(&self, new_key: Option<&str>) -> io::Result<()> {
         let path = std::path::absolute(&self.config)?;
         let document = Document::read(&path)?;
         let old = document.block();
@@ -135,6 +139,12 @@ impl OpenCode {
         }
         let current = document.block_value()?;
         let mut managed = self.provider();
+        if let Some(key) = new_key {
+            if saved.is_some() || old.is_some() {
+                return Err(io::Error::other("已有同名 Provider，请先核对配置"));
+            }
+            managed["options"]["apiKey"] = json!(key);
+        }
         if let Some(key) = current
             .as_ref()
             .and_then(|block| block["options"]["apiKey"].as_str())
@@ -149,7 +159,7 @@ impl OpenCode {
             return Ok(());
         }
         let next = document.set(&managed)?;
-        let next = Document::parse(Some(next))?;
+        let mut next = Document::parse(Some(next))?;
         let mut saved = saved.unwrap_or_else(|| Wiring {
             path,
             original: old.map(str::to_owned),
@@ -159,6 +169,19 @@ impl OpenCode {
             had_file: document.text.is_some(),
             model: None,
         });
+        if new_key.is_some() {
+            // The provider alone would leave new sessions on the user's old model.
+            if let Some(raw) = document.model() {
+                serde_json::from_str::<String>(raw).map_err(|_| invalid_config())?;
+            }
+            next = Document::parse(Some(next.set_model("aubridge/aubridge")?))?;
+            saved.model = Some(ModelWiring {
+                original: document.model().map(str::to_owned),
+                managed: next.model().ok_or_else(invalid_config)?.to_owned(),
+                previous: None,
+                pending: false,
+            });
+        }
         self.write_managed(&document, &next, &mut saved)
     }
 
@@ -529,6 +552,10 @@ impl AgentWiring for OpenCode {
     }
     fn apply(&self) -> io::Result<()> {
         OpenCode::apply(self)
+    }
+    fn apply_registered(&self, key: &str) -> io::Result<()> {
+        crate::require_new_grant(self, key)?;
+        self.apply_provider(Some(key))
     }
     fn disconnect(&self) -> io::Result<()> {
         OpenCode::disconnect(self)

@@ -1,6 +1,8 @@
 import { AppReceiptAnalytics } from "./AppReceiptAnalytics";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { fetchJson } from "./api";
+import { CopyBtn } from "./CopyButton";
+import { SymbolIcon } from "./Symbol";
 import { TaskView } from "./TaskView";
 import { saveReportCsv } from "./report-csv";
 import {
@@ -12,10 +14,6 @@ function finite(value: unknown): value is number { return typeof value === "numb
 function count(value: unknown): string { return finite(value) && value >= 0 ? value.toLocaleString() : "未知"; }
 function percent(value: unknown): string { return finite(value) && value >= 0 && value <= 1 ? `${(value * 100).toFixed(1)}%` : "未知"; }
 function duration(value: unknown): string { return finite(value) && value >= 0 ? value < 1000 ? `${value.toFixed(0)} ms` : `${(value / 1000).toFixed(2)} 秒` : "未报告"; }
-export function formatAnalyticsMoney(value: unknown): string {
-  if (!finite(value) || value < 0) return "未知";
-  return value > 0 && value < 0.01 ? "<$0.01" : `$${value.toFixed(2)}`;
-}
 function rangeLabel(range: AnalyticsRange): string { return `${range.start} 至 ${range.end}（结束日不含）`; }
 function metricsPresent(value: AnalyticsMetrics): boolean {
   return Boolean(value?.requests?.duration && value?.usage?.input && value.usage.output && value.usage.cache &&
@@ -96,60 +94,83 @@ function DailyResults({ days, onOpenRequests }: { days: AnalyticsDay[]; onOpenRe
 function ResultLegend() {
   return <div className="analytics-legend"><span><i className="analytics-dot success" />成功</span><span><i className="analytics-dot failed" />失败</span><span><i className="analytics-dot cancelled" />取消</span></div>;
 }
-function Coverage({ metrics }: { metrics: AnalyticsMetrics }) {
-  const u = metrics.usage, price = u.prices.directory;
-  const known = [u.records, price.priced, price.valued].every(value => finite(value) && value >= 0) && price.valued <= price.priced && price.priced <= u.records;
-  return <>
-    <dl className="analytics-coverage-counts"><div><dt>已报告用量记录</dt><dd>{count(u.records)}</dd></div><div><dt>有记录目录价</dt><dd>{count(price.priced)}/{count(u.records)}</dd></div><div><dt>能够估值</dt><dd>{count(price.valued)}/{count(u.records)}</dd></div></dl>
-    {known && u.records > 0 ? <>
-      <div className="analytics-coverage-bar" role="img" aria-label={`${u.records} 条用量中 ${price.valued} 可估值，${price.priced - price.valued} 有价但不可估，${u.records - price.priced} 缺目录价格`}>
-        <span className="analytics-segment success" style={{ width: `${price.valued / u.records * 100}%` }} />
-        <span className="analytics-segment partial" style={{ width: `${(price.priced - price.valued) / u.records * 100}%` }} />
-        <span className="analytics-segment cancelled" style={{ width: `${(u.records - price.priced) / u.records * 100}%` }} />
-      </div>
-      <div className="analytics-legend"><span><i className="analytics-dot success" />可估值 {count(price.valued)}</span><span><i className="analytics-dot partial" />有价但不可估 {count(price.priced - price.valued)}</span><span><i className="analytics-dot cancelled" />缺目录价 {count(u.records - price.priced)}</span></div>
-    </> : <p className="muted">{known && u.records === 0 ? "此范围没有已报告用量。" : "价格覆盖尚未确认。"}</p>}
-    <p className="muted">目录 API 等值已知小计 {formatAnalyticsMoney(price.usd)}；只覆盖可估值记录，未知不填零。</p>
-  </>;
-}
 function ReportCharts({ report, onOpenRequests }: { report: AnalyticsReport; onOpenRequests?: (range: AnalyticsRange) => void }) {
   return <div className="analytics-chart-grid">
     <section className="panel analytics-chart"><div className="section-head"><h3>按日请求结果</h3><span className="muted">请求数（次）</span></div>
       <DailyResults days={report.days} onOpenRequests={onOpenRequests} /><ResultLegend />
       <p className="analytics-footnote">按本机日期统计当前保留的请求记录；历史缺失不会补记。</p>
     </section>
-    <section className="panel analytics-chart"><div className="section-head"><h3>目录价覆盖了多少用量？</h3></div><Coverage metrics={report.summary} />
-      <p className="analytics-footnote">每次调用上报的用量分别记录，包含重试；一次请求也可能没有用量报告。此分母与请求记录数不同。</p>
-    </section>
   </div>;
 }
 
-/** Home-only overview: one local GET per mount, no polling or quota sampling. */
-export function AnalyticsOverview({ onOpenAnalytics }: { onOpenAnalytics: (range: AnalyticsRange) => void }) {
-  const range = useMemo(() => presetRange("7"), []);
-  const observed = useAnalytics(range, false);
-  return <section className="analytics-overview" aria-label="本地范围统计概览">
-    <div className="section-head"><div><h3>最近 7 个本地自然日</h3><p className="muted">{rangeLabel(range)} · 与顶部三项原统计范围分别呈现</p></div>
-      <button className="ghost" onClick={() => onOpenAnalytics(observed.report?.window || range)}>查看该范围报告</button></div>
-    <ReadingState {...observed} />
-    {observed.report?.pending_settlement && <p role="status">有新回执正在写入，下方仅含已保存的记录。</p>}
-    {observed.report && <><p className="muted">{observed.report.window.in_progress ? "包含未结束的今日，结果仍在变化。" : "所选日期已结束。"}仅统计已保存的本地记录，不证明从安装起完整。</p><ReportCharts report={observed.report} /></>}
+function usageNumbers(metrics: AnalyticsMetrics) {
+  const { requests: r, usage: u } = metrics;
+  const reported = u.reported_input ?? u.input;
+  const input = reported.tokens, output = u.output.tokens;
+  const partial = reported.missing > 0 || u.output.missing > 0 || u.partial > 0 || !finite(input) || !finite(output);
+  const tokens = !finite(input) && !finite(output)
+    ? r.total === 0 && u.records === 0 ? "0" : "未报告"
+    : count((input ?? 0) + (output ?? 0)) + (partial ? "（部分）" : "");
+  const rate = r.total === 0 ? "暂无请求" : r.total === r.cancelled ? "无有效样本" : percent(r.success_rate);
+  return { requests: count(r.total), tokens, rate };
+}
+
+// Only the local ledger is read. All three numbers and the copy text share one window.
+export function AnalyticsOverview() {
+  const [period, setPeriod] = useState<"today" | "month">("today");
+  const [revision, setRevision] = useState(0);
+  const range = presetRange(period);
+  const observed = useAnalytics(range, false, true, revision);
+  useEffect(() => {
+    const refresh = () => setRevision(n => n + 1);
+    const midnight = new Date();
+    midnight.setHours(24, 0, 0, 0);
+    const timer = window.setTimeout(refresh, Math.max(1, midnight.getTime() - Date.now()));
+    window.addEventListener("focus", refresh);
+    return () => { window.clearTimeout(timer); window.removeEventListener("focus", refresh); };
+  }, [range.end]);
+  const report = observed.report;
+  const numbers = report && usageNumbers(report.summary);
+  const periodName = period === "today" ? "今日" : "本月";
+  const copied = report && numbers && "aubridge · " + periodName + "用量（截至 " +
+    new Date(report.window.observed_at * 1000).toLocaleString() + "）\n请求次数 " + numbers.requests +
+    " · Token 数 " + numbers.tokens + " · 成功率 " + numbers.rate + "（不含取消）" +
+    (report.pending_settlement ? " · 部分请求待结算" : "");
+  return <section className="home-usage" aria-label="用量概览">
+    <div className="agent-strip">
+      <div className="usage-period" role="group" aria-label="用量时段">
+        <button aria-pressed={period === "today"} onClick={() => setPeriod("today")}>今日</button>
+        <button aria-pressed={period === "month"} onClick={() => setPeriod("month")}>本月</button>
+      </div>
+      <div className="actions">
+        {report?.pending_settlement && <small role="status">部分请求待结算</small>}
+        <CopyBtn key={copied} text={copied} label="复制用量" />
+        <button className="ghost" aria-label="刷新用量" disabled={observed.loading} onClick={observed.retry}><SymbolIcon name="refresh" size={14}/></button>
+      </div>
+    </div>
+    {observed.error ? <ReadingState {...observed}/> : <dl className="usage-key-metrics" aria-busy={observed.loading}>
+      <div><dt>请求次数</dt><dd><strong>{numbers?.requests ?? "—"}</strong></dd></div>
+      <div><dt title="已报告输入与输出">Token 数<span> · 已报告输入与输出</span></dt><dd><strong>{numbers?.tokens ?? "—"}</strong></dd></div>
+      <div><dt title="不含取消">成功率<span> · 不含取消</span></dt><dd><strong>{numbers?.rate ?? "—"}</strong></dd></div>
+    </dl>}
   </section>;
 }
 
 function MetricSummary({ metrics }: { metrics: AnalyticsMetrics }) {
   const r = metrics.requests, u = metrics.usage;
+  const numbers = usageNumbers(metrics);
+  const input = u.reported_input ?? u.input;
   return <>
     <dl className="analytics-summary">
-      <div><dt>请求记录</dt><dd>{count(r.total)}</dd><small>成功 {count(r.ok)} · 失败 {count(r.failed)} · 取消 {count(r.cancelled)}</small></div>
-      <div><dt>成功率</dt><dd>{r.total === 0 ? "暂无请求" : finite(r.total) && finite(r.cancelled) && r.total === r.cancelled ? "取消不计成功率" : percent(r.success_rate)}</dd><small>成功 / 非取消请求；入口拒绝仍计入结果</small></div>
-      <div><dt>用量报告</dt><dd>{count(u.records)} 条</dd><small>每次调用上报的用量分别记录，包含重试</small></div>
+      <div><dt>请求次数</dt><dd>{numbers.requests}</dd><small>成功 {count(r.ok)} · 失败 {count(r.failed)} · 取消 {count(r.cancelled)}</small></div>
+      <div><dt>Token 数</dt><dd>{numbers.tokens}</dd><small>输入与输出合计，含重试上报的用量</small></div>
+      <div><dt>成功率</dt><dd>{numbers.rate}</dd><small>成功 / 非取消请求，含入口拒绝</small></div>
     </dl>
     <div className="analytics-quality-grid">
       <section className="panel"><h3>已知用量与缺失</h3><dl className="task-facts">
-        <div><dt>输入 token（含规范化缓存输入）</dt><dd>{count(u.input.tokens)} · 已知 {count(u.input.known)}/{count(u.records)}，缺 {count(u.input.missing)}</dd></div>
+        <div><dt>已报告输入 token</dt><dd>{count(input.tokens)} · 已知 {count(input.known)}/{count(u.records)}，缺 {count(input.missing)}</dd></div>
         <div><dt>输出 token</dt><dd>{count(u.output.tokens)} · 已知 {count(u.output.known)}/{count(u.records)}，缺 {count(u.output.missing)}</dd></div>
-        <div><dt>报告质量</dt><dd>输入与输出已报告 {count(u.reported)} · 部分 {count(u.partial)} · 估算 {count(u.estimated)}；缓存和价格覆盖另计</dd></div>
+        <div><dt>报告质量</dt><dd>输入与输出已报告 {count(u.reported)} · 部分 {count(u.partial)} · 估算 {count(u.estimated)}，缓存另计</dd></div>
         <div><dt>缓存命中（有效输入范围）</dt><dd>{percent(u.cache.hit_rate)} · 已知命中读取 {count(u.cache.hit_read_tokens)} / 有效输入 {count(u.cache.hit_input_tokens)}；口径未知 {count(u.cache.unknown_records)} 条</dd></div>
         <div><dt>已报告缓存读取 / 创建</dt><dd>{count(u.cache.read_tokens)} / {count(u.cache.write_tokens)} token</dd></div>
       </dl><p className="analytics-footnote">全缺时显示未知；缓存命中率不使用所有读取 token 作分子，不从请求成功推断用量完整。</p></section>
@@ -161,23 +182,11 @@ function MetricSummary({ metrics }: { metrics: AnalyticsMetrics }) {
     </div>
   </>;
 }
-function PriceTable({ metrics }: { metrics: AnalyticsMetrics }) {
-  const prices = metrics.usage.prices;
-  const bases = [["directory", "提供方目录价"], ["declared", "本机声明价格"], ["legacy", "历史固定估算"], ["benchmark", "用户对标价格"]] as const;
-  return <section className="panel analytics-prices"><h3>金额依据与各自覆盖</h3>
-    <table><thead><tr><th scope="col">估值依据</th><th scope="col">已知 API 等值小计（USD）</th><th scope="col">有价 / 用量记录</th><th scope="col">可估值 / 用量记录</th><th scope="col">部分估值 / 缓存回退</th></tr></thead>
-      <tbody>{bases.map(([id, label]) => <tr key={id}><th scope="row">{label}</th><td>{formatAnalyticsMoney(prices[id].usd)}</td>
-        <td>{count(prices[id].priced)} / {count(metrics.usage.records)}</td><td>{count(prices[id].valued)} / {count(metrics.usage.records)}</td>
-        <td>{count(prices[id].partial_valued)} / {count(prices[id].fallback_valued)}</td></tr>)}</tbody></table>
-    <p className="analytics-footnote">依据分别呈现，不补当前价格、不把未知当免费，也不相加或相减为现金实付、订阅分摊或净节省。目录覆盖与用户对标覆盖可以不同。</p>
-  </section>;
-}
 const changeReasons: Record<string, string> = {
   open_period: "当前范围包含未结束的自然日，暂不比较。",
   retention_unknown: "无法证明两个区间的数据均完整保留，暂不比较。",
   pending_settlement: "仍有待落盘结果，暂不比较。",
   no_baseline: "前期没有非零基线，不能计算增长率。",
-  incomplete_pricing: "两期目录价格、用量或缓存估值覆盖不足，不比较金额。",
 };
 function changeText(change: AnalyticsChange, open: boolean): string {
   if (open) return changeReasons.open_period;
@@ -188,8 +197,7 @@ function Comparison({ report }: { report: AnalyticsReport }) {
   if (!report.comparison) return null;
   const comparison = report.comparison;
   return <section className="panel"><h3>与紧邻前期比较</h3><p className="muted">前期：{rangeLabel(comparison.window)} · 两期均按设备本地自然日</p>
-    <dl className="task-facts"><div><dt>请求记录数量变化</dt><dd>{changeText(comparison.requests_change, report.window.in_progress)}</dd></div>
-      <div><dt>目录 API 等值变化</dt><dd>{changeText(comparison.directory_usd_change, report.window.in_progress)}</dd></div></dl>
+    <dl className="task-facts"><div><dt>请求记录数量变化</dt><dd>{changeText(comparison.requests_change, report.window.in_progress)}</dd></div></dl>
     <p className="analytics-footnote">只显示服务端已经证明可比的变化；有历史行不等于保留完整。不可比仍可导出当前汇总。</p>
   </section>;
 }
@@ -215,7 +223,7 @@ export function analyticsCsv(report: AnalyticsReport): string {
     if (!validDate(day.date) || day.date < report.window.start || day.date >= report.window.end) throw new Error("导出日期尚未确认");
     const r = day.metrics.requests, u = day.metrics.usage, p = u.prices;
     return [day.date, ...[r.total, r.ok, r.failed, r.cancelled, r.success_rate, r.duration.known, r.duration.missing,
-      r.duration.p50_ms, r.duration.p95_ms, u.records, u.reported, u.partial, u.estimated, u.input.tokens, u.output.tokens,
+      r.duration.p50_ms, r.duration.p95_ms, u.records, u.reported, u.partial, u.estimated, (u.reported_input ?? u.input).tokens, u.output.tokens,
       p.directory.priced, p.directory.valued, p.directory.usd, p.declared.usd, p.legacy.usd, p.benchmark.priced, p.benchmark.valued, p.benchmark.usd].map(csvNumber)].join(",");
   });
   return [csvHeaders.join(","), ...lines].join("\r\n") + "\r\n";
@@ -294,7 +302,7 @@ export function Analytics({ onBack, backLabel = "返回请求记录", onOpenRequ
     });
   };
   if (group) return <TaskView title={`${dimensions.find(item => item.id === dimension)?.label} · ${groupLabel(group)}`} backLabel="返回使用统计" onBack={backToReport}>
-    <p className="muted">{rangeLabel(range)} · 两类分母独立，不代表真实项目或 CLI 任务数。</p><MetricSummary metrics={group} /><PriceTable metrics={group} />
+    <p className="muted">{rangeLabel(range)} · 两类分母独立，不代表真实项目或 CLI 任务数。</p><MetricSummary metrics={group} />
   </TaskView>;
   const content = <div ref={reportRoot} className="analytics-report">
     <div className="analytics-range-presets" aria-label="统计本地日期范围">{([
@@ -318,9 +326,9 @@ export function Analytics({ onBack, backLabel = "返回请求记录", onOpenRequ
     </div>
     {report && <>
       <p className="analytics-retention" role="status">{report.window.in_progress ? "含未结束的自然日，当前结果仍在变化。" : "所选自然日已结束。"}仅统计已保存的本地记录；清理过的历史和缺失报告不会补记。观测时间：{new Date(report.window.observed_at * 1000).toLocaleString()}。</p>
-      <MetricSummary metrics={report.summary} /><ReportCharts report={report} onOpenRequests={onOpenRequests} /><PriceTable metrics={report.summary} /><Comparison report={report} />
+      <MetricSummary metrics={report.summary} /><ReportCharts report={report} onOpenRequests={onOpenRequests} /><Comparison report={report} />
     </>}
-    <p className="analytics-footnote">日汇总 CSV 包含日期、计数、用量质量、覆盖和金额。未知留空，已知零为 0。success_rate 为 0–1 比例，金额单位 USD，结束日期不含。</p>
+    <p className="analytics-footnote">日汇总 CSV 保留详细字段。未知值留空，成功率为 0–1 比例，结束日期不含。</p>
     {downloadNote && <p role="status">{downloadNote}</p>}
   </div>;
   return onBack ? <TaskView title="使用统计" backLabel={backLabel} onBack={onBack}>{content}</TaskView> : <section aria-label="使用统计">{content}</section>;

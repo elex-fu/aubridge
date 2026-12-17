@@ -16,7 +16,7 @@ fn binary_identity(agent: &str) -> Result<String, String> {
         meta.modified()
     ))
 }
-pub(super) fn identity(state: &GatewayState, agent: &str) -> Result<String, String> {
+pub(crate) fn wiring_identity(state: &GatewayState, agent: &str) -> Result<String, String> {
     let paths = state.agents_paths().ok_or("wiring_unavailable")?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     binary_identity(agent)?.hash(&mut h);
@@ -42,6 +42,15 @@ pub(super) fn identity(state: &GatewayState, agent: &str) -> Result<String, Stri
         .map(|c| (c.id, c.revision, c.disabled_at))
         .hash(&mut h);
     state.registered_only().hash(&mut h);
+    // A home-screen scan needs the current authorization, but must not resolve
+    // external API credentials or sample subscription identities for each CLI.
+    serde_json::to_vec(&state.cost_policy()).ok().hash(&mut h);
+    Ok(format!("{:016x}", h.finish()))
+}
+
+pub(super) fn identity(state: &GatewayState, agent: &str) -> Result<String, String> {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    wiring_identity(state, agent)?.hash(&mut h);
     state.validation_routing_identity().hash(&mut h);
     serde_json::to_string(&crate::build_info::current())
         .unwrap_or_default()

@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import { BuildInfo, SettingsPage, fetchJson, postJson } from "./api";
 import { fmtTime } from "./format";
 import { Dialog } from "./Dialog";
-import { Pricing } from "./Pricing";
 import { WorkConfigBackup } from "./WorkConfigBackup";
 import { UpdatePanel } from "./UpdatePanel";
 import { TaskView } from "./TaskView";
@@ -11,7 +10,7 @@ import "./SettingsPresentation.css";
 
 const CATEGORIES = [
   ["connections", "登录与连接"], ["backup", "备份与恢复"],
-  ["pricing", "计价设置"], ["updates", "版本与更新"],
+  ["updates", "版本与更新"],
 ] as const;
 type SettingsCategory = typeof CATEGORIES[number][0];
 
@@ -46,7 +45,6 @@ export function Settings({ setErr, onOpenSources, onOpenAgents }: { setErr: (s: 
   const [updateTaskActive, setUpdateTaskActive] = useState(false);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [backupBusy, setBackupBusy] = useState(false);
-  const [pricingBusy, setPricingBusy] = useState(false);
   const [updateError, setUpdateError] = useState("");
   const [backupError, setBackupError] = useState("");
   const loadBuild = () => fetchJson<BuildInfo>("/admin/build").then(info => { setBuild(info); setBuildError(""); })
@@ -63,9 +61,9 @@ export function Settings({ setErr, onOpenSources, onOpenAgents }: { setErr: (s: 
   }, [setErr]);
 
   useEffect(() => {
-    if (updateBusy && !backupBusy && !pending && !confirmRestore && !pricingBusy) setCategory("updates");
-    else if (backupBusy && !updateBusy && !pending && !confirmRestore && !pricingBusy) setCategory("backup");
-  }, [updateBusy, backupBusy, pending, confirmRestore, pricingBusy]);
+    if (updateBusy && !backupBusy && !pending && !confirmRestore) setCategory("updates");
+    else if (backupBusy && !updateBusy && !pending && !confirmRestore) setCategory("backup");
+  }, [updateBusy, backupBusy, pending, confirmRestore]);
 
   useEffect(() => { if (updateBusy || backupBusy) setInfoTask(null); }, [updateBusy, backupBusy]);
 
@@ -115,7 +113,7 @@ export function Settings({ setErr, onOpenSources, onOpenAgents }: { setErr: (s: 
   };
 
   const restoreStash = async () => {
-    if (pending || backupBusy || updateBusy || pricingBusy || !codexSelected || !data.wired) return;
+    if (pending || backupBusy || updateBusy || !codexSelected || !data.wired) return;
     setPending(true);
     try {
       await postJson("/admin/settings/restore", {});
@@ -130,7 +128,7 @@ export function Settings({ setErr, onOpenSources, onOpenAgents }: { setErr: (s: 
   };
 
   const closeInfo = () => { setInfoTask(null); window.requestAnimationFrame(() => infoTrigger.current?.focus()); };
-  const categoryLocked = pending || confirmRestore || updateBusy || backupBusy || pricingBusy;
+  const categoryLocked = pending || confirmRestore || updateBusy || backupBusy;
   const openInfo = (task: "login" | "share" | "backup" | "build") => {
     if (categoryLocked || task === "backup" && backupTaskActive || task === "build" && updateTaskActive) return;
     infoTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -189,7 +187,7 @@ export function Settings({ setErr, onOpenSources, onOpenAgents }: { setErr: (s: 
             <button className={draftSource && draftSource !== data.chatgpt_login_source ? "button-primary" : "ghost"} disabled={!data.wired || pending || !draftSource || draftSource === data.chatgpt_login_source}
               onClick={() => void applySource()}>{savingSource ? "应用中…" : "应用"}</button>
           </div>
-          {draftSource === data.chatgpt_login_source && data.chatgpt_login_status === "ready" && <div className="settings-next-action"><span className="muted">下一步：核对模型源与费用范围，再验证工具。</span><button className="button-primary" disabled={categoryLocked} onClick={onOpenSources}>去模型源核对</button></div>}
+          {draftSource === data.chatgpt_login_source && data.chatgpt_login_status === "ready" && <div className="settings-next-action"><span className="muted">核对可用模型源后，就可以连接工具。</span><button className="button-primary" disabled={categoryLocked} onClick={onOpenSources}>去模型源核对</button></div>}
           {draftSource === data.chatgpt_login_source && data.chatgpt_login_status !== "ready" && <p className="muted">下一步：{data.chatgpt_login_status === "missing" ? "在当前 CLI 登录后，刷新登录状态。" : "刷新登录状态，或明确选择来源后应用。"}</p>}
           {sourceSaved && <p className="muted" role="status">来源已保存，后续请求跟随此 CLI 的当前登录，不会自动切换到其他来源。</p>}
           {openCodeSelected && <p className="muted">OpenCode 始终只读。自动更新仅保存在本应用内；同时在 OpenCode 使用同一登录时可能需要重新登录。</p>}
@@ -236,10 +234,6 @@ export function Settings({ setErr, onOpenSources, onOpenAgents }: { setErr: (s: 
         </div>
         {infoVisited.backup && <div className="task-workspace-pane" hidden={infoTask !== "backup"}><TaskView title="Codex 凭据备份信息" onBack={closeInfo} busy={categoryLocked}><p>{data.wired ? "设置存储已接线。" : "独立网关默认设置路径：~/.aubridge/config.json"}</p>{data.stash ? <><p>备份时间：{fmtTime(data.stash.mtime)}</p><p>SHA-256：<code>{data.stash.sha256}</code></p></> : <p>当前没有 Codex 凭据备份。</p>}</TaskView></div>}
       </div>
-      <div id="settings-content-pricing" className="settings-content" role="region" aria-labelledby="settings-category-pricing" hidden={category !== "pricing"}>
-        <div className="settings-category-summary"><h3>估值模式：目录价格与独立用户对标</h3><p className="muted">缺少价格时保持未定价；API 等值不代表实际付款或现金节省。费用许可在模型源单独确认。</p></div>
-        <Pricing setErr={setErr} onBusyChange={setPricingBusy} />
-      </div>
       <div id="settings-content-updates" className="settings-content" role="region" aria-labelledby="settings-category-updates" hidden={category !== "updates"}>
         <div className="task-workspace-pane" hidden={infoTask === "build"}>
       <section className="panel task-workspace-pane" aria-labelledby="build-info-title" hidden={updateTaskActive}>
@@ -262,7 +256,7 @@ export function Settings({ setErr, onOpenSources, onOpenAgents }: { setErr: (s: 
         <div className="modal-body"><p>将 Codex 登录凭据恢复为开启共享登录前的备份。当前 Codex 凭据文件会被备份内容替换，不更改 OpenCode 登录文件。</p></div>
         <div className="modal-actions">
           <button autoFocus disabled={pending} onClick={() => setConfirmRestore(false)}>取消</button>
-          <button className="button-danger" disabled={pending || backupBusy || updateBusy || pricingBusy} onClick={() => void restoreStash()}>{pending ? "还原中…" : "确认还原"}</button>
+          <button className="button-danger" disabled={pending || backupBusy || updateBusy} onClick={() => void restoreStash()}>{pending ? "还原中…" : "确认还原"}</button>
         </div>
       </Dialog>}
     </div>

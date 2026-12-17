@@ -4,7 +4,7 @@ mod parser;
 mod process;
 mod project;
 use crate::state::GatewayState;
-pub(crate) use discovery::{cached_discovery, discover};
+pub(crate) use discovery::{cached_discovery, discover, wiring_identity};
 pub(crate) use process::capture_for_probe;
 use serde::Serialize;
 use std::collections::HashMap;

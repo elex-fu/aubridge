@@ -18,6 +18,7 @@ use crate::state::GatewayState;
 
 mod batch;
 mod budget;
+mod installed;
 mod magpie;
 mod migration;
 
@@ -289,6 +290,8 @@ fn identifier(id: &str) -> bool {
 
 pub(crate) fn routes(state: Arc<GatewayState>) -> Router {
     Router::new()
+        .route("/admin/agents/installed", get(installed::list))
+        .route("/admin/agents/{id}/connect", post(installed::connect))
         .route("/admin/client-connections", get(list).post(create))
         .route(
             "/admin/client-connections/migration",

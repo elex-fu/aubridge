@@ -269,9 +269,9 @@ impl GeminiCli {
         Ok(env_value(&current.env[1]).filter(|key| key == TOKEN || is_registered_credential(key)))
     }
     pub fn apply(&self) -> io::Result<()> {
-        self.apply_model(None)
+        self.apply_model(None, TOKEN)
     }
-    fn apply_model(&self, model: Option<&str>) -> io::Result<()> {
+    fn apply_model(&self, model: Option<&str>, initial_token: &str) -> io::Result<()> {
         let mut document = Document::read(&self.settings, &self.env_file)?;
         let current = document.snapshot();
         let existing = self.load()?;
@@ -337,7 +337,7 @@ impl GeminiCli {
             .filter(|saved| current.clone().seal().env[1] == saved.managed.env[1])
             .and_then(|_| env_value(&current.env[1]))
             .filter(|value| is_registered_credential(value));
-        let token = retained.as_deref().unwrap_or(TOKEN);
+        let token = retained.as_deref().unwrap_or(initial_token);
         let next_env = merge_env(
             document.env_text.as_deref().unwrap_or(""),
             &gateway_env(self.port, token),
@@ -384,7 +384,7 @@ impl GeminiCli {
         if !self.wired() {
             return Err(io::Error::other("Gemini 尚未接线或受管字段已变化"));
         }
-        self.apply_model(Some(model))
+        self.apply_model(Some(model), TOKEN)
     }
     pub fn wired(&self) -> bool {
         let Ok(Some(saved)) = self.load() else {
@@ -674,6 +674,10 @@ impl AgentWiring for GeminiCli {
     }
     fn apply(&self) -> io::Result<()> {
         GeminiCli::apply(self)
+    }
+    fn apply_registered(&self, key: &str) -> io::Result<()> {
+        crate::require_new_grant(self, key)?;
+        self.apply_model(None, key)
     }
     fn disconnect(&self) -> io::Result<()> {
         GeminiCli::disconnect(self)

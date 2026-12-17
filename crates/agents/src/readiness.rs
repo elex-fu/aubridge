@@ -92,6 +92,7 @@ fn find_program(id: &str, name: &str) -> Result<PathBuf, String> {
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         for sub in [
             ".local/bin",
+            ".opencode/bin",
             ".npm-global/bin",
             ".local/node/bin",
             ".bun/bin",
@@ -114,6 +115,19 @@ fn find_program(id: &str, name: &str) -> Result<PathBuf, String> {
             }
             if candidate.is_file() {
                 not_executable = Some(candidate);
+            }
+        }
+    }
+    // Finder-launched apps do not inherit terminal PATH entries.
+    #[cfg(target_os = "macos")]
+    if id == "codex" {
+        for binary in [
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+            "/Applications/Codex.app/Contents/Resources/codex",
+        ] {
+            let path = PathBuf::from(binary);
+            if executable(&path) {
+                return Ok(path);
             }
         }
     }

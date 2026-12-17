@@ -21,7 +21,7 @@ export interface PriceMetrics {
 }
 export interface UsageMetrics {
   records: number; reported: number; partial: number; estimated: number;
-  input: TokenMetrics; output: TokenMetrics;
+  reported_input?: TokenMetrics; input: TokenMetrics; output: TokenMetrics;
   cache: {
     read_tokens: number | null; write_tokens: number | null;
     hit_read_tokens: number; hit_input_tokens: number;

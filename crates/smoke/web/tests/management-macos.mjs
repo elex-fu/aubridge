@@ -13,6 +13,7 @@ import { verifyAppLimitActions } from "./app-limit-actions.mjs";
 import { verifyProtectionProfiles } from "./protection-profiles.mjs";
 import { verifyClientControl } from "./client-control.mjs";
 import { verifyPersonalWorkspace } from "./personal-workspace.mjs";
+import { verifyInstalledAgents } from "./installed-agents.mjs";
 import { verifyModelIdentity } from "./model-identity.mjs";
 import { verifyConnectionCheck } from "./connection-check.mjs";
 import { verifyAppUsageHistory } from "./app-usage-history.mjs";
@@ -94,7 +95,10 @@ async function shot(page,name){
 async function backup(page,action){await btn(page,"设置").click();await page.locator("#settings-category-backup").click();await btn(page,action).click();}
 try {
   browser=await chromium.launch({channel:"chrome",headless:true});
-  if (process.argv.includes("--models-only")) {
+  if (process.argv.includes("--agents-only")) {
+    stage="automatic Agent discovery, confirmed configuration and local usage";
+    await runIsolated(verifyInstalledAgents);
+  } else if (process.argv.includes("--models-only")) {
     stage="directory search, grouping and model evidence";
     await runIsolated(verifyModelIdentity);
   } else await runManagementSuites();

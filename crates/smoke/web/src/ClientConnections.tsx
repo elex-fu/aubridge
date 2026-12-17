@@ -22,6 +22,8 @@ import { Dialog } from "./Dialog";
 import { fmtRouteReason, fmtTime } from "./format";
 import { RoutePreviewResult } from "./Models";
 import { FirstConnection, ConnectionRow, appSignal, currentReceipt } from "./ConnectionHome";
+import { InstalledAgents } from "./InstalledAgents";
+import { AnalyticsOverview } from "./Analytics";
 import { SymbolIcon } from "./Symbol";
 import type { ApplicationReceipts } from "./analytics-types";
 
@@ -254,7 +256,7 @@ function ClientEditor({ id, initialDraft, initialName, initialSection, initialRe
             "原 Key 已到期，新请求将被拒绝。历史回执仍可查阅。继续使用时，请创建新连接，将新 Key 填回原应用，并为新连接设置所需的模型范围与限额。"}</p>
             {managed ? <p>原工具配置中的凭据已失效。</p> :
               <button className="ghost" disabled={blocked} onClick={() => onReconnect(row.name, reconnectLifetime)}>重新连接并领取新凭据</button>}</> : <>
-            {managed ? <p>迁移时，专属凭据已写入此工具的受管配置。重新打开工具后，可发送消息核对「调用回执」。</p> : <>
+            {managed ? <p>此凭据由工具配置管理。请在应用首页核对代理状态，按提示开启新会话后查看「调用回执」。</p> : <>
             <p>在本机聊天应用中选择 OpenAI 兼容接口，将以下三项填入它的服务商设置。</p>
             <p className="client-first-message"><strong>接通到哪一步了？</strong> 已签发本机应用 Key。{recentSuccess ? "已收到这个连接的成功回执，请核对原应用是否显示回复。" : "还需在原应用发一条消息并核对回复。能读取模型列表只说明本机接受了凭据。"} 厂商 Key 保留在「模型源」。</p>
             <ClientSetupHelp model={clientModel} endpoint={endpoint}/>
@@ -495,13 +497,13 @@ export function ClientConnections({ active, readFailed, serving, onGateway, onTo
     prefixes.add(prefix);
   }
   const first = registry != null && connections.length === 0;
-  const needsSource = first && sources.providers != null && !sources.providers.some(sourceReady);
+  const needsSource = sources.providers != null && !sources.providers.some(sourceReady);
   const hasSource = sources.providers?.some(hasCredential);
   const refreshAccess = () => { setRefresh(value => value + 1); sources.onRefresh(); };
   const stage = readFailed ? "error" : !sources.providers || !sources.settings ? "loading" : needsSource ? "source" :
     sources.settings.cost_intent && !sources.settings.cost_policy_issue ? "issue" : "cost";
   const show = (value: string) => { setQuery(""); setSorting("default"); setFilter(value); };
-  return <section className="client-connections" aria-label="应用连接">
+  return <section className="client-connections" aria-label="应用连接" data-has-connections={connections.length > 0}>
     <div className="page-heading connection-heading">
       <div><h2>应用连接</h2>
         <p className="gateway-state" data-serving={serving}>{serving == null ? "网关状态待确认" : serving ? "本机网关运行中" : "本机网关已暂停"}
@@ -511,7 +513,7 @@ export function ClientConnections({ active, readFailed, serving, onGateway, onTo
       <div className="actions">
         <button className="ghost" onClick={onTools}><SymbolIcon name="tools"/>命令行工具</button>
         {!first && <button className="ghost" ref={usageButtonRef} onClick={onViewUsage}><SymbolIcon name="usage"/>按应用看用量</button>}
-        {(!first || stage === "source" || stage === "loading") && <button className={first ? "ghost" : "button-primary"} disabled={error || !registry} onClick={() => create()}><SymbolIcon name="plus"/>连接其他应用</button>}
+        <button className={first ? "ghost" : "button-primary"} disabled={error || !registry} onClick={() => create()}><SymbolIcon name="plus"/>连接其他应用</button>
       </div>
     </div>
     {serving === false && <aside className="alert gateway-paused">所有应用的新消息已暂停。现有 Key 可以保留。
@@ -521,7 +523,13 @@ export function ClientConnections({ active, readFailed, serving, onGateway, onTo
 
         {registry.mode === "compat" && <div className="panel-heading"><p className="muted">当前兼容旧接入。单独停用只影响应用专属凭据，旧凭据在切换严格模式后失效。</p>
           <button className="ghost" onClick={() => setMigration(true)}>预览旧安装迁移</button></div>}
-        {!connections.length ? <FirstConnection stage={stage} hasSource={!!hasSource} onSources={sources.onSources} create={()=>create()} /> :
+        <div className="home-summary">
+          <InstalledAgents active={active} serving={serving} settings={sources.settings} providers={sources.providers}
+            hasSource={!!hasSource} ready={!needsSource} onSources={sources.onSources} onTools={onTools} onChanged={refreshAccess}
+            fallback={first && <FirstConnection stage={stage} hasSource={!!hasSource} onSources={sources.onSources} create={()=>create()} />} />
+          {active && <AnalyticsOverview />}
+        </div>
+        {connections.length > 0 &&
           <>
             {registry.address_change && connections.some(connection => connection.kind === "generic" && clientStatus(connection)==="已授权") &&
               <AddressChangeNotice change={registry.address_change} />}

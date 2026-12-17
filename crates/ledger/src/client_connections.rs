@@ -815,10 +815,39 @@ impl Ledger {
         new_hash: &str,
         expected_pending_hash: Option<&str>,
     ) -> Result<(), ClientConnectionError> {
+        self.reserve_agent(id, kind, name, new_hash, expected_pending_hash, true)
+    }
+
+    /// A fresh install always writes a registered key, even in strict mode.
+    /// Legacy migrations remain restricted to compatibility mode.
+    pub fn stage_agent_install(
+        &mut self,
+        grant: &PendingClientMigration,
+        expected_pending_hash: Option<&str>,
+    ) -> Result<(), ClientConnectionError> {
+        self.reserve_agent(
+            &grant.id,
+            &grant.kind,
+            &grant.name,
+            &grant.secret_hash,
+            expected_pending_hash,
+            false,
+        )
+    }
+
+    fn reserve_agent(
+        &mut self,
+        id: &str,
+        kind: &str,
+        name: &str,
+        new_hash: &str,
+        expected_pending_hash: Option<&str>,
+        legacy: bool,
+    ) -> Result<(), ClientConnectionError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if read_mode(&tx)? != "compat" {
+        if read_mode(&tx)? != "compat" && legacy {
             return Err(ClientConnectionError::Conflict);
         }
         let collides: bool = tx.query_row(
@@ -864,11 +893,35 @@ impl Ledger {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if read_mode(&tx)? != "compat" {
+            return Err(ClientConnectionError::Conflict);
+        }
+        Self::publish_agent(tx, id, expected_hash, now)
+    }
+
+    pub fn finish_agent_install(
+        &mut self,
+        id: &str,
+        expected_hash: &str,
+        now: i64,
+    ) -> Result<ClientConnection, ClientConnectionError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        read_mode(&tx)?;
+        Self::publish_agent(tx, id, expected_hash, now)
+    }
+
+    fn publish_agent(
+        tx: Transaction<'_>,
+        id: &str,
+        expected_hash: &str,
+        now: i64,
+    ) -> Result<ClientConnection, ClientConnectionError> {
         let inserted = tx.execute(
             "INSERT INTO client_connections(id,kind,name,revision,created_at,credential_hash)
                 SELECT id,kind,name,1,?3,credential_hash FROM pending_client_migrations
-                WHERE id=?1 AND credential_hash=?2 AND
-                    (SELECT mode FROM client_auth_mode WHERE singleton=1)='compat'",
+                WHERE id=?1 AND credential_hash=?2",
             params![id, expected_hash, now],
         )?;
         if inserted != 1 {
@@ -993,6 +1046,40 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         f(&root.join("ledger.sqlite"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fresh_install_requires_verified_readback_and_keeps_legacy_migration_locked() {
+        with_database(|path| {
+            let mut db = Ledger::open_personal(path).unwrap();
+            let grant = PendingClientMigration {
+                id: "first".into(),
+                kind: "codex".into(),
+                name: "Codex".into(),
+                secret_hash: "a".repeat(64),
+            };
+            assert!(db
+                .stage_client_migration("first", "codex", "Codex", &grant.secret_hash, None)
+                .is_err());
+            db.stage_agent_install(&grant, None).unwrap();
+            drop(db);
+            let mut db = Ledger::open_personal(path).unwrap();
+            assert!(db
+                .finish_client_migration("first", &grant.secret_hash, 10)
+                .is_err());
+            assert!(db
+                .finish_agent_install("first", &"b".repeat(64), 10)
+                .is_err());
+            assert!(db.client_records().unwrap().is_empty());
+            assert_eq!(db.pending_client_migrations().unwrap().len(), 1);
+            let connection = db
+                .finish_agent_install("first", &grant.secret_hash, 10)
+                .unwrap();
+            assert_eq!(connection.kind, "codex");
+            assert_eq!(db.client_mode().unwrap(), "registered");
+            assert!(db.pending_client_migrations().unwrap().is_empty());
+            assert!(db.stage_agent_install(&grant, None).is_err());
+        });
     }
 
     #[test]

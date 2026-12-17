@@ -99,6 +99,9 @@ pub struct Usage {
     pub reported: u64,
     pub partial: u64,
     pub estimated: u64,
+    /// Provider-reported input. It remains known even without cache metadata.
+    pub reported_input: Tokens,
+    /// Normalized input for cache analysis, only when the cache convention is known.
     pub input: Tokens,
     pub output: Tokens,
     pub cache: Cache,
@@ -229,6 +232,7 @@ impl Accumulator {
             Accounting::Estimated => u.estimated += 1,
         }
         let normalized = row.cache_input();
+        add_tokens(&mut u.reported_input, row.input_tokens);
         add_tokens(&mut u.input, normalized);
         add_tokens(&mut u.output, row.output_tokens);
         add_optional(&mut u.cache.read_tokens, row.cache_read_tokens);
@@ -273,6 +277,7 @@ impl Accumulator {
         a.reported += b.reported;
         a.partial += b.partial;
         a.estimated += b.estimated;
+        merge_tokens(&mut a.reported_input, b.reported_input);
         merge_tokens(&mut a.input, b.input);
         merge_tokens(&mut a.output, b.output);
         add_optional(&mut a.cache.read_tokens, b.cache.read_tokens);
@@ -998,6 +1003,12 @@ mod tests {
         );
         assert_eq!(report.summary.usage.prices.directory.priced, 0);
         assert_eq!(report.summary.usage.input.tokens, None);
+        assert_eq!(report.summary.usage.reported_input.tokens, Some(100));
+        assert_eq!(report.summary.usage.output.tokens, Some(10));
+        assert_eq!(
+            report.groups.agents[0].usage.reported_input.tokens,
+            Some(100)
+        );
         let rows: u64 = ledger
             .conn
             .query_row("SELECT COUNT(*) FROM usage_details", [], |row| row.get(0))

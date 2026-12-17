@@ -10,24 +10,24 @@ type Stage = "error" | "loading" | "source" | "cost" | "issue";
 export function FirstConnection({ stage, hasSource, onSources, create }: {
   stage: Stage; hasSource: boolean; onSources: (add: boolean) => void; create: () => void;
 }) {
-  const steps = ["连接模型源", "确认费用", "领取应用 Key", "发送消息"];
+  const steps = ["连接模型源", "选择使用范围", "领取应用 Key", "发送消息"];
   const current = stage === "source" ? 0 : stage === "cost" ? 1 : stage === "issue" ? 2 : -1;
   const titles = {
     error: "暂时无法核对接入进度", loading: "正在读取本机配置…", source: hasSource ? "检查已有的模型源" : "连接你的第一个应用",
-    cost: "先确认可用的费用范围", issue: "给聊天软件领取一份专用 Key",
+    cost: "选择允许使用的模型来源", issue: "给聊天软件领取一份专用 Key",
   };
   const hints = {
     error: "请重新读取连接状态，再继续接入。", loading: "请稍候。", source: hasSource ? "已找到本机账号或 Key。请核对凭据和暂停状态，再回来继续。" :
       "用已有的账号或厂商 Key 接入模型。每个应用都有自己的 Key，可以单独限额或停用。",
     cost: "已找到本机凭据。你可以只用确认免费的模型，或明确授权已有订阅。这项选择适用于所有应用。",
-    issue: "已保存全局费用选择。下一步选择应用、核对可用模型，再把新 Key 填回聊天软件。",
+    issue: "选择应用、核对可用模型，再把新 Key 填回聊天软件。",
   };
   return <div className="first-connection">
     <div className="welcome-symbol" aria-hidden="true"><SymbolIcon name={stage === "cost" ? "shield" : stage === "issue" ? "agents" : "providers"} size={30}/></div>
     <h3>{titles[stage]}</h3>
     <p>{hints[stage]}</p>
     {stage === "source" && <button className="button-primary" onClick={() => onSources(!hasSource)}>{hasSource ? "检查已有来源" : "选择账号或厂商 Key"}</button>}
-    {(stage === "cost" || stage === "issue") && <button className="button-primary" onClick={create}>连接其他应用</button>}
+    {(stage === "cost" || stage === "issue") && <button className="button-primary" onClick={create}>{stage === "cost" ? "选择使用范围" : "领取应用 Key"}</button>}
     <ol className="setup-steps" aria-label="首次接入进度">{steps.map((step, index) =>
       <li key={step} className={current > index ? "done" : ""} aria-current={current === index ? "step" : undefined}>
         <span>{index < current ? <SymbolIcon name="check" size={14}/> : index + 1}</span>{step}

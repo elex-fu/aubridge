@@ -212,6 +212,10 @@ impl Codex {
     }
 
     pub fn apply(&self) -> io::Result<()> {
+        self.apply_with_token(LEGACY_TOKEN)
+    }
+
+    fn apply_with_token(&self, token: &str) -> io::Result<()> {
         let path = self.profile_path();
         let current = read_regular(&path)?;
         let mut profile = match &current {
@@ -219,7 +223,7 @@ impl Codex {
             None => Profile {
                 port: self.port,
                 fields: CodexConfigFields::with_model("aubridge"),
-                token: LEGACY_TOKEN.into(),
+                token: token.into(),
             },
         };
         let legacy = self.legacy()?;
@@ -491,6 +495,10 @@ impl AgentWiring for Codex {
     }
     fn apply(&self) -> io::Result<()> {
         Codex::apply(self)
+    }
+    fn apply_registered(&self, key: &str) -> io::Result<()> {
+        crate::require_new_grant(self, key)?;
+        self.apply_with_token(key)
     }
     fn disconnect(&self) -> io::Result<()> {
         Codex::disconnect(self)

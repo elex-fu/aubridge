@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 // Uses the desktop's actual private gateway. Only the OS clipboard is replaced.
@@ -32,12 +34,13 @@ export async function verifyPersonalWorkspace({ start, btn, record, shot, chat, 
     const rect = await page.locator(".app-main").evaluate(el=>({width:el.scrollWidth-el.clientWidth,scroll:el.scrollHeight-el.clientHeight}));
     assert.ok(rect.width<=1, name+" should fit horizontally"); return rect;
   };
-  const homeReady = text=>page.locator(".first-connection").getByText(text,{exact:true}).waitFor();
+  const homeReady = text=>page.locator(".installed-agents").getByText(text,{exact:true}).waitFor();
   await page.setViewportSize({width:760,height:480});
-  let snapshotReads = 0, cliReads = 0;
+  let snapshotReads = 0, cliReads = 0, scans = 0;
   page.on("request", r=>{
     const path = new URL(r.url()).pathname;
-    if (path==="/admin/agents") cliReads++;
+    if (path==="/admin/agents/installed") scans++;
+    if (path==="/admin/agents" || path.endsWith("/discovery")) cliReads++;
     if (path==="/admin/dashboard") snapshotReads++;
   });
   await host.open();
@@ -47,10 +50,18 @@ export async function verifyPersonalWorkspace({ start, btn, record, shot, chat, 
   assert.equal(cliReads,0);assert.equal(snapshotReads,0);
   assert.equal(await page.locator(".app-nav button").count(),6);
   await shot(page,"welcome-compact");
-  await btn(page,"本月快照与分享").click();
-  await page.getByText(/^下方统计读取于/).waitFor();
-  await btn(page,"返回应用概览").click();
-  await homeReady("选择账号或厂商 Key");assert.equal(snapshotReads,1);
+  assert.ok(scans>0);
+  assert.ok(!fs.existsSync(path.join(host.home,".claude/settings.json")));
+  const overview=page.getByRole("region",{name:"用量概览"});
+  await btn(overview,"本月").click();
+  await btn(overview,"复制用量").click();
+  await until(()=>page.evaluate(()=>window.templateCopy?.includes("本月用量")),"copy monthly usage");
+  assert.match(await page.evaluate(()=>window.templateCopy),/请求次数 0 · Token 数 0 · 成功率 暂无请求/);
+  assert.equal(snapshotReads,0);
+  await btn(page,"设置").click();
+  assert.equal(await btn(page,"计价设置").count(),0);
+  await btn(page,"应用").click();
+  await homeReady("选择账号或厂商 Key");
   await btn(page,"选择账号或厂商 Key").click();
   await page.getByLabel("查找厂商").waitFor();
   const directory = await fit("source picker");
@@ -60,7 +71,7 @@ export async function verifyPersonalWorkspace({ start, btn, record, shot, chat, 
   await btn(page,"智谱 GLM").waitFor();
   await admin("providers/claude-cli/pause",{paused:false});
   await btn(page,"返回应用连接").click();
-  await homeReady("先确认可用的费用范围");
+  await homeReady("选择使用范围");
   await btn(page,"连接其他应用").click();
   const costBox=dialog.getByRole("radio",{name:"只用确认免费",exact:true});
   await costBox.waitFor();
@@ -71,16 +82,16 @@ export async function verifyPersonalWorkspace({ start, btn, record, shot, chat, 
   await shot(page,"cost-step");
   await btn(dialog,"关闭").click();
   await host.authorize();
-  await page.reload(); await homeReady("给聊天软件领取一份专用 Key");
+  await page.reload(); await homeReady("确认代理 Claude Code");
   await btn(page,"代理").click(); await btn(page,"暂停新请求").click(); await btn(page,"恢复新请求").waitFor();
   await btn(page,"应用").click(); await btn(page,"前往代理恢复").click();
   await btn(page,"恢复新请求").click(); await btn(page,"暂停新请求").waitFor();
   await btn(page,"应用").click();
   await btn(page,"命令行工具").click();await page.locator(".agent-card").first().waitFor();
   assert.equal(await btn(page,"应用").getAttribute("aria-current"),"page");
-  await btn(page,"返回应用连接").click(); await homeReady("给聊天软件领取一份专用 Key");
+  await btn(page,"返回应用连接").click(); await homeReady("确认代理 Claude Code");
   assert.equal(host.count(),0);
-  record("welcome",{compact:[760,480],steps:["source","cost","issue"],picker_fits:true,cost_in_view:true,paused_recovery:true,cli_separate:true,initial_cli_and_dashboard_reads:0,snapshot_on_demand:true,dispatches:0});
+  record("welcome",{compact:[760,480],steps:["source","cost","issue"],picker_fits:true,cost_in_view:true,paused_recovery:true,cli_separate:true,read_only_scan:true,initial_cli_and_dashboard_reads:0,usage_instead_of_savings:true,dispatches:0});
 
   await page.setViewportSize({width:1060,height:720});
   await openCreate("受保护的应用");

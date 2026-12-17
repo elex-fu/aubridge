@@ -79,6 +79,14 @@ impl GatewayState {
     /// A per-project path is valid for legacy placeholders. An application bearer
     /// may only be installed in a user configuration, even when its contents match.
     pub(crate) fn managed_target_is_private(&self, id: &str) -> bool {
+        self.check_agent_target(id, false)
+    }
+
+    pub(crate) fn can_create_agent_target(&self, id: &str) -> bool {
+        self.check_agent_target(id, true)
+    }
+
+    fn check_agent_target(&self, id: &str, creating: bool) -> bool {
         let Some(p) = self.agents_paths() else {
             return false;
         };
@@ -94,7 +102,7 @@ impl GatewayState {
         };
         if !files
             .iter()
-            .all(|path| safe_config_file(path, id == "codex"))
+            .all(|path| safe_config_file(path, creating || id == "codex", creating))
         {
             return false;
         }
@@ -118,7 +126,7 @@ impl GatewayState {
     }
 }
 
-fn safe_config_file(path: &Path, allow_absent: bool) -> bool {
+fn safe_config_file(path: &Path, allow_absent: bool, creating: bool) -> bool {
     if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
         return false;
     }
@@ -139,7 +147,11 @@ fn safe_config_file(path: &Path, allow_absent: bool) -> bool {
         // /tmp and /var are system aliases on macOS, including in the temp HOME.
         let system_alias =
             cfg!(target_os = "macos") && matches!(dir.to_str(), Some("/tmp" | "/var"));
-        (system_alias || dir.symlink_metadata().is_ok_and(|m| m.is_dir()))
+        let directory = match dir.symlink_metadata() {
+            Ok(m) => m.is_dir() || system_alias,
+            Err(e) => creating && e.kind() == std::io::ErrorKind::NotFound,
+        };
+        directory
             && dir
                 .join(".git")
                 .symlink_metadata()

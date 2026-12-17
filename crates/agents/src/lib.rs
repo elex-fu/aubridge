@@ -45,6 +45,15 @@ pub(crate) fn is_registered_credential(value: &str) -> bool {
     })
 }
 
+fn require_new_grant(wiring: &dyn AgentWiring, key: &str) -> io::Result<()> {
+    if !is_registered_credential(key)
+        || !matches!(wiring.managed_credential()?, ManagedCredential::Unwired)
+    {
+        return Err(io::Error::other("工具配置已变化，请重新检测"));
+    }
+    Ok(())
+}
+
 pub(crate) fn credential_digest(value: &str) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(value.as_bytes()))
@@ -62,6 +71,8 @@ pub trait AgentWiring {
     fn name(&self) -> &'static str;
     /// 接线(幂等):stash 先行,写 base_url + 本机 token。
     fn apply(&self) -> std::io::Result<()>;
+    /// Install a new, private grant directly. Never put a legacy placeholder on disk.
+    fn apply_registered(&self, key: &str) -> io::Result<()>;
     /// 断开:按 stash 原样还原(无 stash = 未接线,不动)。
     fn disconnect(&self) -> std::io::Result<()>;
     /// 是否在位(接线值匹配)。
@@ -264,6 +275,10 @@ impl ClaudeCode {
 
     /// 首次接线先保存原值。修复端口时沿用首次备份。
     pub fn apply(&self) -> io::Result<Applied> {
+        self.apply_with_token(AUBRIDGE_TOKEN)
+    }
+
+    fn apply_with_token(&self, token: &str) -> io::Result<Applied> {
         let original = self.read_settings()?;
         let marker = self.marker()?;
         if self.matches_port(&original, marker.as_ref()) {
@@ -312,7 +327,7 @@ impl ClaudeCode {
             .or_insert_with(|| json!({}));
         env[BASE_URL_FIELD] = json!(base_url(self.port));
         if previous_port.is_none() {
-            env[AUTH_FIELD] = json!(AUBRIDGE_TOKEN);
+            env[AUTH_FIELD] = json!(token);
         }
         let mut marker = WiringMarker {
             port: self.port,
@@ -320,7 +335,10 @@ impl ClaudeCode {
             ..if previous_port.is_some() {
                 marker.unwrap_or_default()
             } else {
-                WiringMarker::default()
+                WiringMarker {
+                    credential_hash: (token != AUBRIDGE_TOKEN).then(|| credential_digest(token)),
+                    ..Default::default()
+                }
             }
         };
         // Record the pending port before changing the client so a restart
@@ -557,6 +575,10 @@ impl AgentWiring for ClaudeCode {
     fn apply(&self) -> std::io::Result<()> {
         // 显式 inherent 调用:trait 内 self.apply() 会解析到本 trait。
         ClaudeCode::apply(self).map(|_| ())
+    }
+    fn apply_registered(&self, key: &str) -> io::Result<()> {
+        require_new_grant(self, key)?;
+        self.apply_with_token(key).map(|_| ())
     }
     fn disconnect(&self) -> std::io::Result<()> {
         ClaudeCode::disconnect(self)

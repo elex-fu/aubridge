@@ -59,7 +59,7 @@ export function ClientUsageSummary({ report, today, month }: {
         {report.policy[tokens] != null && <span>{tokenUsage(period)} · 提醒值 {fmt(report.policy[tokens])}</span>}
         <small>{reset}，上方为本机时间</small>
         {usageCoverage(period) && <span>{usageCoverage(period)}</span>}
-        {id === "month" && period.calls > 0 && <span>{equivalent(period)}</span>}
+        {id === "month" && report.policy.monthly_usd_alert != null && period.calls > 0 && <span>{equivalent(period)}</span>}
       </div>;
     }) : <span>限额暂不可读取</span>}
   </div>;

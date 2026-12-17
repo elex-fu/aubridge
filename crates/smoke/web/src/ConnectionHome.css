@@ -136,3 +136,72 @@
   .setup-steps { flex-wrap: wrap; gap: 6px; }
   .setup-steps li + li::before { display: none; }
 }
+
+.installed-agents, .home-usage {
+  margin-bottom: 14px; padding: 14px 18px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+}
+.agent-strip, .agent-decision, .agent-scan-note, .agent-options, .agent-launch,
+.installed-agents h3, .agent-checked, .rescan, .agent-options button, .usage-period {
+  display: flex; align-items: center; gap: 7px;
+}
+.agent-strip, .agent-decision, .agent-scan-note { justify-content: space-between; }
+.agent-strip h3 { font-size: 14px; margin: 0; }
+.agent-strip h3 svg { color: var(--accent); }
+.agent-strip .ghost, .agent-scan-note, .home-usage .copy { color: var(--muted); font-size: 12px; }
+.agent-scan-note { margin: 0 0 8px; }
+.agent-options { flex-wrap: wrap; margin: 10px 0 14px; }
+.agent-options button { min-height: 32px; border-radius: 8px; padding-inline: 12px; font-weight: 500; }
+.agent-options button[aria-pressed=true] { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.agent-checked { color: var(--success); gap: 2px; font-size: 11px; }
+.agent-decision { border-top: 1px solid var(--line); padding-top: 12px; gap: 14px; }
+.agent-decision p { margin: 0; line-height: 1.6; }
+.agent-decision > div { min-width: 0; }
+.agent-decision > button { flex-shrink: 0; min-height: 33px; }
+.agent-decision small { display: block; margin-top: 2px; font-size: 12px; color: var(--muted); }
+.agent-launch { flex-wrap: wrap; margin-top: 5px; }
+.agent-launch code { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.usage-period { background: var(--surface-soft); padding: 2px; border-radius: 8px; gap: 0; }
+.usage-period button { border: none; font-size: 12px; background: transparent; color: var(--muted); padding: 3px 12px; min-height: 23px; box-shadow: none; }
+.usage-period button[aria-pressed=true] { background: var(--surface); color: var(--ink); box-shadow: 0 1px 3px rgb(0 0 0 / 10%); }
+.home-usage { padding-block: 10px; }
+.home-usage .usage-key-metrics { border: none; margin-top: 6px; padding: 4px 0; grid-template-columns: .9fr 1.25fr 1fr; }
+.home-usage .usage-key-metrics > div { padding-inline: 18px; }
+.home-usage .usage-key-metrics > div:first-child { padding-left: 2px; }
+.home-usage .usage-key-metrics strong { font-size: 21px; letter-spacing: -.35px; margin-top: 3px; }
+.home-usage .actions { gap: 4px; }
+@media (max-height: 560px) {
+  .installed-agents, .home-usage { margin-bottom: 8px; padding: 8px 13px; }
+  .agent-options { margin: 5px 0 8px; }
+  .agent-decision { padding-top: 8px; }
+  .home-usage .usage-key-metrics { margin-top: 1px; }
+  .home-usage .usage-key-metrics strong { font-size: 18px; margin-top: 0; }
+  .first-connection { padding: 10px 14px; }
+  .first-connection h3 { font-size: 17px; }
+  .first-connection .welcome-symbol, .first-connection .setup-steps { display: none; }
+  .first-connection p { max-width: 580px; font-size: 13px; line-height: 1.5; margin: 3px auto 8px; }
+}
+@media (max-width: 620px) {
+  .agent-decision, .agent-strip { flex-wrap: wrap; }
+  .home-usage .usage-key-metrics > div { padding-inline: 7px; }
+  .home-usage .usage-key-metrics strong { font-size: 17px; }
+}
+
+@media (min-width: 680px) {
+  .client-connections[data-has-connections=true] .home-usage {
+    display: flex; flex-direction: row-reverse; align-items: center; gap: 12px; padding-block: 6px;
+  }
+  .client-connections[data-has-connections=true] .home-usage .usage-key-metrics { flex: 1; margin: 0; }
+  .client-connections[data-has-connections=true] .home-usage .agent-strip { flex-direction: column; gap: 2px; }
+  .client-connections[data-has-connections=true] .home-usage .usage-key-metrics strong { font-size: 18px; }
+}
+
+@media (min-width: 680px) and (max-height: 560px) {
+  .home-summary:has(.collapsed.agent-scan-note) { display: flex; gap: 10px; align-items: center; margin-bottom: 8px; }
+  .home-summary .agent-scan-note.collapsed { flex-direction: column; gap: 0; margin: 0; }
+  .home-summary:has(.collapsed.agent-scan-note) .home-usage { flex: 1; min-width: 0; margin: 0; }
+  .client-connections[data-has-connections=true] .home-usage .agent-strip { flex-direction: row; gap: 6px; }
+  .home-usage .usage-key-metrics dt span { display: none; }
+  .home-usage .usage-key-metrics > div { padding-inline: 9px; }
+  .home-usage .actions small { max-width: 56px; }
+}
