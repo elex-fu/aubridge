@@ -15,9 +15,16 @@ function diagnose(row: DecisionRow): Finding {
   const { attempts, skipped } = projectTrace(row);
   const outcome = row.outcome;
   if (outcome === "ok") {
-    const recovered = attempts?.some(a => a.chosen !== true && a.status != null && a.status >= 400);
-    return { area: recovered ? "已自动恢复" : "网关已完成", fact: recovered ? "早先的来源尝试失败，后续尝试已成功。" : "本机记录为成功。",
+    const recovered = attempts?.some(a => a.chosen !== true && ((a.status != null && a.status >= 400) ||
+      ["network-error","connect-failed","stream-error","first-content-timeout"].includes(a.reason ?? ""))) ||
+      skipped?.some(s => s.reason === "circuit-open" || s.reason === "circuit-probing");
+    return { area: recovered ? "已自动恢复" : "网关已完成", fact: recovered ? "已绕过故障来源，这次请求已完成。" : "本机记录为成功。",
       advice: "请在原应用核对回复，无需重复发送。" };
+  }
+  if (outcome === "provider-recovering") {
+    const retry = Math.min(...(skipped ?? []).filter(s => s.reason === "circuit-open" && s.retry_at).map(s => Number(s.retry_at)));
+    const wait = Number.isFinite(retry) && retry > Date.now()/1000 ? "预计 " + fmtTime(retry) + " 后可重试。" : "请稍后再试。";
+    return source("可用来源正在恢复，网关已暂停重复尝试。", wait + "无需更换应用 Key。");
   }
   if (outcome === "client-model-denied") return client("请求模型超出了此应用的授权范围。", "把获准的模型 ID 填回客户端，再发一条消息。");
   if (["invalid-body", "invalid-encoding", "unsupported-encoding", "request-too-large"].includes(outcome))
@@ -29,6 +36,8 @@ function diagnose(row: DecisionRow): Finding {
   if (outcome === "cancelled") return unknown("请求已取消，无法据此认定故障。");
   const last = attempts?.[attempts.length - 1];
   if (last && Array.isArray(row.attempts) && attempts?.length === row.attempts.length) {
+    if (last.reason === "connect-failed") return source("网关没能连上模型来源。", "先检查网络或该来源的地址，保留应用 Key。");
+    if (last.reason === "stream-stalled") return source("回复中途连续 90 秒没有新内容。", "已停止等待。请先核对收到的内容和用量，再决定是否继续。");
     if (last.stream_limit_reason) return source("来源在回复途中报告限制。", "检查来源的额度和恢复时间。");
     if (last.status === 401 || last.status === 403) return source("最后一个来源返回 HTTP " + last.status + "。", "核对该来源的登录、厂商凭据和模型权限，保留应用 Key。");
     if (last.status === 402 || last.status === 429) return source("最后一个来源返回 HTTP " + last.status + "。", "核对账号额度或限速，暂缓重试。");
@@ -58,7 +67,12 @@ async function inspect(id: string, signal: AbortSignal): Promise<Finding> {
   if (status !== "已授权") return local("此连接" + status + "。", status === "已暂停" ? "确认后可继续使用原 Key。" : "请重新连接，并将新 Key 填回应用。");
   const block = data.budgets?.[id]?.block;
   if (block) return local(fmtRouteReason(block.code) + "。", "检查应用限额和待结算请求。", 1);
-  const model = row.allowed_models?.[0] ?? "aubridge";
+  let model = row.allowed_models?.[0] ?? "aubridge";
+  if (row.allowed_models && row.allowed_models.length>1) {
+    const advice=await fetchJson<{choices:{model:string}[]}>("/admin/client-connections/"+encodeURIComponent(id)+"/recommendations",{cache:"no-store",signal});
+    const best=advice.choices[0]?.model;
+    if (best && row.allowed_models.includes(best)) model=best;
+  }
   const query = new URLSearchParams({ model, client_access: "registered", client_id: id });
   const route = await fetchJson<ModelGroupPreview>("/admin/routing/preview?" + query, { cache: "no-store", signal });
   if (route.serving === false) return local("网关暂停接收新消息。", "到「代理」恢复接收，保留原 Key。");

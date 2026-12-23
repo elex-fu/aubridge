@@ -9,8 +9,58 @@ use futures_util::StreamExt;
 use manifest::schema::WireProtocol;
 use proto::{protocol::AnthropicEvent, sse};
 use serde_json::Value;
-use tokio::time::Instant;
+use tokio::time::{Duration, Instant};
 use translate::{error_terminator, ChatToAnthropic, ResponsesToAnthropic};
+
+// Transport timeouts alone cannot detect a source that only sends pings.
+const PROGRESS_LIMIT: Duration = Duration::from_secs(90);
+
+/// Charge only time actively reading the upstream. The outer SSE keepalive
+/// cancels this future periodically and must not restart the progress clock.
+/// Time blocked on a slow downstream consumer is excluded.
+struct ReadTime<'a> {
+    remaining: &'a mut Duration,
+    start: Instant,
+}
+impl Drop for ReadTime<'_> {
+    fn drop(&mut self) {
+        *self.remaining = self.remaining.saturating_sub(self.start.elapsed());
+    }
+}
+
+fn advances_output(wire: WireProtocol, event: &Value) -> bool {
+    match wire {
+        WireProtocol::Anthropic => match event["type"].as_str() {
+            Some("content_block_delta") => ["text", "thinking", "partial_json", "signature"]
+                .iter()
+                .any(|key| nonblank(&event["delta"][*key])),
+            Some("content_block_start") => ["name", "text", "thinking", "data"]
+                .iter()
+                .any(|key| nonblank(&event["content_block"][*key])),
+            _ => false,
+        },
+        WireProtocol::Chat => {
+            chat_has_content(event, "delta")
+                || event["choices"].as_array().is_some_and(|choices| {
+                    choices.iter().any(|c| {
+                        c["delta"]["tool_calls"].as_array().is_some_and(|calls| {
+                            calls
+                                .iter()
+                                .any(|call| nonblank(&call["function"]["arguments"]))
+                        })
+                    })
+                })
+        }
+        WireProtocol::Responses => {
+            (event["type"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("response.") && kind.ends_with(".delta"))
+                && nonblank(&event["delta"]))
+                || (event["type"] == "response.output_item.added"
+                    && nonblank(&event["item"]["name"]))
+        }
+    }
+}
 
 const FRAME_LIMIT: usize = 2 * 1024 * 1024;
 const WHOLE_MESSAGE_LIMIT: usize = 16 * 1024 * 1024;
@@ -442,6 +492,8 @@ pub(crate) async fn native_chat_json(
 pub(crate) struct Reply {
     cli_lease: Option<crate::claude_cli::Lease>,
     reader: FrameReader,
+    progress_remaining: Option<Duration>,
+    pub(crate) stalled: bool,
     protocol: WireProtocol,
     translator: Translator,
     pending: VecDeque<Frame>,
@@ -468,6 +520,8 @@ impl Reply {
             .remove::<crate::claude_cli::Lease>();
         Self {
             cli_lease,
+            stalled: false,
+            progress_remaining: None,
             reader: FrameReader {
                 source: Box::pin(response.bytes_stream()),
                 buffer: Vec::new(),
@@ -554,6 +608,7 @@ impl Reply {
                 let has_content = frame.has_content(self.responses_client);
                 frames.push_back(frame);
                 if has_content {
+                    self.progress_remaining = Some(PROGRESS_LIMIT);
                     return Ok(frames);
                 }
             }
@@ -596,7 +651,29 @@ impl Reply {
                 }
                 return Some(frame);
             }
-            match self.reader.next().await {
+            let read = if let Some(remaining) = self.progress_remaining.as_mut() {
+                let timer = ReadTime {
+                    remaining,
+                    start: Instant::now(),
+                };
+                let result = if timer.remaining.is_zero() {
+                    None
+                } else {
+                    tokio::time::timeout(*timer.remaining, self.reader.next())
+                        .await
+                        .ok()
+                };
+                drop(timer);
+                let Some(result) = result else {
+                    self.stalled = true;
+                    self.terminate("Upstream stopped producing output");
+                    continue;
+                };
+                result
+            } else {
+                self.reader.next().await
+            };
+            match read {
                 Ok(Some(bytes)) => self.push_frame(bytes, usage),
                 Ok(None) => {
                     if matches!(
@@ -712,6 +789,9 @@ impl Reply {
             }
         } else if matches!(self.translator, Translator::Responses(_)) {
             translate::responses::fill_responses_event_type(&mut event, raw.event.as_deref());
+        }
+        if self.progress_remaining.is_some() && advances_output(self.protocol, &event) {
+            self.progress_remaining = Some(PROGRESS_LIMIT);
         }
         usage.observe(self.protocol, &event);
         if self.protocol == WireProtocol::Chat {
@@ -982,5 +1062,92 @@ mod model_evidence_tests {
             usage.observe(protocol, &event("a-v1"));
             assert_eq!(usage.model_evidence(), "conflict");
         }
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn pending_reply() -> Reply {
+        let response = reqwest::Response::from(axum::http::Response::new(reqwest::Body::from("")));
+        let mut reply = Reply::new(response, WireProtocol::Anthropic, "demo", None);
+        reply.reader.source = Box::pin(futures_util::stream::pending());
+        reply.reader.buffer.extend_from_slice(b"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n");
+        reply
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_and_cancelled_reads_do_not_mask_a_stall() {
+        let mut reply = pending_reply();
+        let mut usage = ReportedUsage::default();
+        assert!(reply
+            .hold_first(&mut usage, Instant::now() + Duration::from_secs(5))
+            .await
+            .is_ok());
+        let start = Instant::now();
+        for _ in 0..17 {
+            reply
+                .reader
+                .buffer
+                .extend_from_slice(b": heartbeat\n\ndata: {\"type\":\"ping\"}\n\n");
+            for _ in 0..2 {
+                assert!(reply.next(&mut usage).await.is_some());
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), reply.next(&mut usage))
+                    .await
+                    .is_err()
+            );
+        }
+        let error = reply.next(&mut usage).await.unwrap();
+        assert_eq!(error.kind(), "error");
+        assert!(reply.ended && reply.failed && reply.stalled);
+        assert!(reply.next(&mut usage).await.is_none());
+        assert!(
+            start.elapsed() >= PROGRESS_LIMIT
+                && start.elapsed() < PROGRESS_LIMIT + Duration::from_secs(1)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tool_progress_renews_wait_and_downstream_backpressure_is_excluded() {
+        let mut reply = pending_reply();
+        let mut usage = ReportedUsage::default();
+        assert!(reply
+            .hold_first(&mut usage, Instant::now() + Duration::from_secs(5))
+            .await
+            .is_ok());
+        for _ in 0..3 {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(80), reply.next(&mut usage))
+                    .await
+                    .is_err()
+            );
+            tokio::time::advance(Duration::from_secs(180)).await;
+            reply.reader.buffer.extend_from_slice(b"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"a\"}}\n\n");
+            assert_eq!(
+                reply.next(&mut usage).await.unwrap().kind(),
+                "content_block_delta"
+            );
+        }
+        assert!(!reply.failed);
+        assert!(advances_output(
+            WireProtocol::Chat,
+            &json!({"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"arg"}}]}}]})
+        ));
+        assert!(advances_output(
+            WireProtocol::Responses,
+            &json!({"type":"response.reasoning_summary_text.delta","delta":"next"})
+        ));
+        assert!(!advances_output(
+            WireProtocol::Chat,
+            &json!({"choices":[{"delta":{"content":""}}],"usage":{"output_tokens":10}})
+        ));
+        assert!(!advances_output(
+            WireProtocol::Responses,
+            &json!({"type":"response.in_progress"})
+        ));
     }
 }

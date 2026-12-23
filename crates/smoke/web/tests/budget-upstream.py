@@ -23,6 +23,15 @@ if (root/"test-no-model").exists(): msg.pop("model")
 if (root/"test-snapshot").exists(): msg["model"]="sonnet-20250929"
 if not partial: msg["usage"]=dict(input_tokens=0 if zero_usage else 11,cache_read_input_tokens=0 if zero_usage else 2,output_tokens=0)
 event("message_start",message=msg)
+if (root/"test-tool").exists():
+    event("content_block_start",index=0,content_block=dict(type="tool_use",id="test_call",name="mcp__aubridge__tool_0",input={}))
+    event("content_block_delta",index=0,delta=dict(type="input_json_delta",partial_json='{"code":"OK"}'))
+    event("content_block_stop",index=0)
+    event("message_delta",delta=dict(stop_reason="tool_use"),usage=dict(output_tokens=7))
+    event("message_stop")
+    # The verifier should end this run rather than wait for a tool result.
+    time.sleep(30)
+    sys.exit()
 event("content_block_start",index=0,content_block=dict(type="text",text=""))
 event("content_block_delta",index=0,delta=dict(type="text_delta",text="HELLO"))
 event("content_block_stop",index=0)

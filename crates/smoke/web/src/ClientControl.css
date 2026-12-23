@@ -31,3 +31,17 @@
 .magpie-setup > small { margin: 0 12px 0 0; }
 .magpie-setup:has(> small) { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px; }
 .magpie-setup > p { flex-basis: 100%; }
+
+.magpie-recovery { gap: 10px; }
+.magpie-recovery .recovery-value { display: grid; grid-template-columns: 60px minmax(0, 1fr); align-items: center; gap: 8px; }
+.magpie-recovery select { min-width: 0; max-width: 100%; }
+.magpie-recovery .recovery-terms { padding: 9px 12px; background: var(--accent-soft); border-radius: 9px; }
+.magpie-recovery details { color: var(--muted); font-size: 12px; }
+.magpie-recovery summary { cursor: pointer; }
+.magpie-recovery .actions { flex-wrap: wrap; }
+
+/* Keep the review separate from previous receipts, manual setup and key actions. */
+.client-section:has(> .magpie-setup > .control-card) > :not(.magpie-setup, .panel-heading) { display: none; }
+.client-section .magpie-setup:has(> .control-card) { margin: 12px 0 0; }
+.magpie-setup .control-card:focus { outline: none; }
+.magpie-setup .control-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

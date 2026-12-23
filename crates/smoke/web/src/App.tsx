@@ -1,3 +1,5 @@
+import { TaskStudy } from "./TaskStudy";
+import { ModelChanges } from "./ModelChanges";
 import { WatchBanner, WatchContext, useWatchState } from "./UsageWatch";
 import { useRef, useState } from "react";
 import appIcon from "../../icons/app-icon.svg";
@@ -94,6 +96,8 @@ export function App() {
           </div>
         )}
         <main ref={main} className={`app-main ${tab}-view`} aria-label={tab === "tools" ? "命令行工具" : TABS.find(item => item.key === tab)?.label}>
+          <TaskStudy/>
+          <ModelChanges tab={tab} go={()=>navigate("agents")} disabled={navigationBusy}/>
           <WatchBanner onHome={tab === "agents"} go={()=>navigate("agents")} disabled={navigationBusy}/>
           {(workspaceActive || returnIntent !== null) && <div className="task-workspace-pane" hidden={!workspaceActive}><Agents key={workspaceActive ? tab : originTab.current} toolsOnly={(workspaceActive ? tab : originTab.current) === "tools"} setErr={setErr} go={navigate}
             active={workspaceActive} refreshRevision={refreshRevision} onPrerequisites={prepareSources} onOpenRequests={inspectRange}

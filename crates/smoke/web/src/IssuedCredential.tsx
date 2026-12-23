@@ -1,3 +1,4 @@
+import { AppModelAdvice } from "./AppModelAdvice";
 import { MagpieSetup } from "./MagpieSetup";
 import { useEffect, useRef, useState, type SyntheticEvent } from "react";
 import { readHistory } from "./ClientReceipts";
@@ -35,7 +36,7 @@ function useFirstMessage(id?: string) {
       try {
         const {requests} = await readHistory(id, AbortSignal.any([ac.signal,AbortSignal.timeout(8000)]));
         if (ac.signal.aborted) return;
-        const row = requests[0];
+        const row = requests.find(row=>row.request_path!=="/v1/aubridge/verify-model");
         if (row) {
           setState({id,request:row.request_id!,message:row.outcome==="ok" ?
             `已收到成功回执 · ${fmtTime(row.ts)}。请核对原应用中的回复。` :
@@ -103,8 +104,10 @@ export function IssuedCredentialDialog(props: IssuedCredentialProps) {
   return <ActiveCredentialDialog {...props} guard={guard} />;
 }
 
-function ActiveCredentialDialog({ initialProtocol, newConnectionId, connectionId, name, secret, endpoint, model = "aubridge", expiresAt, notice, onComplete, onClose, guard }:
+function ActiveCredentialDialog({ initialProtocol, newConnectionId, connectionId, name, secret, endpoint, model:initialModel = "aubridge", expiresAt, notice, onComplete, onClose, guard }:
   IssuedCredentialProps & {guard: (event: SyntheticEvent) => void}) {
+  const [model,setModel] = useState(initialModel);
+  const [preferred,setPreferred]=useState<string>();
   const [installed, setInstalled] = useState(false);
   const [showManual, setShowManual] = useState(false);
   const [reviewing, setReviewing] = useState(false);
@@ -160,7 +163,7 @@ function ActiveCredentialDialog({ initialProtocol, newConnectionId, connectionId
     <div className="modal-header"><h2>填写 {name} 的连接信息</h2></div>
     <div className="modal-body" onClickCapture={guard} onCopyCapture={guard} onCutCapture={guard}>
     {setupClient === "magpie" && (connectionId || newConnectionId)
-      ? <MagpieSetup id={(connectionId ?? newConnectionId)!} secret={secret} onBusy={setWriting}
+      ? <MagpieSetup id={(connectionId ?? newConnectionId)!} secret={secret} preferred={preferred} onBusy={setWriting} onChanged={setModel}
         onReview={value=>{setReviewing(value); setVisible(false);}}
         onInstalled={value=>{setInstalled(value); setShowManual(false);}}/>
       : <p>将三项填入应用。Key 仅在本次签发时可复制。</p>}
@@ -177,6 +180,9 @@ function ActiveCredentialDialog({ initialProtocol, newConnectionId, connectionId
           <CopyBtn text={secret} label="复制访问凭据" />
         </div>
         <div className="client-field"><span>模型 ID</span><code>{model}</code><CopyBtn text={model} label="复制模型" /></div>
+        {(connectionId || newConnectionId) && <AppModelAdvice id={(connectionId ?? newConnectionId)!} endpoint={endpoint} issued={secret}
+          onInitial={initialModel==="aubridge"?undefined:setModel}
+          onSelect={next=>{setModel(next);setPreferred(next);setMessage("");}}/>}
         <div className="actions"><label>要填写的客户端 <select disabled={writing} value={setupClient} onChange={event => {setVisible(false);setInstalled(false);setShowManual(false);setSetupClient(event.target.value as SetupClient);}}>
           <option value="cherry">Cherry Studio</option><option value="magpie">Magpie</option><option value="other">其他 OpenAI 兼容客户端</option>
           <option value="responses">OpenAI Responses</option><option value="anthropic">Anthropic Messages</option>

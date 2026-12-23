@@ -21,7 +21,7 @@ function contains(value: string, query: string, qualified: boolean) {
   return false;
 }
 
-export function rankModels(ids: readonly string[], query: string, name?: Names): ModelMatch[] {
+export function rankModels(ids: readonly string[], query: string, name?: Names, alias?: Names): ModelMatch[] {
   const literal = query.trim();
   const key = searchable(literal);
   if (!key) return ids.map(id => ({ id, reason: "", rank: 0 }));
@@ -31,12 +31,15 @@ export function rankModels(ids: readonly string[], query: string, name?: Names):
     const full = searchable(id);
     const leaf = full.slice(full.lastIndexOf("/") + 1);
     const title = qualified ? "" : searchable(name?.(id) ?? "");
+    const personal = qualified ? "" : searchable(alias?.(id) ?? "");
     let rank: number, reason: string;
     if (id === literal) { rank = 0; reason = "ID 完全一致"; }
     else if (full === key) { rank = 1; reason = "ID 写法相近"; }
     else if (!qualified && leaf === key) { rank = 2; reason = "省略来源前缀"; }
+    else if (personal === key) { rank = 3; reason = "个人别名一致"; }
     else if (title === key) { rank = 3; reason = "显示名一致"; }
     else if (contains(full, key, qualified)) { rank = 4; reason = "部分 ID 匹配"; }
+    else if (contains(personal, key, false)) { rank = 5; reason = "部分别名匹配"; }
     else if (contains(title, key, false)) { rank = 5; reason = "部分名称匹配"; }
     else continue;
     hits.push({ id, rank, reason });

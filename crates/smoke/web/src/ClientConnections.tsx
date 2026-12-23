@@ -1,3 +1,5 @@
+import { studyConnection } from "./TaskStudy";
+import { AppModelAdvice } from "./AppModelAdvice";
 import { ConnectionDiagnosis } from "./ClientDiagnosis";
 import { useWatch } from "./UsageWatch";
 import { BatchProfiles } from "./BatchProfiles";
@@ -80,7 +82,9 @@ function ClientEditor({ id, initialDraft, initialName, initialSection, initialRe
   const profile = toProfile(draft);
   const options = registry.literal_models ?? [];
   const modelsValid = !modelIssue(models, options);
-  const clientModel = (row ? row.allowed_models : models)?.[0] ?? "aubridge";
+  const [suggestion,setSuggestion]=useState<{revision:number;model:string}>();
+  const clientModel = row && suggestion?.revision===row.revision && (!row.allowed_models || row.allowed_models.includes(suggestion.model))
+    ? suggestion.model : (row ? row.allowed_models : models)?.[0] ?? "aubridge";
   const status = row && clientStatus(row);
   const inactive = !!row && status !== "已授权";
   const reconnectLifetime = row?.expires_at == null ? null : row.expires_at - row.created_at > 86400 ? 7 : 1;
@@ -166,6 +170,7 @@ function ClientEditor({ id, initialDraft, initialName, initialSection, initialRe
         : { expected_revision: edit.revision };
       const result = await postJson<Change>(target, body, AbortSignal.timeout(15_000));
       if (result.connection?.id !== id || (action === "create" && (!result.secret || result.connection.free_only !== freeOnly))) throw new Error();
+      if(action==="create")studyConnection(id,"issued");
       onUpdate(result.connection);
       if (result.secret) setIssued({ revision: result.connection.revision, secret: result.secret });
       if (action === "cost-scope") {
@@ -220,6 +225,9 @@ function ClientEditor({ id, initialDraft, initialName, initialSection, initialRe
       if (request || observe) { setSection({index:3}); setVisited(current => new Set([...current, 3])); }
       else showSection(0);
     }} onClose={onClose} />;
+  const isMagpie = row && /magpie/i.test(row.name);
+  const magpieSetup = row && !managed && <MagpieSetup key={row.revision} id={row.id} onBusy={setBusy}
+    onObserve={observeReceipts} onChanged={model=>setSuggestion({revision:row.revision,model})}/>;
   return <Dialog className={"modal-wide client-editor" + (row ? "" : " new-connection")} labelledBy="client-editor-title" busy={blocked} onClose={close}>
     <div className="modal-header"><h2 id="client-editor-title">{row ? row.name : importing ? "导入用量方案" : "连接其他应用"}</h2>
       {row && <nav className="connection-jumps" aria-label="连接详情导航">
@@ -249,6 +257,7 @@ function ClientEditor({ id, initialDraft, initialName, initialSection, initialRe
         <section className="client-section" tabIndex={-1} ref={connectionSection} hidden={sectionIndex !== 0}>
           <div className="panel-heading"><h3>应用连接设置</h3><span className={inactive ? "badge off" : "badge success"}>{status}</span></div>
           <ConnectionDiagnosis key={row.revision + "-" + budgetRevision} id={id} onJump={showSection} disabled={blocked}/>
+          {isMagpie && magpieSetup}
           <p className="muted">连接 ID <code>{id}</code></p>
           {!managed && <p>Key 有效期 · {keyLifetime(row.expires_at)}</p>}
           {status === "已暂停" ? <><p>原 Key 暂时不能发送新请求。继续使用后，原 Key、允许的模型与已用额度都会保留。</p>
@@ -256,15 +265,18 @@ function ClientEditor({ id, initialDraft, initialName, initialSection, initialRe
             "原 Key 已到期，新请求将被拒绝。历史回执仍可查阅。继续使用时，请创建新连接，将新 Key 填回原应用，并为新连接设置所需的模型范围与限额。"}</p>
             {managed ? <p>原工具配置中的凭据已失效。</p> :
               <button className="ghost" disabled={blocked} onClick={() => onReconnect(row.name, reconnectLifetime)}>重新连接并领取新凭据</button>}</> : <>
-            {managed ? <p>此凭据由工具配置管理。请在应用首页核对代理状态，按提示开启新会话后查看「调用回执」。</p> : <>
+            {managed ? <><p>此凭据由工具配置管理。请在应用首页核对代理状态，按提示开启新会话后查看「调用回执」。</p>
+              {sectionIndex===0&&<AppModelAdvice key={row.revision+"-"+budgetRevision} id={id} endpoint={endpoint} managed/>}</> : <>
             <p>在本机聊天应用中选择 OpenAI 兼容接口，将以下三项填入它的服务商设置。</p>
-            <p className="client-first-message"><strong>接通到哪一步了？</strong> 已签发本机应用 Key。{recentSuccess ? "已收到这个连接的成功回执，请核对原应用是否显示回复。" : "还需在原应用发一条消息并核对回复。能读取模型列表只说明本机接受了凭据。"} 厂商 Key 保留在「模型源」。</p>
+            <p className="client-first-message"><strong>接通到哪一步了？</strong> 已签发本机应用 Key。{recentSuccess ? "此连接收到过成功回执。配置有变化时，请再发一条短消息核对回复。" : "还需在原应用发一条消息并核对回复。能读取模型列表只说明本机接受了凭据。"} 厂商 Key 保留在「模型源」。</p>
             <ClientSetupHelp model={clientModel} endpoint={endpoint}/>
             {registry.address_change ? <AddressChangeNotice change={registry.address_change} onObserve={observeReceipts} /> :
               <div className="client-field"><span>API 地址（Base URL）</span><code>{endpoint}/v1</code><CopyBtn text={`${endpoint}/v1`} label="复制地址" /></div>}
             <div className="client-field"><span>模型 ID</span><code>{clientModel}</code><CopyBtn text={clientModel} label="复制模型" /></div>
             <div className="client-field"><span>应用访问凭据（API Key）</span><span>已签发。需要新值时可换发。</span></div>
             {row.rotated_at != null && <p>此连接在 {fmtTime(row.rotated_at)} 换发过凭据。若原应用仍使用旧 Key，请更新这个连接的 API Key。</p>}
+            {sectionIndex===0&&<AppModelAdvice key={row.revision+"-"+budgetRevision} id={id} endpoint={endpoint}
+              onInitial={row.allowed_models?.length?model=>setSuggestion(old=>old?.revision===row.revision?old:{revision:row.revision,model}):undefined}/>}
             <ClientConnectionCheck key={row.revision} endpoint={endpoint} clientId={row.id} />
             <details><summary>原应用连不上，怎么恢复？</summary>
               <p><strong>连接超时或被拒绝</strong>　先确认 Aubridge 正在运行，再对照上方完整 API 地址。若端口已变化，只更新原应用中的地址，保留现有 Key。</p>
@@ -275,7 +287,7 @@ function ClientEditor({ id, initialDraft, initialName, initialSection, initialRe
             </details>
             </>}
           </>}
-          {!managed && <MagpieSetup id={row.id} onBusy={setBusy}/>}
+          {!isMagpie && magpieSetup}
           {row.disabled_at == null && <>
             {confirm ? <div className="client-confirm"><p>停用将拒绝这份凭据的新请求；已准入的请求可以完成，其他授权单独保留。</p>
               <button className="ghost" onClick={() => setConfirm(null)}>取消</button> <button className="button-primary" disabled={blocked || stateUnknown} onClick={() => void change(confirm)}>确认停用</button></div> :
@@ -381,7 +393,8 @@ export function ClientConnections({ active, readFailed, serving, onGateway, onTo
   const generation = useRef(0);
   async function read(signal?: AbortSignal) {
     const version = ++generation.current;
-    const [next, address] = await Promise.all([fetchJson<Registry>(path + "?calendar=true", { signal, cache: "no-store" }), gatewayEndpoint(signal)]);
+    const next = await fetchJson<Registry>(path + "?calendar=true", { signal, cache: "no-store" });
+    const address = await gatewayEndpoint(signal);
     if (version === generation.current && !signal?.aborted) {
       watch.update(next); setRegistry(next); setEndpoint(address.replace(/\/$/, "")); setError(false);
     }

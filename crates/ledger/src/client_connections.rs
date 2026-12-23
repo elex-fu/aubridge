@@ -358,8 +358,30 @@ enum ScopeEdit<'a> {
 }
 
 impl Ledger {
+    /// Use the ID sent on the chosen route, not an upstream snapshot name or
+    /// the group requested by the client. Fall back for old receipts.
+    pub fn recent_client_models(
+        &self,
+        since: u64,
+    ) -> rusqlite::Result<Vec<(String, String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT client_id, provider, coalesce((
+                SELECT json_extract(a.value, '$.requested_model')
+                FROM json_each(CASE WHEN json_valid(attempts) THEN attempts ELSE '[]' END) a
+                WHERE CASE WHEN a.type='object' THEN
+                  json_extract(a.value,'$.chosen')=1 AND json_extract(a.value,'$.id')=decisions.provider
+                  AND json_type(a.value,'$.requested_model')='text' END LIMIT 1
+              ), served_model)
+             FROM decisions WHERE ts >= ?1 AND outcome='ok' AND client_id IS NOT NULL
+             AND provider IS NOT NULL AND served_model IS NOT NULL
+             AND request_path IS NOT '/v1/aubridge/verify-model'",
+        )?;
+        let rows = stmt.query_map([since], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect()
+    }
+
     /// One indexed lookup per registered grant, including disabled grants. Usage rows,
-    /// legacy agent labels and model-list reads do not establish a message receipt.
+    /// verification probes and model-list reads do not establish an app message receipt.
     pub fn latest_client_receipts(
         &self,
     ) -> rusqlite::Result<BTreeMap<String, ClientReceiptSummary>> {
@@ -367,6 +389,7 @@ impl Ledger {
             "SELECT c.id, d.request_id, d.ts, d.outcome, d.provider, d.served_model
              FROM client_connections AS c JOIN decisions AS d ON d.rowid = (
                SELECT rowid FROM decisions WHERE client_id = c.id AND request_id IS NOT NULL
+               AND request_path IS NOT '/v1/aubridge/verify-model'
                ORDER BY ts DESC, rowid DESC LIMIT 1)",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1477,6 +1500,43 @@ mod tests {
                 ),
                 (7, Some(2), 1, 16)
             );
+        });
+    }
+
+    #[test]
+    fn recent_models_use_actual_chosen_target_and_ignore_probes() {
+        with_database(|path| {
+            let mut db = Ledger::open_personal(path).unwrap();
+            db.create_client("a", "Chat", &"a".repeat(64), 1).unwrap();
+            let record = |id: &str, ts: u64, model: &str, outcome: &str, path: &str| {
+                crate::CompletedRequest{
+                decision:crate::DecisionRecord{
+                    client_id:Some("a".into()),request_id:Some(id.into()),ts,model:"aubridge".into(),
+                    request_path:Some(path.into()),outcome:outcome.into(),provider:"chosen".into(),
+                    served_model:Some("v123".into()),
+                    attempts:serde_json::json!([{"chosen":false,"id":"other","requested_model":"wrong"},
+                        {"chosen":true,"id":"chosen","requested_model":model}]).to_string(),
+                    ..Default::default()
+                },usage:vec![]
+            }
+            };
+            db.record_requests(&[
+                record("old", 1, "expired", "ok", "/v1/messages"),
+                record("call", 4, "current", "ok", "/v1/messages"),
+                record("failure", 5, "other", "failed", "/v1/messages"),
+                record("probe", 6, "checked", "ok", "/v1/aubridge/verify-model"),
+            ])
+            .unwrap();
+            assert_eq!(
+                db.recent_client_models(3).unwrap(),
+                vec![("a".into(), "chosen".into(), "current".into())]
+            );
+            assert_eq!(
+                db.latest_client_receipts().unwrap()["a"].request_id,
+                "failure"
+            );
+            db.clear_request_history(&[]).unwrap();
+            assert!(db.recent_client_models(3).unwrap().is_empty());
         });
     }
 

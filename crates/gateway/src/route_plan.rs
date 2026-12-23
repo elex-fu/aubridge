@@ -20,6 +20,7 @@ pub(crate) enum Credential {
     Local,
 }
 
+#[derive(Clone)]
 pub(crate) struct Candidate {
     pub manifest: Manifest,
     pub model: String,
@@ -149,6 +150,32 @@ impl Plan {
         earliest.map(|until| until - now)
     }
 
+    // Unlike a quota limit, a temporary outage is a 503. Only promise a
+    // retry time when it explains every otherwise eligible route.
+    pub(crate) fn recovery_wait(
+        &self,
+        state: &GatewayState,
+        skips: &[Skipped],
+        now: u64,
+    ) -> Option<u64> {
+        let mut earliest = None;
+        for (id, model) in &self.compatible {
+            let wait = match state.route_block(id, model, now) {
+                Some(b) if b.reason == PROVIDER_PAUSED => continue,
+                Some(b) if b.reason == "circuit-open" => b.retry_at?.saturating_sub(now).max(1),
+                None if skips.iter().any(|s| {
+                    s.id == *id && s.model == *model && s.block.reason == "circuit-probing"
+                }) =>
+                {
+                    1
+                }
+                _ => return None,
+            };
+            earliest = Some(earliest.map_or(wait, |t: u64| t.min(wait)));
+        }
+        earliest
+    }
+
     pub(crate) fn prefer_context(&mut self, request: &MessagesRequest) -> bool {
         if self.ordered.len() < 2
             || !self
@@ -217,6 +244,7 @@ pub(crate) enum PlanPurpose<'a> {
     ReadOnly,
     RegisteredPreview { free_only: bool },
     ApplicationPreview(&'a str),
+    Recommendations(&'a str),
     Inference,
 }
 
@@ -248,11 +276,14 @@ pub(crate) fn plan_for(
         PlanPurpose::RegisteredPreview { free_only } => {
             CostAccess::UnissuedApplication { free_only }
         }
-        PlanPurpose::ApplicationPreview(id) => CostAccess::Application(id),
+        PlanPurpose::ApplicationPreview(id) | PlanPurpose::Recommendations(id) => {
+            CostAccess::Application(id)
+        }
         PlanPurpose::ReadOnly => CostAccess::Legacy,
     };
     let policy = state.effective_cost_policy(access);
 
+    let recommending = matches!(purpose, PlanPurpose::Recommendations(_)) && auto;
     let mut ready = Vec::new();
     let mut targets = BTreeMap::new();
     let mut skipped = Vec::new();
@@ -266,6 +297,10 @@ pub(crate) fn plan_for(
         let allowed = rule.allows_provider(source.kind);
         let paused = state.provider_paused(&source.id);
         let ready_credential = !paused && allowed && credential(state, &manifest).is_some();
+        let probing = source
+            .breaker
+            .open_until
+            .is_some_and(|at| at <= now && state.probe_running(&source.id, at));
         let models = source
             .models
             .iter()
@@ -329,6 +364,7 @@ pub(crate) fn plan_for(
                 let block = ineligible.or_else(|| {
                     compatible.push((source.id.clone(), model.clone()));
                     blocked(&source, model, now)
+                        .or_else(|| probing.then(|| Block::new("circuit-probing", Some(now + 1))))
                 });
                 if let Some(block) = block {
                     blocked_reasons.insert(block.reason);
@@ -380,7 +416,7 @@ pub(crate) fn plan_for(
             ordered.extend(
                 sources
                     .into_iter()
-                    .filter(|source| source.kind == ProviderKind::FreeTier)
+                    .filter(|source| recommending || source.kind == ProviderKind::FreeTier)
                     .flat_map(|source| {
                         source
                             .models
@@ -410,6 +446,24 @@ pub(crate) fn plan_for(
     let free_first = auto || (members.is_some() && rule.prefers_free());
     if free_first {
         router::group::prioritize_free(&mut ordered, now);
+    }
+    if recommending {
+        // Do not change normal routing. Shortlist before cloning large manifests.
+        // Within the same cost tier prefer explicit tool support over unknowns.
+        if tools {
+            ordered.sort_by_key(|(source, model)| {
+                (
+                    source.kind == ProviderKind::Subscription,
+                    targets
+                        .get(&source.id)
+                        .and_then(|m| m.model_facts.get(*model))
+                        .and_then(|f| f.tools)
+                        != Some(true),
+                )
+            });
+        }
+        let mut unique = BTreeSet::new();
+        ordered.retain(|(_, model)| unique.len() < 3 && unique.insert(*model));
     }
     let ordered = ordered
         .into_iter()

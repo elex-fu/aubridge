@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-export function CopyBtn({ text, id, label = "复制" }: { text: string | null; id?: string; label?: string }) {
+export function CopyBtn({ text, id, onCopied, label = "复制" }: { text: string | null; id?: string; onCopied?: () => void; label?: string }) {
   const [feedback, setFeedback] = useState("");
   const pending = feedback === "复制中…";
 
@@ -20,6 +20,7 @@ export function CopyBtn({ text, id, label = "复制" }: { text: string | null; i
         try {
           await navigator.clipboard.writeText(text);
           setFeedback("已复制");
+          onCopied?.();
         } catch {
           setFeedback("复制失败");
         }

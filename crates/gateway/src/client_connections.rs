@@ -18,9 +18,11 @@ use crate::state::GatewayState;
 
 mod batch;
 mod budget;
+pub(crate) mod changes;
 mod installed;
 mod magpie;
 mod migration;
+pub(crate) mod recommend;
 
 const SECRET_PREFIX: &str = "abk1_";
 
@@ -293,6 +295,7 @@ pub(crate) fn routes(state: Arc<GatewayState>) -> Router {
         .route("/admin/agents/installed", get(installed::list))
         .route("/admin/agents/{id}/connect", post(installed::connect))
         .route("/admin/client-connections", get(list).post(create))
+        .route("/admin/model-changes", get(changes::list))
         .route(
             "/admin/client-connections/migration",
             get(migration::preview),
@@ -332,7 +335,16 @@ pub(crate) fn routes(state: Arc<GatewayState>) -> Router {
             "/admin/providers/zhipu/price",
             post(crate::zhipu_price::admin),
         )
+        .route(
+            "/admin/client-connections/{id}/recommendations",
+            get(recommend::list),
+        )
+        .route(
+            "/admin/client-connections/{id}/model-check",
+            post(recommend::prepare),
+        )
         .route_layer(from_fn_with_state(state.clone(), require_admin))
+        .route("/v1/aubridge/verify-model", post(recommend::verify))
         .route("/v1/aubridge/connection", get(inspect_caller))
         .with_state(state)
 }

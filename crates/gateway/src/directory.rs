@@ -68,7 +68,7 @@ pub(super) struct Directories {
 pub(crate) struct View {
     pub(super) fetched_at: Option<u64>,
     checked_at: Option<u64>,
-    pub(super) stale: bool,
+    pub(crate) stale: bool,
     issue: Option<Issue>,
     pub(super) models: Vec<Model>,
 }
@@ -484,6 +484,21 @@ impl GatewayState {
             entry.checked_subject = Some(subject.clone());
             match result {
                 Ok(snapshot) => {
+                    if let Some(old) = &entry.snapshot {
+                        if old.base == snapshot.base && old.subject == snapshot.subject {
+                            self.model_changes.record(
+                                &manifest.id,
+                                Some((&snapshot.base, &snapshot.subject)),
+                                snapshot.fetched_at,
+                                old.models.iter().map(|m| (m.id.as_str(), &m.facts)),
+                                snapshot.models.iter().map(|m| (m.id.as_str(), &m.facts)),
+                            );
+                        } else {
+                            self.model_changes.clear(&manifest.id);
+                        }
+                    } else {
+                        self.model_changes.clear(&manifest.id)
+                    }
                     entry.snapshot = Some(snapshot);
                     entry.issue = None;
                 }

@@ -14,6 +14,8 @@ import { verifyProtectionProfiles } from "./protection-profiles.mjs";
 import { verifyClientControl } from "./client-control.mjs";
 import { verifyPersonalWorkspace } from "./personal-workspace.mjs";
 import { verifyInstalledAgents } from "./installed-agents.mjs";
+import { verifyProxyRecovery } from "./proxy-recovery.mjs";
+import { verifyAppModelAssistant } from "./app-model-assistant.mjs";
 import { verifyModelIdentity } from "./model-identity.mjs";
 import { verifyConnectionCheck } from "./connection-check.mjs";
 import { verifyAppUsageHistory } from "./app-usage-history.mjs";
@@ -22,7 +24,7 @@ import { verifyFirstCallProtection } from "./first-call-protection.mjs";
 import { verifyNoIdRecovery } from "./no-id-recovery.mjs";
 import { verifyInitialScopeAndPause } from "./initial-scope-pause.mjs";
 import { verifyWeekBudgetActions } from "./week-budget-actions.mjs";
-import { verifyReceiptSourceDiagnostics } from "./receipt-source-diagnostics.mjs";
+import { verifyReceiptSourceDiagnostics, verifyStreamProgress } from "./receipt-source-diagnostics.mjs";
 import { verifyGrantHandoff } from "./grant-handoff.mjs";
 import { verifyAppFailureReasons } from "./app-failure-reasons.mjs";
 import { verifyLocalCalendarPresets } from "./local-calendar-presets.mjs";
@@ -94,10 +96,19 @@ async function shot(page,name){
 }
 async function backup(page,action){await btn(page,"设置").click();await page.locator("#settings-category-backup").click();await btn(page,action).click();}
 try {
-  browser=await chromium.launch({channel:"chrome",headless:true});
+  browser=await chromium.launch({channel:"chrome",headless:true,args:["--disable-background-networking","--disable-component-update"]});
   if (process.argv.includes("--agents-only")) {
     stage="automatic Agent discovery, confirmed configuration and local usage";
     await runIsolated(verifyInstalledAgents);
+  } else if (process.argv.includes("--stream-only")) {
+    stage="wall clock stream progress and no replay after output";
+    await runIsolated(verifyStreamProgress);
+  } else if (process.argv.includes("--recovery-only")) {
+    stage="recover app connection under original scope and budget";
+    await runIsolated(verifyProxyRecovery);
+  } else if (process.argv.includes("--assistant-only")) {
+    stage="application recommendations, verification and task measurement";
+    await runIsolated(verifyAppModelAssistant);
   } else if (process.argv.includes("--models-only")) {
     stage="directory search, grouping and model evidence";
     await runIsolated(verifyModelIdentity);
@@ -122,6 +133,10 @@ try {
       if (!process.argv.includes("--workspace-only")) {
         stage="directory search, grouping and model evidence";
         await runIsolated(verifyModelIdentity);
+        stage="application recommendations, verification and task measurement";
+        await runIsolated(verifyAppModelAssistant);
+        stage="recover app connection under original scope and budget";
+        await runIsolated(verifyProxyRecovery);
         await verifyManagement();
       }
     }
@@ -129,9 +144,39 @@ try {
 } catch(error){
   record("failed_stage",stage);console.error("Failed during "+stage+" · "+String(error?.message).split("\n").slice(0,4).join(" ").replace(/abk1_[\da-f]+/gi,"[redacted]"));process.exitCode=1;
 } finally {
-  await browser?.close().catch(()=>{});
-  for(const p of processes.reverse())if(p.exitCode===null&&!p.signalCode){const ended=once(p,"exit");p.kill("SIGTERM");await ended;}
-  fs.rmSync(root,{recursive:true,force:true});
+  // Never publish a pass before browser shutdown, child exit and deletion
+  // of the disposable homes have all completed.
+  const failures=[];
+  async function settle(label,operation){
+    let timer;
+    try {
+      await Promise.race([operation,new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(new Error(label)),15000);
+      })]);
+    } catch { failures.push(label); }
+    finally { clearTimeout(timer); }
+  }
+  if(browser) await settle("browser close",browser.close());
+  for(const p of processes.reverse()) {
+    if(p.exitCode!==null||p.signalCode)continue;
+    const ended=once(p,"exit");
+    p.kill("SIGTERM");
+    await settle("desktop exit",ended);
+    if(p.exitCode===null&&!p.signalCode){
+      p.kill("SIGKILL");
+      await settle("desktop forced exit",ended);
+    }
+  }
+  if(processes.every(p=>p.exitCode!==null||p.signalCode)){
+    fs.rmSync(root,{recursive:true,force:true,maxRetries:3});
+  }
+  const removed=!fs.existsSync(root);
+  record("teardown",{removed,failures});
+  if(!removed||failures.length){
+    console.error("Management cleanup failed",failures);
+    process.exit(1);
+  }
+  if(!process.exitCode)console.log("PASS · "+stage+" · disposable homes removed");
 }
 async function verifyManagement() {
   stage="preview and write a selected-app export";
@@ -313,5 +358,5 @@ async function verifyManagement() {
   await runIsolated(verifyAppFailureReasons);
   stage="local week and month presets";
   await runIsolated(verifyLocalCalendarPresets);
-  console.log("PASS · two desktops, management, app usage, limits, recovery and protected reconnection");
+  stage="two desktops, management, app usage, limits, recovery and protected reconnection";
 }

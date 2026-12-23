@@ -24,6 +24,7 @@ use translate::{error_terminator, messages_request_to_chat, messages_request_to_
 
 use crate::chat;
 use crate::chatgpt::LoginSnapshot;
+use crate::client_connections::recommend::Probe;
 use crate::openrouter;
 use crate::route_plan::{self, Candidate, Credential};
 use crate::state::{ConnectionVersion, GatewayState};
@@ -232,9 +233,32 @@ async fn forward_input(
     client_headers: &HeaderMap,
     input: Input<'_>,
 ) -> Response<Body> {
+    forward_with_probe(state, req, client_headers, input, None).await
+}
+
+pub(crate) async fn verify_model(
+    state: Arc<GatewayState>,
+    req: &MessagesRequest,
+    headers: &HeaderMap,
+    body: &str,
+    probe: &Probe,
+) -> Response<Body> {
+    forward_with_probe(state, req, headers, Input::Messages(body), Some(probe)).await
+}
+
+async fn forward_with_probe(
+    state: Arc<GatewayState>,
+    req: &MessagesRequest,
+    client_headers: &HeaderMap,
+    input: Input<'_>,
+    probe: Option<&Probe>,
+) -> Response<Body> {
     let now = unix_now();
     let started = Instant::now();
     let mut log = RequestLog::new(state.clone(), req, client_headers, now, started);
+    if probe.is_some() {
+        log.decision.purpose = Some("model-check".into());
+    }
     let valid_url = |url: &str| {
         reqwest::Url::parse(url).is_ok_and(|url| {
             matches!(url.scheme(), "http" | "https")
@@ -464,6 +488,12 @@ async fn forward_input(
                 .then(|| route_plan::Block::new(openrouter::RESTRICTED, None))
         },
     );
+    if let Some(p) = probe {
+        plan.ordered.retain(|c| {
+            c.model == p.model && c.manifest.id == p.provider && c.manifest.kind == p.kind
+        });
+        plan.ordered.truncate(1);
+    }
     if !plan.recognized_model {
         let error = ClientError::ModelNotFound;
         log.finish(error.code());
@@ -524,6 +554,9 @@ async fn forward_input(
     let mut dispatch_cost_block = None;
     let mut immediate = plan.ordered.iter();
     let mut deferred = VecDeque::new();
+    // A refused connection applies to every model on that origin. Do not
+    // consume the remaining attempts (or trip the breaker) for each variant.
+    let mut unreachable = Vec::new();
     while let Some((candidate, revisit)) = immediate
         .next()
         .map(|candidate| (candidate, false))
@@ -542,6 +575,13 @@ async fn forward_input(
         }
         let id = &candidate.manifest.id;
         let now = unix_now();
+        if unreachable.contains(&id) {
+            log.skip(
+                candidate,
+                route_plan::Block::new("connection-already-failed", None),
+            );
+            continue;
+        }
         if let Some(block) = state.route_block(id, &candidate.model, now) {
             // A previous attempt may have exhausted this account for every model.
             log.skip(candidate, block);
@@ -630,10 +670,22 @@ async fn forward_input(
                 req,
                 client_headers,
                 input,
-                DispatchIntent::Inference {
-                    pin_login: compact || history_owner.is_some(),
+                if probe.is_some() {
+                    DispatchIntent::Verification
+                } else {
+                    DispatchIntent::Inference {
+                        pin_login: compact || history_owner.is_some(),
+                    }
                 },
                 |connection| {
+                    if let Some(p) = probe {
+                        p.check(
+                            &state,
+                            &connection.version,
+                            &connection.quota_subject,
+                            connection.cli_epoch.as_ref(),
+                        )?;
+                    }
                     if Instant::now() >= deadline {
                         return Err("first-content-timeout");
                     }
@@ -660,7 +712,8 @@ async fn forward_input(
                     }
                     log.compaction_owner = Some(owner);
                     log.compaction_key = compact.then_some(key);
-                    log.start(candidate, connection);
+                    let lease = state.admit_probe(id, &connection.version, unix_now())?;
+                    log.start(candidate, connection, lease);
                     Ok(())
                 },
             ),
@@ -668,6 +721,9 @@ async fn forward_input(
         .await
         .unwrap_or(Err("first-content-timeout"));
         attempts += usize::from(log.active.is_some());
+        if matches!(response, Err("connect-failed")) {
+            unreachable.push(id);
+        }
         let mut response = match response {
             Ok(sent) => sent,
             Err(reason) if COST_BLOCKS.contains(&reason) => {
@@ -882,9 +938,20 @@ async fn forward_input(
                     },
                     Input::Messages(_) | Input::Responses(_) | Input::Compact(_) => message,
                 };
-                reply.cli_delivered();
+                // A verification has no caller continuation. Dropping the lease
+                // ends a parked tool run immediately without executing a tool.
+                let evidence =
+                    probe.map(|p| p.evidence(&message, &log.active_mut().usage, protocol));
+                if probe.is_none() {
+                    reply.cli_delivered();
+                }
                 log.content_ready();
                 log.finish("ok");
+                if let Some(proof) = evidence {
+                    let mut response = Response::new(Body::empty());
+                    response.extensions_mut().insert(proof);
+                    return response;
+                }
                 return json_response(message, id);
             }
             Err(reason) => {
@@ -929,6 +996,20 @@ async fn forward_input(
     if let Some(wait) = plan.retry_after(&state, unix_now()) {
         log.finish("rate-limited");
         return ClientError::RateLimit(wait).response(input);
+    }
+    if let Some(wait) = plan.recovery_wait(&state, &log.skipped, unix_now()) {
+        log.finish("provider-recovering");
+        // Legacy Messages clients omit stream and consume no-candidate as
+        // an SSE terminator. Preserve that wire contract and add the hint.
+        if matches!(input, Input::Messages(_)) && req.stream.is_none() {
+            let mut response =
+                anthropic_error("no candidate provider succeeded: upstream recovering");
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, wait.into());
+            return response;
+        }
+        return ClientError::Recovering(wait).response(input);
     }
     if rejected_by_free_policy {
         log.finish(openrouter::RESTRICTED);
@@ -1289,6 +1370,7 @@ async fn native_count(
 #[derive(Clone, Copy)]
 enum DispatchIntent {
     Inference { pin_login: bool },
+    Verification,
     SourceCheck,
 }
 
@@ -1299,7 +1381,7 @@ impl DispatchIntent {
         candidate: &Candidate,
         headers: &HeaderMap,
     ) -> Result<(), &'static str> {
-        if let Self::Inference { .. } = self {
+        if !matches!(self, Self::SourceCheck) {
             if let Some(reason) = state.cost_block(
                 &candidate.manifest,
                 &candidate.model,
@@ -1310,6 +1392,14 @@ impl DispatchIntent {
             }
         }
         Ok(())
+    }
+}
+
+fn transport_error(error: reqwest::Error) -> &'static str {
+    if error.is_connect() {
+        "connect-failed"
+    } else {
+        "network-error"
     }
 }
 
@@ -1530,6 +1620,17 @@ async fn send(
     intent.check_cost(state, candidate, headers)?;
     on_dispatch(connection)?;
     if let Some(tokens) = chatgpt {
+        if matches!(intent, DispatchIntent::Verification) {
+            return crate::chatgpt::responses_builder(
+                state.http(),
+                &upstream_url(&candidate.manifest.provider.base, path),
+                &tokens,
+            )
+            .body(body)
+            .send()
+            .await
+            .map_err(transport_error);
+        }
         send_chatgpt(
             state,
             &upstream_url(&candidate.manifest.provider.base, path),
@@ -1556,7 +1657,7 @@ async fn send(
             .body(body)
             .send()
             .await
-            .map_err(|_| "network-error")
+            .map_err(transport_error)
     }
 }
 
@@ -1744,7 +1845,7 @@ async fn send_chatgpt(
         .body(body.clone())
         .send()
         .await
-        .map_err(|_| "network-error")?;
+        .map_err(transport_error)?;
     if response.status() != StatusCode::UNAUTHORIZED {
         return Ok(response);
     }
@@ -1763,7 +1864,7 @@ async fn send_chatgpt(
         .body(body)
         .send()
         .await
-        .map_err(|_| "network-error")?;
+        .map_err(transport_error)?;
     response.extensions_mut().insert(fresh);
     Ok(response)
 }
@@ -1937,6 +2038,7 @@ fn streaming_response(
                         {
                             log.note_stream_limit(status, &body);
                         }
+                        log.active_mut().stalled = reply.stalled;
                         "stream-error"
                     } else if incomplete {
                         "incomplete"
@@ -1990,6 +2092,7 @@ struct DispatchedConnection {
 }
 
 struct Attempt {
+    probe: Option<Arc<crate::state::recovery::Probe>>,
     started: Instant,
     id: String,
     model: String,
@@ -2001,6 +2104,7 @@ struct Attempt {
     usage: ReportedUsage,
     connection: Option<DispatchedConnection>,
     stream_limit: Option<HttpFailure>,
+    stalled: bool,
     price_snapshot: Option<ledger::PriceSnapshot>,
     benchmark_snapshot: Option<ledger::PriceSnapshot>,
 }
@@ -2093,8 +2197,14 @@ impl RequestLog {
         }
     }
 
-    fn start(&mut self, candidate: &Candidate, connection: DispatchedConnection) {
+    fn start(
+        &mut self,
+        candidate: &Candidate,
+        connection: DispatchedConnection,
+        probe: Option<Arc<crate::state::recovery::Probe>>,
+    ) {
         self.active = Some(Attempt {
+            probe,
             started: Instant::now(),
             id: candidate.manifest.id.clone(),
             model: candidate.model.clone(),
@@ -2106,6 +2216,7 @@ impl RequestLog {
             usage: ReportedUsage::default(),
             connection: Some(connection),
             stream_limit: None,
+            stalled: false,
             benchmark_snapshot: self
                 .state
                 .benchmark_snapshot(&candidate.manifest.id, &candidate.model),
@@ -2131,7 +2242,8 @@ impl RequestLog {
             attempt.login(),
             attempt.cli_epoch(),
             || {
-                self.state.apply_breaker_failure(&attempt.id, unix_now());
+                self.state
+                    .settle_breaker(&attempt.id, attempt.probe.as_deref(), false, unix_now());
             },
         );
     }
@@ -2196,7 +2308,8 @@ impl RequestLog {
                 }
                 failure.apply_health(&self.state, id, &candidate.model, now);
                 if matches!(status, 408 | 500..=528 | 530..=599) {
-                    self.state.apply_breaker_failure(id, now);
+                    self.state
+                        .settle_breaker(&attempt.id, attempt.probe.as_deref(), false, now);
                 }
             },
         );
@@ -2326,7 +2439,14 @@ impl RequestLog {
             "price_snapshot":price,"benchmark_snapshot":benchmark,
         });
         if outcome != "ok" {
-            entry["reason"] = Value::String(outcome.into());
+            entry["reason"] = Value::String(
+                if attempt.stalled {
+                    "stream-stalled"
+                } else {
+                    outcome
+                }
+                .into(),
+            );
         }
         if let Some(limit) = &attempt.stream_limit {
             // Keep the HTTP handshake and terminal stream outcome intact. Only the
@@ -2358,7 +2478,11 @@ impl RequestLog {
             attempt.login(),
             attempt.cli_epoch(),
             || {
-                if outcome == "ok" {
+                if outcome == "ok"
+                    && self
+                        .state
+                        .settle_breaker(&attempt.id, attempt.probe.as_deref(), true, now)
+                {
                     self.state.apply_success(&attempt.id, now);
                     if let Some(connection) = &attempt.connection {
                         self.state.record_source_success(
@@ -2368,7 +2492,6 @@ impl RequestLog {
                             now,
                         );
                     }
-                    self.state.apply_breaker_success(&attempt.id);
                     if attempt.kind == ProviderKind::Subscription {
                         if let Some(key) = &self.affinity {
                             self.state.record_affinity(
@@ -2382,7 +2505,8 @@ impl RequestLog {
                         }
                     }
                 } else if chosen && outcome == "stream-error" && attempt.stream_limit.is_none() {
-                    self.state.apply_breaker_failure(&attempt.id, now);
+                    self.state
+                        .settle_breaker(&attempt.id, attempt.probe.as_deref(), false, now);
                 }
                 if let (Some(headers), Some(connection)) = (&attempt.headers, &attempt.connection) {
                     observe_quota(
@@ -2532,6 +2656,7 @@ enum ClientError {
     ContextLength,
     RequestTooLarge,
     RateLimit(u64),
+    Recovering(u64),
     Timeout,
 }
 
@@ -2551,6 +2676,7 @@ impl ClientError {
             Self::ContextLength => "context_length_exceeded",
             Self::RequestTooLarge => "request_too_large",
             Self::RateLimit(_) => "rate_limit_exceeded",
+            Self::Recovering(_) => "provider_recovering",
             Self::Timeout => "response_timeout",
         }
     }
@@ -2634,6 +2760,11 @@ impl ClientError {
                 "rate_limit_error",
                 "Compatible providers are waiting for rate or quota limits to reset",
             ),
+            Self::Recovering(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                "Upstream temporarily unavailable. Retry after the indicated delay. 连接恢复中，请稍后重试。",
+            ),
             Self::Timeout => (
                 StatusCode::GATEWAY_TIMEOUT,
                 "api_error",
@@ -2673,7 +2804,7 @@ impl ClientError {
             )
                 .into_response(),
         };
-        if let Self::RateLimit(wait) | Self::Budget(_, wait) = self {
+        if let Self::RateLimit(wait) | Self::Recovering(wait) | Self::Budget(_, wait) = self {
             response
                 .headers_mut()
                 .insert(axum::http::header::RETRY_AFTER, wait.into());

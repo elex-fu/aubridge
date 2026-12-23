@@ -1,3 +1,5 @@
+import { AliasEditor, BatchAliases, useAliases } from "./ModelAliases";
+import { completedTask } from "./TaskStudy";
 import { useMemo, useState, type ReactNode } from "react";
 import type { ModelGroup, ModelFacts, ProviderSourceRow } from "./api";
 import { CopyBtn } from "./CopyButton";
@@ -105,6 +107,9 @@ export function ModelFinder({ providers, groups, preview, onSources }: {
   const [detail, setDetail] = useState<string | null>(null);
   const [tools, setTools] = useState(false);
   const byId = useMemo(() => indexModels(providers, groups), [providers, groups]);
+  const {aliases}=useAliases();
+  const [batch,openBatch]=useState(false);
+  const ids=useMemo(()=>new Set([...byId.values()].filter(m=>!m.group).map(m=>m.id)),[byId]);
   const visible = useMemo(() => [...byId.values()].filter(filters[filter]).sort((a,b) =>
     Number(!!b.group) - Number(!!a.group) || Number(b.ready) - Number(a.ready) || Number(b.confirmed) - Number(a.confirmed) || a.id.localeCompare(b.id)
   ), [byId, filter]);
@@ -113,7 +118,7 @@ export function ModelFinder({ providers, groups, preview, onSources }: {
   const browsing = filter === "全部模型" && !query.trim();
   const connected = browsing ? visible.filter(row => row.ready || row.group) : visible;
   const collapsed = visible.length - connected.length;
-  const matches = rankModels((expanded ? visible : connected).map(row => row.id), query, id => byId.get(id)?.name);
+  const matches = rankModels((expanded ? visible : connected).map(row => row.id), query, id => byId.get(id)?.name, id => ids.has(id) ? aliases.get(id) : undefined);
   const auto = filter === "全部模型" && (!query.trim() || query.trim().toLowerCase() === "aubridge");
   const current = detail !== null ? byId.get(detail) : undefined;
   const inspect = (id: string) => {setTools(false); setDetail(id);};
@@ -128,7 +133,9 @@ export function ModelFinder({ providers, groups, preview, onSources }: {
       <select aria-label="筛选模型" value={filter} onChange={e => {setFilter(e.target.value); setLimit(30); setExpanded(false);}}>
         {Object.keys(filters).map(option => <option key={option}>{option}</option>)}
       </select>
+      <button className="ghost" onClick={()=>openBatch(true)}>管理别名</button>
     </div>
+    {batch&&<BatchAliases ids={ids} reserved={groups.map(g=>g.name)} close={()=>openBatch(false)}/>}
     <div className="finder-summary muted" role="status">{browsing ? "共 " + (visible.length + 1) + " 项" : "找到 " + (matches.length + Number(auto)) + " 项"}
       <span>{matchHint(matches) || (filter.startsWith("支持") ? "至少一个就绪来源明确支持，实际使用前请查看路由。" :
         "来源就绪后，仍需满足应用授权和费用范围。")}</span>
@@ -146,16 +153,17 @@ export function ModelFinder({ providers, groups, preview, onSources }: {
       </li>}
       {matches.slice(0,limit).map(({id}) => {
         const row = byId.get(id)!;
-        const named = row.name && row.name !== id;
+        const title = (!row.group && aliases.get(id)) || row.name;
+        const named = title && title !== id;
         const check = row.conflict || row.missing || (!row.group && !!modelUseHint(id));
         return <li key={id} className="finder-row" data-model={id}>
-          <div className="finder-title"><strong><bdi>{named ? row.name : id}</bdi></strong>
+          <div className="finder-title"><strong><bdi>{named ? title : id}</bdi></strong>
             {named && <small><bdi>{id}</bdi></small>}</div>
           <div className="finder-evidence" data-state={check ? "warning" : row.ready && row.confirmed && !row.group ? "ready" : "unknown"}>
             <span>{description(row)}</span>
             {!row.group && <small>{row.sources.length > 1 ? row.sources.length + " 个来源" : sourceName(row.sources[0].id)}</small>}
           </div>
-          <CopyBtn text={id} id={"复制 ID " + id} label="复制 ID"/>
+          <CopyBtn text={id} id={"复制 ID " + id} label="复制 ID" onCopied={()=>{if(!row.group)completedTask("find");}}/>
           <button className="ghost" aria-label={"查看模型 " + id} onClick={() => inspect(id)}>查看</button>
         </li>;
       })}
@@ -170,8 +178,9 @@ export function ModelFinder({ providers, groups, preview, onSources }: {
       {expanded ? "收起未就绪模型" : "显示另外 " + collapsed + " 个未就绪模型"}
     </button>}
     {detail !== null && <Dialog labelledBy="model-info-title" className="modal-wide model-info" onClose={close}>
-      <div className="modal-header"><h2 id="model-info-title"><bdi>{detail}</bdi></h2><CopyBtn text={detail} label="复制 ID"/></div>
+      <div className="modal-header"><h2 id="model-info-title"><bdi>{detail}</bdi></h2><CopyBtn text={detail} label="复制 ID" onCopied={()=>{if(ids.has(detail))completedTask("find");}}/></div>
       <div className="modal-body">
+        {ids.has(detail)&&<AliasEditor model={detail} ids={ids} reserved={groups.map(g=>g.name)}/>}
         {current?.group && <p>此名称使用自定义分组，成员为 {current.group.members.join("、")}。可在「分组与规则」调整。</p>}
         {current && !current.group && modelUseHint(detail) && <p className="model-use">从 ID 看，{modelUseHint(detail)}。本机预览无法证明它支持聊天，请先核对厂商说明。</p>}
         {current?.conflict && <p className="finder-warning">不同来源对同一 ID 的描述有差异。请逐项核对，能力以实际选中的来源为准。</p>}

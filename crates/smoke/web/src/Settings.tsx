@@ -1,3 +1,4 @@
+import { openTaskStudy } from "./TaskStudy";
 import { useEffect, useRef, useState } from "react";
 import { BuildInfo, SettingsPage, fetchJson, postJson } from "./api";
 import { fmtTime } from "./format";
@@ -195,6 +196,10 @@ export function Settings({ setErr, onOpenSources, onOpenAgents }: { setErr: (s: 
           {!data.wired && <p className="muted">设置存储未接线，暂时无法应用登录来源。</p>}
         </div>
       </section>
+      <div className="settings-secondary-status">
+        <p>使用体验 · <span className="muted">自愿计时，记录只保留在本机</span></p>
+        <button className="ghost" disabled={categoryLocked} onClick={openTaskStudy}>新手任务评测</button>
+      </div>
       <div className="settings-secondary-status">
         <p>与 Codex 共享登录 · <span className="muted">{codexSelected ? data.share_login ? "已开启" : "已关闭" : `Codex 偏好${data.share_login ? "开启" : "关闭"} · 当前不生效`}</span></p>
         <button className="ghost" disabled={categoryLocked} onClick={() => openInfo("share")}>共享登录说明与设置</button>

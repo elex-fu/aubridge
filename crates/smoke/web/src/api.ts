@@ -78,7 +78,12 @@ async function gatewayAccess(signal?: AbortSignal | null): Promise<GatewayAccess
   const core = (window as Window & { __TAURI__?: { core: TauriCore } }).__TAURI__?.core;
   if (!core) throw new Error("请从 aubridge 桌面窗口打开管理页");
   if (!access) {
-    const request = core.invoke<GatewayAccess>("gateway_access");
+    const request = core.invoke<GatewayAccess>("gateway_access").then(session => {
+      const url = new URL(session.endpoint);
+      if (url.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) ||
+          url.href !== url.origin + "/" || url.username || url.password) throw new Error("网关地址无效");
+      return { ...session, endpoint: url.origin };
+    });
     access = request;
     void request.catch(() => { if (access === request) access = undefined; });
   }
@@ -101,11 +106,41 @@ export class ProviderKeyNotSaved extends Error {
   constructor(readonly providerId: string, message: string) { super(message); }
 }
 
+// A desktop restart can rotate the port and admin credential together. Concurrent
+// readers share one bridge refresh. Never replay a write or a model request.
+async function adminResponse(path: string, init?: RequestInit): Promise<Response> {
+  const pending = gatewayAccess(init?.signal);
+  const generation = access;
+  const session = await pending;
+  const send = ({ endpoint, admin_token }: GatewayAccess) => {
+    const headers = new Headers(init?.headers);
+    headers.set("Authorization", "Bearer " + admin_token);
+    return fetch(endpoint + path, { ...init, headers, redirect: "error" });
+  };
+  const safeRead = (init?.method ?? "GET").toUpperCase() === "GET" && init?.body == null &&
+    path.startsWith("/admin/") && !/[?&]sample=1(?:&|$)/.test(path);
+  let response: Response | undefined;
+  let failure: unknown;
+  try {
+    response = await send(session);
+    if (response.status !== 401) return response;
+  } catch (e) {
+    if (init?.signal?.aborted || !(e instanceof TypeError)) throw e;
+    failure = e;
+  }
+  if (access === generation) resetGatewayAccess();
+  if (safeRead) {
+    const fresh = await gatewayAccess(init?.signal);
+    if (fresh.endpoint !== session.endpoint || fresh.admin_token !== session.admin_token) {
+      return send(fresh);
+    }
+  }
+  if (response) return response;
+  throw failure;
+}
+
 export async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const { endpoint, admin_token } = await gatewayAccess(init?.signal);
-  const headers = new Headers(init?.headers);
-  headers.set("Authorization", "Bearer " + admin_token);
-  const r = await fetch(endpoint + path, { ...init, headers, redirect: "error" });
+  const r = await adminResponse(path, init);
   if (!r.ok) {
     const failure = await r.json().catch(() => null);
     const error = failure?.error;
@@ -117,6 +152,10 @@ export async function fetchJson<T>(path: string, init?: RequestInit): Promise<T>
       throw new ProviderKeyNotSaved(failure.id, message + syncIssue);
     }
     throw new Error(message + syncIssue);
+  }
+  if (init?.method === "POST" && (/^\/admin\/providers\/[^/]+\/catalog(?:-selection)?$/.test(path) ||
+      path.startsWith("/admin/client-connections") && !path.endsWith("/model-check"))) {
+    window.dispatchEvent(new Event("aubridge:catalog-change"));
   }
   return r.json() as Promise<T>;
 }

@@ -1,0 +1,184 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+export async function verifyProxyRecovery({start,btn,record,shot}) {
+  const h=await start("recovery");
+  await h.authorize();
+  const {page,admin,req,session,home}=h;
+  const errors=[];
+  page.on("pageerror", e=>errors.push(e.name));
+  const app="client-connections/recovery-app", target=app+"/magpie";
+  const {secret}=await admin("client-connections",{id:"recovery-app",name:"Magpie 恢复演练",allowed_models:["sonnet","haiku"]});
+  const config=path.join(home,".config","magpie","providers.json");
+  fs.mkdirSync(path.dirname(config),{recursive:true});
+  const original='{"providers":[{"id":"unrelated","key":"unrelated-key"}],"huge":123456789012345678901234567890}';
+  fs.writeFileSync(config,original,{mode:0o600});
+  const read=()=>fs.readFileSync(config,"utf8");
+  const current=()=>JSON.parse(read()).providers[1];
+  const review=async()=>{
+    const r=await admin(target);
+    assert(!JSON.stringify(r).includes(secret) && !JSON.stringify(r).includes("unrelated-key"));
+    return r;
+  };
+  const request=(r,o=r.recovery.options[0])=>({action:o.action,model:o.model,
+    fingerprint:o.fingerprint,expected_revision:r.revision});
+  const refused=async body=>{
+    const before=read();
+    const r=await req("/admin/"+target,session.admin_token,body);
+    assert.equal(r.status,409);
+    assert(read()===before);
+  };
+  const first=await admin(target+"?model=sonnet");
+  await admin(target,{secret,action:"add",model:"sonnet",expected_revision:first.revision,fingerprint:first.preview.fingerprint});
+  const initial=read();
+  const ready=await review();
+  assert.equal(ready.recovery.current_available,true);
+  assert.deepEqual(ready.recovery.options.map(o=>o.model),["haiku"]);
+  assert.equal((await req("/admin/"+target,secret,request(ready))).ok,false);
+  await refused({...request(ready),model:"opus"});
+  await refused({...request(ready),action:"undo"});
+  await refused({...request(ready),secret});
+  await admin("providers/claude-cli/pause",{paused:true});
+  await refused(request(ready));
+  assert.equal((await review()).recovery.options.length,0);
+  await admin("providers/claude-cli/pause",{paused:false});
+  const budget=await admin(app+"/budget");
+  await admin(app+"/budget",{expected_revision:budget.revision,policy:{...budget.policy,daily_calls:5}});
+  await refused(request(ready));
+  const scope=(revision,models)=>admin(app+"/models",{mode:"selected",expected_revision:revision,models});
+  await scope(1,["haiku"]);
+  const narrowed=await review();
+  assert.equal(narrowed.recovery.current_available,false);
+  assert.deepEqual(narrowed.recovery.options.map(c=>c.model),["haiku"]);
+  await refused(request(ready));
+  assert(read()===initial);
+  record("recovery_checks",{scope:true,budget:true,source:true,stale:true,foreign_keys_hidden:true});
+  // Simulate an old desktop session on the first preview. Only the native bridge
+  // can supply its replacement. No credentials are recorded in the evidence.
+  await page.addInitScript(()=>{
+    const originalFetch=window.fetch;
+    let armed=true;
+    window.staleReads=0;window.retriedReads=0;window.testWrites=0;
+    window.fetch=async (input,init)=>{
+      const magpie=String(input).endsWith("/admin/client-connections/recovery-app/magpie");
+      if (magpie && init?.method==="POST" && window.loseWrite) {
+        window.testWrites++;
+        throw new TypeError("test transport loss");
+      }
+      if (magpie && new URL(input).hostname==="localhost" && !init?.method)window.retriedReads++;
+      if (armed && magpie && (!init?.method || init.method==="GET")){
+        armed=false;window.staleReads++;
+        const core=window.__TAURI__.core;
+        const invoke=core.invoke;
+        core.invoke=async command=>{
+          if(command!=="gateway_access")return invoke(command);
+          window.refreshes=(window.refreshes||0)+1;
+          const session=await invoke(command);
+          return {...session,endpoint:session.endpoint.replace("127.0.0.1","localhost")};
+        };
+        return new Response("{}",{status:401});
+      }
+      return originalFetch(input,init);
+    };
+  });
+  await h.open();
+  const d=page.getByRole("dialog");
+  const panel=d.getByRole("region",{name:"Magpie 连接检查"});
+  const open=async()=>{
+    await page.locator(".client-registry li").filter({hasText:"Magpie 恢复演练"}).getByRole("button",{name:/^查看连接/}).click();
+    await btn(d,"连接与 Key").click();
+  };
+  await open();
+  const check=async()=>{
+    await btn(d,"检查并修复 Magpie").click();
+    await panel.waitFor();
+    assert(!(await panel.innerText()).includes(secret));
+  };
+  await check();
+  await panel.getByText("原模型暂时不可用").waitFor();
+  assert(await d.locator(".client-first-message").isHidden());
+  assert(await btn(d,"换发访问凭据").isHidden());
+  assert(await panel.evaluate(el=>el===document.activeElement));
+  assert.equal(await page.evaluate(()=>window.staleReads),1);
+  assert.equal(await page.evaluate(()=>window.retriedReads),1);
+  assert.equal(await page.evaluate(()=>window.refreshes),1);
+  await btn(panel,"取消预览").click();
+  await d.locator(".client-first-message").waitFor();
+  assert(await btn(d,"检查并修复 Magpie").evaluate(el=>el===document.activeElement));
+  assert(read()===initial);
+  await check();
+  await page.evaluate(()=>{ window.loseWrite=true; });
+  await btn(panel,"确认切换模型").click();
+  await d.getByText(/无法确认配置|未收到写入结果/).waitFor();
+  assert.equal(await page.evaluate(()=>window.testWrites),1);
+  assert(read()===initial);
+  await page.evaluate(()=>{ window.loseWrite=false; });
+  record("session_refresh",{stale_read_retried_once:true,write_never_replayed:true});
+  await check();
+  fs.writeFileSync(config,initial+" ");
+  await btn(panel,"确认切换模型").click();
+  await d.getByText(/配置或凭据已变化/).waitFor();
+  assert(read()===initial+" ");
+  await page.setViewportSize({width:760,height:530});
+  await check();
+  await panel.scrollIntoViewIfNeeded();
+  assert(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  await shot(page,"recovery-preview");
+  await btn(panel,"确认切换模型").click();
+  await d.getByText(/已更新 Magpie · haiku/).waitFor();
+  assert(current().key===secret);
+  assert.deepEqual(current().models,["haiku"]);
+  const restricted=await review();
+  assert(restricted.recovery.undo_blocked && restricted.recovery.options.length===0);
+  await refused({...request(narrowed),action:"undo",model:"sonnet"});
+  await btn(d,"关闭").click();
+  await scope(2,["sonnet","haiku"]);
+  await page.reload();
+  await open();
+  await check();
+  await btn(panel,"预览恢复上次模型").click();
+  await btn(panel,"确认恢复上次模型").scrollIntoViewIfNeeded();
+  await shot(page,"recovery-undo");
+  await btn(panel,"确认恢复上次模型").click();
+  await d.getByText(/已恢复上次模型 · sonnet/).waitFor();
+  assert(read()===initial+" ");
+  assert(!(await review()).recovery.options.some(o=>o.action==="undo"));
+  await btn(d,"重新检查或撤回更改").click();
+  await btn(panel,"预览切换模型").click();
+  await btn(panel,"取消预览").click();
+  assert(read()===initial+" ");
+  const preview=await review();
+  await btn(d,"换发访问凭据").click();
+  const rotating=page.waitForResponse(r=>r.request().method()==="POST" && r.url().endsWith("/rotate"));
+  await btn(page,"确认换发").click();
+  const replacement=(await (await rotating).json()).secret;
+  assert(replacement && replacement!==secret);
+  await refused(request(preview));
+  const rotated=await review();
+  assert.equal(rotated.recovery.block,"magpie-key-changed");
+  assert.equal(rotated.recovery.options.length,0);
+  assert.equal(rotated.recovery.refresh.action,"refresh");
+  await refused({...request(rotated,rotated.recovery.refresh),secret});
+  const other=await admin("client-connections",{id:"another-key",name:"另一个应用"});
+  await refused({...request(rotated,rotated.recovery.refresh),secret:other.secret});
+  await d.getByLabel("要填写的客户端").selectOption("magpie");
+  await btn(d,"一键接入 Magpie").click();
+  const update=d.getByRole("region",{name:"Magpie 凭据更新预览"});
+  await update.waitFor();
+  assert(!(await update.innerText()).includes(replacement));
+  assert(current().key===secret);
+  await shot(page,"recovery-key");
+  await btn(update,"确认更新 Magpie 凭据").click();
+  await d.getByText(/已更新 Magpie 凭据/).waitFor();
+  assert(current().key===replacement);
+  assert.deepEqual(current().models,["sonnet"]);
+  const refreshed=await review();
+  assert.equal(refreshed.recovery.block,null);
+  assert.equal(refreshed.recovery.refresh,null);
+  await admin(target,{action:"remove",fingerprint:refreshed.preview.fingerprint,expected_revision:refreshed.revision});
+  assert(read()===original+" ");
+  assert.equal(h.count(),0);
+  assert.deepEqual(errors,[]);
+  record("recovery_result",{changed:true,undo_after_reload:true,undo_scope_enforced:true,rotation_updated:true,foreign_or_expired_key_refused:true,kept_foreign_bytes:true,inference_dispatches:0});
+}

@@ -27,6 +27,7 @@ pub(crate) mod pricing;
 mod provider_key;
 #[path = "quota.rs"]
 pub(crate) mod quota;
+pub(crate) mod recovery;
 #[path = "request_body.rs"]
 pub(crate) mod request_body;
 pub use request_body::{UpdateActivityLease, UpdateMaintenanceLease};
@@ -54,6 +55,9 @@ pub struct GatewayState {
     token: String,
     admin_token: String,
     desktop_test_token: String,
+    pub(crate) model_changes: crate::client_connections::changes::Changes,
+    recovery_probes: recovery::Probes,
+    pub(crate) model_checks: crate::client_connections::recommend::Tickets,
     pub(crate) client_connections: RwLock<crate::client_connections::Registry>,
     desktop_access: bool,
     pub(crate) ledger: Option<std::sync::Mutex<ledger::Ledger>>,
@@ -292,7 +296,11 @@ impl GatewayState {
                     .save_provider_catalog("openrouter", &json)
                     .map_err(|_| catalog::Issue::Storage)?;
             }
+            let previous = catalog.view(crate::upstream::unix_now());
             self.apply_openrouter_catalog(&snapshot);
+            if previous.fetched_at.is_some() {
+                self.model_changes.public(&previous.models, &snapshot);
+            }
             Ok(snapshot)
         });
         catalog.complete(result);
@@ -1706,6 +1714,9 @@ impl GatewayState {
             desktop_test_token: crate::runtime::random_token()
                 .map(|token| format!("abt1_{token}"))
                 .expect("initialize desktop inference credential"),
+            model_changes: Default::default(),
+            recovery_probes: Default::default(),
+            model_checks: Default::default(),
             client_connections: Default::default(),
             desktop_access: false,
             ledger: None,
@@ -2496,26 +2507,6 @@ impl GatewayState {
         let mut providers = self.providers.write().expect("providers lock");
         if let Some(state) = providers.get_mut(id) {
             *state = router::rest::apply_sample_reset(state, reset_at);
-        }
-        drop(providers);
-        self.mark_dirty(id);
-    }
-
-    /// 熔断失败计数(§8.1:5xx/408/网络失败;调用方已按状态码过滤)。
-    pub fn apply_breaker_failure(&self, id: &str, now: u64) {
-        let mut providers = self.providers.write().expect("providers lock");
-        if let Some(state) = providers.get_mut(id) {
-            state.breaker = router::breaker::record_failure(&state.breaker, now);
-        }
-        drop(providers);
-        self.mark_dirty(id);
-    }
-
-    /// 熔断成功恢复计数(半开 2 成关闭,closed 清计数)。
-    pub fn apply_breaker_success(&self, id: &str) {
-        let mut providers = self.providers.write().expect("providers lock");
-        if let Some(state) = providers.get_mut(id) {
-            state.breaker = router::breaker::record_success(&state.breaker);
         }
         drop(providers);
         self.mark_dirty(id);

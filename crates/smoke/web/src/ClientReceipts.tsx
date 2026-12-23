@@ -1,3 +1,4 @@
+import { studyConnection } from "./TaskStudy";
 import { ReceiptDiagnosis } from "./ClientDiagnosis";
 import { useEffect, useRef, useState, type Ref } from "react";
 import { fetchJson, type DecisionRow, type ValueEstimate } from "./api";
@@ -27,6 +28,10 @@ export async function readHistory(client: string, signal: AbortSignal, filters: 
       page.requests.some(row => row.client_id !== client || !row.request_id) ||
       (filters.request_id && (!Array.isArray(page.usage) || page.requests.some(row => row.request_id !== filters.request_id)))) {
     throw new Error("无法读取这份连接的回执");
+  }
+  if(page.requests.some(row=>row.outcome==="ok"&&row.provider&&row.request_path&&
+    (["/v1/messages","/v1/chat/completions","/v1/responses"].includes(row.request_path)||row.request_path.endsWith(":generateContent")||row.request_path.endsWith(":streamGenerateContent")))){
+    studyConnection(client,"receipt");
   }
   return { ...page, requests: page.requests };
 }
@@ -159,7 +164,7 @@ export function ClientReceipts({ client, name, disabled, onSources, onAppCosts, 
         if (request.signal.aborted || ended) return;
         setRows(page.requests); setBefore(page.next ?? null); setStatus("ready");
         if (!observe) return;
-        const ids = page.requests.map(row => row.request_id!);
+        const ids = page.requests.filter(row=>row.request_path!=="/v1/aubridge/verify-model").map(row => row.request_id!);
         if (!baseline || (baseline.size === 0 && !ids.length)) {
           baseline = new Set(ids);
           setMessage(`请切到「${name}」发一条消息。正在等待这份连接的新回执…`);
@@ -216,7 +221,7 @@ export function ClientReceipts({ client, name, disabled, onSources, onAppCosts, 
     {!rows.length && status === "ready" && <p>尚未找到这份连接的调用回执。只读取模型列表不会产生消息回执。若应用显示 401，请核对应用专属凭据。若发消息失败，请先查看模型检查结果，再刷新回执。</p>}
     {!!rows.length && <ul className="client-receipts">{rows.map(row => <li key={row.request_id}>
       <button className="ghost" aria-pressed={selected === row.request_id} onClick={() => showRequest(row.request_id!)}>
-        {newIds.has(row.request_id!) && <strong>新回执 · </strong>}{fmtTime(row.ts)} · {outcomeLabel(row.outcome)} · {row.provider || "来源未记录"} <code>{row.request_id}</code>
+        {row.request_path==="/v1/aubridge/verify-model"&&<strong>模型验证 · </strong>}{newIds.has(row.request_id!) && <strong>新回执 · </strong>}{fmtTime(row.ts)} · {outcomeLabel(row.outcome)} · {row.provider || "来源未记录"} <code>{row.request_id}</code>
       </button>
     </li>)}</ul>}
     {before && <button className="ghost" disabled={watching || status === "loading"} onClick={() => void older()}>读取更早的回执</button>}

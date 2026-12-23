@@ -130,6 +130,60 @@ async function checkCurrent({p,host,actual,grant,detail,pick,shot,record,calls,f
     unchanged_local_policy:true,ui_inference_posts:inferenceRequests,ui_upstream_dispatches:0});
 }
 
+// Optional wall-clock check. Exercise the real desktop transport, recurring
+// upstream comments and both response formats, without advancing Tokio time.
+export async function verifyStreamProgress({start,record}) {
+  const host=await start("stream-progress",prepareOldInstall);
+  const calls=[];
+  const server=http.createServer(async(req,res)=>{
+    let data="";
+    for await (const chunk of req) data+=chunk;
+    const {model}=JSON.parse(data);
+    calls.push(model);
+    res.setHeader("content-type","text/event-stream");
+    res.write('data: {"choices":[{"index":0,"delta":{"content":"partial reply"}}]}\n\n');
+    const timer=setInterval(()=>res.write(": upstream heartbeat\n\n"),2000);
+    res.on("close",()=>clearInterval(timer));
+  });
+  server.listen(0,"127.0.0.1");
+  await once(server,"listening");
+  try {
+    const models=["heartbeat-chat","heartbeat-messages"];
+    for(const id of ["progress-first","progress-second"]){
+      await host.admin("providers",{id,models,key,base:"http://127.0.0.1:"+server.address().port+"/"+id+"/v1"});
+    }
+    assert.equal((await host.admin("client-connections")).mode,"compat");
+    const exercise=async(path,model)=>{
+      const start=performance.now();
+      const response=await fetch(host.session.endpoint+path,{
+        method:"POST",signal:AbortSignal.timeout(120000),
+        headers:{"Content-Type":"application/json",Authorization:"Bearer aubridge"},
+        body:JSON.stringify({model,stream:true,max_tokens:16,messages:[{role:"user",content:prompt}]})
+      });
+      assert.equal(response.status,200);
+      const id=response.headers.get("x-aubridge-request-id");
+      assert(id);
+      const body=await response.text();
+      const elapsed=Math.round(performance.now()-start);
+      assert.match(body,/partial reply/);
+      assert.match(body,path==="/v1/messages"?/event: error[\s\S]*message_stop/:/upstream_stream_error[\s\S]*\[DONE\]/);
+      assert(elapsed>=89000 && elapsed<110000,"unexpected stream duration "+elapsed);
+      const receipts=await host.admin("gateway?request_id="+encodeURIComponent(id));
+      const row=receipts.requests.find(r=>r.request_id===id);
+      assert.equal(row?.outcome,"stream-error");
+      assert.equal(row.attempts.length,1);
+      assert.equal(row.attempts[0].reason,"stream-stalled");
+      return {path,elapsed_ms:elapsed,attempts:row.attempts.length,reason:row.attempts[0].reason};
+    };
+    const results=await Promise.all([exercise("/v1/chat/completions",models[0]),exercise("/v1/messages",models[1])]);
+    assert.deepEqual([...calls].sort(),models);
+    record("heartbeat_recovery",{results,upstream_requests:calls.length,automatic_replays:0});
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+}
+
 export async function verifyReceiptSourceDiagnostics({start, record, shot, until, baseline = false}) {
   const host = await start("source-receipts", prepareOldInstall);
   const calls = [];
