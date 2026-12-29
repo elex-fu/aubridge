@@ -10,12 +10,16 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 mod analytics;
 mod receipt_reasons;
-pub use analytics::{AnalyticsContext, AnalyticsError, AnalyticsReport, AnalyticsWindow};
+pub use analytics::{
+    AnalyticsContext, AnalyticsError, AnalyticsReport, AnalyticsSession, AnalyticsSessionFilter,
+    AnalyticsSessionPage, AnalyticsWindow,
+};
 pub use receipt_reasons::valid_failure_reason;
 
 mod client_auth_contract;
 pub mod client_budget;
 mod client_connections;
+mod model_checks;
 pub use client_auth_contract::{
     client_auth_requirements, CLIENT_COST_CONTRACT, CLIENT_EXPIRY_CONTRACT, CLIENT_MODEL_CONTRACT,
     CLIENT_PAUSE_CONTRACT, CLIENT_WEEKLY_BUDGET_CONTRACT, REGISTERED_AUTH_CONTRACT,
@@ -24,6 +28,7 @@ pub use client_connections::{
     ClientConnection, ClientConnectionError, ClientConnectionRecord, CopyClientProtection,
     PendingClientMigration, ProfileTarget,
 };
+pub use model_checks::ModelCheckReceipt;
 mod quota;
 mod session;
 mod validation;
@@ -117,6 +122,10 @@ pub struct DecisionFilter<'a> {
     pub failure_reason: Option<&'a str>,
     pub kind: Option<&'a str>,
     pub model: Option<&'a str>,
+    pub requested_model: Option<&'a str>,
+    pub served_model: Option<&'a str>,
+    /// Inbound API family, independent of the protocol used by an upstream attempt.
+    pub protocol: Option<&'a str>,
     /// Exclusive cursor ordered by (timestamp, rowid).
     pub before: Option<(u64, i64)>,
 }
@@ -668,6 +677,16 @@ impl Ledger {
                AND (?15 IS NULL OR {reason_sql} = ?15)
                AND ts <= ?4 AND (?5 IS NULL OR (ts, rowid) < (?4, ?5))
                AND (?8 IS NULL OR model = ?8 OR served_model = ?8)
+               AND (?16 IS NULL OR model = ?16)
+               AND (?17 IS NULL OR served_model = ?17)
+               AND (?18 IS NULL OR CASE
+                    WHEN NULLIF(trim(request_path), '') IS NULL THEN 'unknown'
+                    WHEN request_path IN ('/v1/messages', '/v1/messages/count_tokens') THEN 'messages'
+                    WHEN request_path = '/v1/chat/completions' THEN 'chat_completions'
+                    WHEN request_path IN ('/v1/responses', '/v1/responses/compact') THEN 'responses'
+                    WHEN request_path = '/v1/aubridge/verify-model' THEN 'verify_model'
+                    WHEN request_path GLOB '/v1beta/models/*' THEN 'gemini'
+                    ELSE 'other' END = ?18)
                AND {request_predicate}
                AND (?11 IS NULL OR session_id = ?11)
                AND (?9 IS NULL OR provider = ?9 OR EXISTS (
@@ -707,6 +726,9 @@ impl Ledger {
                 bounds.map(|range| range.1),
                 filter.client_id,
                 filter.failure_reason,
+                filter.requested_model,
+                filter.served_model,
+                filter.protocol,
             ],
             |row| {
                 Ok((

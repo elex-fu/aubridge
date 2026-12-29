@@ -58,6 +58,7 @@ pub struct GatewayState {
     pub(crate) model_changes: crate::client_connections::changes::Changes,
     recovery_probes: recovery::Probes,
     pub(crate) model_checks: crate::client_connections::recommend::Tickets,
+    pub(crate) model_bindings: crate::client_connections::evidence::Bindings,
     pub(crate) client_connections: RwLock<crate::client_connections::Registry>,
     desktop_access: bool,
     pub(crate) ledger: Option<std::sync::Mutex<ledger::Ledger>>,
@@ -1193,10 +1194,10 @@ impl GatewayState {
         }
     }
 
-    pub(crate) async fn refresh_claude_cli(&self) {
+    pub(crate) async fn refresh_claude_cli(&self) -> Result<(), &'static str> {
         self.claude_cli
             .refresh(|| !self.provider_paused(crate::claude_cli::ID))
-            .await;
+            .await
     }
 
     pub(crate) fn provider_paused(&self, id: &str) -> bool {
@@ -1717,6 +1718,7 @@ impl GatewayState {
             model_changes: Default::default(),
             recovery_probes: Default::default(),
             model_checks: Default::default(),
+            model_bindings: Default::default(),
             client_connections: Default::default(),
             desktop_access: false,
             ledger: None,
@@ -1893,6 +1895,19 @@ impl GatewayState {
             pending.remove(0);
         }
         pending.push(request);
+    }
+
+    /// Call while holding the ledger lock, preserving the ledger -> pending lock order.
+    /// A failed flush must not make an older passing check look like the latest result.
+    pub(crate) fn model_check_history_ready(&self, client: &str, model: Option<&str>) -> bool {
+        self.pending_requests.lock().is_ok_and(|pending| {
+            !pending.iter().any(|request| {
+                let row = &request.decision;
+                row.client_id.as_deref() == Some(client)
+                    && row.request_path.as_deref() == Some("/v1/aubridge/verify-model")
+                    && model.is_none_or(|model| row.model == model)
+            })
+        })
     }
 
     pub(crate) fn clear_request_history(&self) -> Result<usize, String> {

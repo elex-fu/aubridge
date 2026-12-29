@@ -19,6 +19,7 @@ use crate::state::GatewayState;
 mod batch;
 mod budget;
 pub(crate) mod changes;
+pub(crate) mod evidence;
 mod installed;
 mod magpie;
 mod migration;
@@ -342,6 +343,10 @@ pub(crate) fn routes(state: Arc<GatewayState>) -> Router {
         .route(
             "/admin/client-connections/{id}/model-check",
             post(recommend::prepare),
+        )
+        .route(
+            "/admin/client-connections/{id}/model-evidence",
+            get(evidence::read),
         )
         .route_layer(from_fn_with_state(state.clone(), require_admin))
         .route("/v1/aubridge/verify-model", post(recommend::verify))

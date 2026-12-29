@@ -44,6 +44,62 @@ pub(crate) async fn read(
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct SessionsQuery {
+    start: String,
+    end: String,
+    agent: Option<String>,
+    session_id: Option<String>,
+    before: Option<String>,
+    limit: Option<u32>,
+}
+
+pub(crate) async fn sessions(
+    state: Arc<GatewayState>,
+    headers: HeaderMap,
+    query: Result<Query<SessionsQuery>, QueryRejection>,
+) -> Response<Body> {
+    if !state.is_valid_admin_key(security::caller_key(&headers).as_deref()) {
+        return error_response(StatusCode::UNAUTHORIZED, "admin key required");
+    }
+    let Ok(Query(query)) = query else {
+        return error(ledger::AnalyticsError::Invalid);
+    };
+    let before = match query.before.as_deref() {
+        Some(value) => match crate::history_cursor(value) {
+            Some(cursor) => Some(cursor),
+            None => return error(ledger::AnalyticsError::Invalid),
+        },
+        None => None,
+    };
+    match tokio::task::spawn_blocking(move || {
+        state
+            .ledger
+            .as_ref()
+            .ok_or(ledger::AnalyticsError::Storage)?
+            .lock()
+            .map_err(|_| ledger::AnalyticsError::Storage)?
+            .analytics_sessions(
+                &query.start,
+                &query.end,
+                ledger::AnalyticsSessionFilter {
+                    agent: query.agent.as_deref(),
+                    session_id: query.session_id.as_deref(),
+                    before,
+                    limit: query.limit.unwrap_or(20),
+                },
+                crate::upstream::unix_now(),
+            )
+    })
+    .await
+    {
+        Ok(Ok(page)) => ([("cache-control", "no-store")], Json(page)).into_response(),
+        Ok(Err(failure)) => error(failure),
+        Err(_) => error(ledger::AnalyticsError::Storage),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ReceiptsQuery {
     start: String,
     end: String,

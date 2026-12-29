@@ -2,60 +2,20 @@ import { useEffect, useRef, useState } from "react";
 import { fetchJson, type DecisionRow, type ModelGroupPreview } from "./api";
 import type { Registry } from "./ClientConnections";
 import { clientStatus } from "./client-access";
-import { projectTrace } from "./Proxy";
+import { diagnoseReceipt, local, unknown, type Finding } from "./receipt-diagnosis";
 import { fmtRouteReason, fmtTime } from "./format";
 
-type Finding = { area: string; fact: string; advice: string; section?: 1 | 2 | 3 };
-const local = (fact: string, advice: string, section?: 1 | 2): Finding => ({ area: "本机网关", fact, advice, section });
-const source = (fact: string, advice: string): Finding => ({ area: "模型来源", fact, advice, section: 2 });
-const client = (fact: string, advice: string): Finding => ({ area: "客户端设置", fact, advice });
-const unknown = (fact: string): Finding => ({ area: "需要更多信息", fact, advice: "重新等待回执，再从原应用发一条短消息。", section: 3 });
-
-function diagnose(row: DecisionRow): Finding {
-  const { attempts, skipped } = projectTrace(row);
-  const outcome = row.outcome;
-  if (outcome === "ok") {
-    const recovered = attempts?.some(a => a.chosen !== true && ((a.status != null && a.status >= 400) ||
-      ["network-error","connect-failed","stream-error","first-content-timeout"].includes(a.reason ?? ""))) ||
-      skipped?.some(s => s.reason === "circuit-open" || s.reason === "circuit-probing");
-    return { area: recovered ? "已自动恢复" : "网关已完成", fact: recovered ? "已绕过故障来源，这次请求已完成。" : "本机记录为成功。",
-      advice: "请在原应用核对回复，无需重复发送。" };
-  }
-  if (outcome === "provider-recovering") {
-    const retry = Math.min(...(skipped ?? []).filter(s => s.reason === "circuit-open" && s.retry_at).map(s => Number(s.retry_at)));
-    const wait = Number.isFinite(retry) && retry > Date.now()/1000 ? "预计 " + fmtTime(retry) + " 后可重试。" : "请稍后再试。";
-    return source("可用来源正在恢复，网关已暂停重复尝试。", wait + "无需更换应用 Key。");
-  }
-  if (outcome === "client-model-denied") return client("请求模型超出了此应用的授权范围。", "把获准的模型 ID 填回客户端，再发一条消息。");
-  if (["invalid-body", "invalid-encoding", "unsupported-encoding", "request-too-large"].includes(outcome))
-    return client(fmtRouteReason(outcome) + "。", "请核对接口类型或缩短输入。");
-  if (["client-call-limit", "client-token-limit", "client-usage-pending", "client-usage-unknown", "client-budget-unavailable"].includes(outcome))
-    return local("应用用量保护拦截了这次请求。", "先确认用量和重置时间，保留现有 Key。", 1);
-  if (outcome.startsWith("cost-")) return local("这次调用未通过费用规则。", "检查应用和全局费用范围。", 2);
-  if (outcome === "gateway-busy") return local("本机请求已满。", "等待其他请求完成后再试。");
-  if (outcome === "cancelled") return unknown("请求已取消，无法据此认定故障。");
-  const last = attempts?.[attempts.length - 1];
-  if (last && Array.isArray(row.attempts) && attempts?.length === row.attempts.length) {
-    if (last.reason === "connect-failed") return source("网关没能连上模型来源。", "先检查网络或该来源的地址，保留应用 Key。");
-    if (last.reason === "stream-stalled") return source("回复中途连续 90 秒没有新内容。", "已停止等待。请先核对收到的内容和用量，再决定是否继续。");
-    if (last.stream_limit_reason) return source("来源在回复途中报告限制。", "检查来源的额度和恢复时间。");
-    if (last.status === 401 || last.status === 403) return source("最后一个来源返回 HTTP " + last.status + "。", "核对该来源的登录、厂商凭据和模型权限，保留应用 Key。");
-    if (last.status === 402 || last.status === 429) return source("最后一个来源返回 HTTP " + last.status + "。", "核对账号额度或限速，暂缓重试。");
-    if (last.status != null && last.status >= 500 && last.status < 600)
-      return source("最后一个来源返回 HTTP " + last.status + "。", "稍后重试，或核对其他可用来源。");
-    if (last.status === 400 || last.status === 422) return unknown("来源拒绝了请求内容，请核对模型和接口兼容性。");
-  }
-  if (Array.isArray(row.attempts) && row.attempts.length === 0 && skipped?.length)
-    return local("路由跳过了候选，本次没有向来源发送。", "展开调用路径，核对当时跳过的原因。", 2);
-  if (outcome === "no-candidate") return local("没有匹配的候选模型。", "检查模型、费用和可用来源。", 2);
-  return unknown("本次回执不足以确认故障位置。");
-}
-
-export function ReceiptDiagnosis({ row }: { row: DecisionRow }) {
-  const finding = diagnose(row);
+export function ReceiptDiagnosis({ row,onSources,onAppCosts,onConnection }: { row: DecisionRow;
+  onSources?:()=>void;onAppCosts?:()=>void;onConnection?:()=>void;
+}) {
+  const finding = diagnoseReceipt(row);
   if (finding.area === "网关已完成") return null;
+  const action=finding.area==="模型来源"?onSources:finding.area==="客户端设置"?
+    (row.outcome==="client-model-denied"?onAppCosts:onConnection):finding.section===2?onAppCosts:undefined;
+  const label=finding.area==="模型来源"?"检查故障来源":finding.area==="客户端设置"&&row.outcome!=="client-model-denied"?"检查应用连接":"检查模型与费用范围";
   return <div className="diagnosis-line" role="group" aria-label="回执诊断">
     <strong>{finding.area}</strong><span>{finding.fact}{finding.advice}</span>
+    {action&&<button type="button" className="ghost" onClick={action}>{label}</button>}
   </div>;
 }
 
@@ -90,7 +50,7 @@ async function inspect(id: string, signal: AbortSignal): Promise<Finding> {
   const receipt = page.requests?.[0];
   if (page.history_status !== "available" || receipt?.client_id !== id || receipt.request_id !== last.request_id)
     return unknown("本机预检有候选，但最近回执不可核实。");
-  const result = diagnose(receipt);
+  const result = diagnoseReceipt(receipt);
   return { ...result, fact: "最近回执 · " + fmtTime(receipt.ts) + "。" + result.fact, section: result.section ?? 3 };
 }
 

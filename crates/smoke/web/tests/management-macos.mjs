@@ -13,9 +13,19 @@ import { verifyAppLimitActions } from "./app-limit-actions.mjs";
 import { verifyProtectionProfiles } from "./protection-profiles.mjs";
 import { verifyClientControl } from "./client-control.mjs";
 import { verifyPersonalWorkspace } from "./personal-workspace.mjs";
-import { verifyInstalledAgents } from "./installed-agents.mjs";
+import { verifyInstalledAgents, verifyInstalledAgentsRecovery } from "./installed-agents.mjs";
+import { verifyModelScopeRecovery } from "./model-scope-recovery.mjs";
+import { verifyRegistryRecovery } from "./registry-recovery.mjs";
+import { verifyBudgetReadRecovery } from "./budget-read-recovery.mjs";
+import { verifyProxyHistoryRecovery } from "./proxy-history-recovery.mjs";
+import { verifyProxyTestRecovery } from "./proxy-test-recovery.mjs";
 import { verifyProxyRecovery } from "./proxy-recovery.mjs";
 import { verifyAppModelAssistant } from "./app-model-assistant.mjs";
+import { verifyModelEvidence } from "./model-evidence.mjs";
+import { verifyVerificationRecovery } from "./verification-recovery.mjs";
+import { verifyReceiptResilience } from "./receipt-resilience.mjs";
+import { verifyReturningConnection } from "./returning-connection.mjs";
+import { verifyReceiptExplanations } from "./receipt-explanations.mjs";
 import { verifyModelIdentity } from "./model-identity.mjs";
 import { verifyConnectionCheck } from "./connection-check.mjs";
 import { verifyAppUsageHistory } from "./app-usage-history.mjs";
@@ -100,15 +110,36 @@ try {
   if (process.argv.includes("--agents-only")) {
     stage="automatic Agent discovery, confirmed configuration and local usage";
     await runIsolated(verifyInstalledAgents);
+  } else if (process.argv.includes("--comparison-recovery-only")) {
+    stage="connection check and protocol setup";
+    await runIsolated(verifyConnectionCheck);
+    await runIsolated(verifyPersonalWorkspace);
+    await runComparisonRecoverySuites();
+  } else if (process.argv.includes("--round2-only")) {
+    stage="reopened connection instructions and receipt explanations";
+    await runIsolated(verifyReturningConnection);
+    await runIsolated(verifyReceiptExplanations);
   } else if (process.argv.includes("--stream-only")) {
     stage="wall clock stream progress and no replay after output";
     await runIsolated(verifyStreamProgress);
   } else if (process.argv.includes("--recovery-only")) {
     stage="recover app connection under original scope and budget";
     await runIsolated(verifyProxyRecovery);
+  } else if (process.argv.includes("--receipt-resilience-only")) {
+    stage="receipt failure recovery and bounded reads";
+    await runIsolated(verifyReceiptResilience);
+  } else if (process.argv.includes("--verification-recovery-only")) {
+    stage="recover verification receipts after response loss";
+    await runIsolated(verifyVerificationRecovery);
+  } else if (process.argv.includes("--evidence-only")) {
+    stage="model evidence, source changes and task samples";
+    await runIsolated(verifyModelEvidence);
   } else if (process.argv.includes("--assistant-only")) {
     stage="application recommendations, verification and task measurement";
     await runIsolated(verifyAppModelAssistant);
+    await runIsolated(verifyModelEvidence);
+    await runIsolated(verifyVerificationRecovery);
+    await runIsolated(verifyReceiptResilience);
   } else if (process.argv.includes("--models-only")) {
     stage="directory search, grouping and model evidence";
     await runIsolated(verifyModelIdentity);
@@ -135,9 +166,13 @@ try {
         await runIsolated(verifyModelIdentity);
         stage="application recommendations, verification and task measurement";
         await runIsolated(verifyAppModelAssistant);
+        await runIsolated(verifyModelEvidence);
+        await runIsolated(verifyVerificationRecovery);
+        await runIsolated(verifyReceiptResilience);
         stage="recover app connection under original scope and budget";
         await runIsolated(verifyProxyRecovery);
         await verifyManagement();
+        await runComparisonRecoverySuites();
       }
     }
   }
@@ -177,6 +212,20 @@ try {
     process.exit(1);
   }
   if(!process.exitCode)console.log("PASS · "+stage+" · disposable homes removed");
+}
+async function runComparisonRecoverySuites() {
+  const cases = [
+    ["model scope write recovery", verifyModelScopeRecovery],
+    ["application registry recovery", verifyRegistryRecovery],
+    ["budget read and write recovery", verifyBudgetReadRecovery],
+    ["installed Agent detection recovery", verifyInstalledAgentsRecovery],
+    ["global request history recovery", verifyProxyHistoryRecovery],
+    ["proxy model test recovery", verifyProxyTestRecovery],
+  ];
+  for (const [name, verify] of cases) {
+    stage = name;
+    await runIsolated(verify);
+  }
 }
 async function verifyManagement() {
   stage="preview and write a selected-app export";

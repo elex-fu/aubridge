@@ -53,6 +53,7 @@ export async function verifyAppModelAssistant({start,btn,record,shot,until,chat}
     await btn(page,"设置").click();
     await btn(page,"新手任务评测").click();
     assert.equal(await d.getByLabel("参与者").inputValue(),"automation");
+    await d.getByLabel("体验者编号").fill("12");
     await d.getByLabel("评测任务").selectOption(task);
     await btn(d,"开始计时").click();
     await btn(page.getByLabel("主导航"),task==="alias"||task==="find"?"模型":"应用").click();
@@ -66,6 +67,8 @@ export async function verifyAppModelAssistant({start,btn,record,shot,until,chat}
     await shot(page,name);
   };
   await startTask("recommend");
+  await btn(page,"记录一次求助 · 0").click();
+  await page.getByLabel("本次卡点").selectOption("model");
   await openApp();
   const pane=d.getByRole("region",{name:"为此应用推荐"});
   await btn(pane,"复制推荐模型").click();
@@ -101,6 +104,10 @@ export async function verifyAppModelAssistant({start,btn,record,shot,until,chat}
   assert.ok(receipt);
   await pane.getByText(/对话验证通过/).waitFor();
   await fit("model-check-result-small");
+  await btn(pane,"查看本次验证回执").click();
+  const detail=d.getByRole("region",{name:"本次调用详情"});
+  await detail.getByText(receipt,{exact:true}).waitFor();
+  await detail.getByText("历史基础检查",{exact:true}).waitFor();
   const row=(await admin("gateway?client_id=advice-app&request_id="+receipt)).requests[0];
   assert.equal(row.request_path,"/v1/aubridge/verify-model");
   assert.equal(row.attempts.length,1);
@@ -169,9 +176,15 @@ export async function verifyAppModelAssistant({start,btn,record,shot,until,chat}
   assert.equal(report.samples.length,5);
   assert.equal(report.summary.find(r=>r.task==="find").success_rate,.5);
   assert.ok(report.samples.every(s=>s.elapsed_ms>=0));
+  assert.ok(report.samples.every(s=>s.participant==="12"));
+  assert.equal(report.samples[0].help_count,1);
+  assert.equal(report.samples[0].blocker,"model");
+  assert.equal(report.summary.find(r=>r.task==="recommend").unassisted_success,0);
+  assert.equal(report.summary.find(r=>r.task==="recommend").help_requests,1);
   assert.doesNotMatch(JSON.stringify(report),/abk1_|sonnet|推荐演练|advice-app/);
   await fit("model-task-study");
-  record("assistant_study",{cohort:report.cohort,automated_samples:5,abandonment_in_denominator:true});
+  record("assistant_study",{cohort:report.cohort,automated_samples:5,abandonment_in_denominator:true,
+    participant_number:true,help_count:1,blocker:"model",assisted_not_counted_as_independent:true});
   await btn(d,"关闭").click();
   progress("changes");
   let generation=1;
@@ -220,6 +233,9 @@ export async function verifyAppModelAssistant({start,btn,record,shot,until,chat}
     await pane.getByRole("checkbox").check();
     await btn(pane,"确认验证 1 次").click();
     await pane.getByText(/对话验证通过/).waitFor();
+    await btn(pane,"查看本次验证回执").click();
+    await d.getByRole("region",{name:"本次调用详情"}).getByText("历史基础检查",{exact:true}).waitFor();
+    await btn(d,"返回填写，继续复制 Key").click();
     assert.equal(await btn(page,"我在原应用看到了回复").count(),0);
     assert.equal((await chat(h,first.secret,chosen)).status,200);
     await d.getByText(/已收到成功回执/).waitFor();
@@ -266,6 +282,25 @@ export async function verifyAppModelAssistant({start,btn,record,shot,until,chat}
     assert.equal((await admin(mixedPath)).block,"client-call-limit");
     assert.equal((await admin(magpie,{action:"remove",expected_revision:undo.revision,fingerprint:undo.preview.fingerprint})).action,"remove");
     record("assistant_pending",{magpie_selected_recommendation:true,undo_when_blocked:true,bypasses_unavailable_first_id:true,held_call_blocks:true,after_release:"client-call-limit"});
+    await startTask("find");
+    await btn(page,"记录一次求助 · 0").click();
+    await page.getByLabel("本次卡点").selectOption("receipt");
+    await page.reload();
+    await page.evaluate(()=>{
+      const key="aubridge.task-study.v1", all=JSON.parse(localStorage.getItem(key));
+      all.push({task:"preview",cohort:"automation",outcome:"success",elapsed_ms:1000});
+      localStorage.setItem(key,JSON.stringify(all));
+    });
+    await btn(page,"设置").click();await btn(page,"新手任务评测").click();
+    await btn(d,"复制本组报告").click();
+    const reloaded=await until(async()=>await page.evaluate(()=>window.lastCopy?.startsWith("{")?JSON.parse(window.lastCopy):null),"reloaded study report");
+    const interrupted=reloaded.samples.find(s=>s.outcome==="interrupted");
+    assert.equal(interrupted.help_count,1);assert.equal(interrupted.blocker,"receipt");
+    assert.equal(reloaded.samples.at(-1).help_count,null);
+    assert.equal(reloaded.summary.find(s=>s.task==="preview").assistance_unknown,1);
+    assert.equal(reloaded.summary.find(s=>s.task==="preview").unassisted_success,1);
+    record("assistant_study_reload",{interruption_and_help_preserved:true,legacy_help_unknown:true});
+    await btn(d,"关闭").click();
     progress("complete");
   }finally{server.closeAllConnections();server.close();}
 }

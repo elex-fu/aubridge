@@ -267,3 +267,97 @@ async fn dated_history_filters_before_limit_and_preserves_cursor_and_legacy_quer
     assert_eq!(legacy["requests"].as_array().unwrap().len(), 1);
     task.abort();
 }
+
+#[tokio::test]
+async fn history_model_fields_and_inbound_protocol_are_exact_and_date_scoped() {
+    let ledger = ledger::Ledger::open(":memory:").unwrap();
+    let window = ledger
+        .analytics_window("2020-01-01", "2020-01-02", 2_000_000_000)
+        .unwrap();
+    let facts = [
+        ("messages", "alias", Some("actual"), Some("/v1/messages")),
+        (
+            "chat",
+            "actual",
+            Some("elsewhere"),
+            Some("/v1/chat/completions"),
+        ),
+        (
+            "response",
+            "alias",
+            Some(" actual "),
+            Some("/v1/responses/compact"),
+        ),
+        ("verify", "alias", None, Some("/v1/aubridge/verify-model")),
+        (
+            "gemini",
+            "alias",
+            None,
+            Some("/v1beta/models/m:generateContent"),
+        ),
+        ("other", "alias", None, Some("/unknown/path")),
+        ("missing", "alias", None, None),
+        ("blank", "alias", None, Some(" ")),
+    ];
+    for (id, requested, recorded, path) in facts {
+        ledger
+            .record_requests(&[ledger::CompletedRequest {
+                decision: ledger::DecisionRecord {
+                    ts: window.start_ts,
+                    request_id: Some(id.into()),
+                    model: requested.into(),
+                    served_model: recorded.map(str::to_owned),
+                    request_path: path.map(str::to_owned),
+                    outcome: "ok".into(),
+                    attempts: "[]".into(),
+                    ..Default::default()
+                },
+                usage: vec![],
+            }])
+            .unwrap();
+    }
+    let (endpoint, task) = server(Some(ledger)).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for (query, expected) in [
+        ("requested_model=actual", vec!["chat"]),
+        ("served_model=actual", vec!["messages"]),
+        ("served_model=%20actual%20", vec!["response"]),
+        ("served_model=actual&protocol=messages", vec!["messages"]),
+        ("protocol=responses", vec!["response"]),
+        ("protocol=chat_completions", vec!["chat"]),
+        ("protocol=verify_model", vec!["verify"]),
+        ("protocol=gemini", vec!["gemini"]),
+        ("protocol=other", vec!["other"]),
+        ("protocol=unknown", vec!["blank", "missing"]),
+        ("requested_model=actual&served_model=actual", vec![]),
+    ] {
+        let response = client
+            .get(format!(
+                "{endpoint}/admin/gateway?start=2020-01-01&end=2020-01-02&{query}"
+            ))
+            .bearer_auth("analytics-test-admin")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{query}");
+        let body: serde_json::Value = response.json().await.unwrap();
+        let mut ids: Vec<_> = body["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["request_id"].as_str().unwrap())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, expected, "{query}");
+    }
+    let invalid = client
+        .get(format!(
+            "{endpoint}/admin/gateway?protocol=upstream-protocol"
+        ))
+        .bearer_auth("analytics-test-admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 400);
+    task.abort();
+}

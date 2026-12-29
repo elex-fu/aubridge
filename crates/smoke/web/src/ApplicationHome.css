@@ -1,0 +1,66 @@
+.application-home { max-width: 980px; margin: 0 auto; padding: 6px 0 0; }
+.application-home h2 { font-size: 25px; line-height: 1.35; letter-spacing: -.5px; margin: 0; }
+.application-home h3 { font-size: 14px; font-weight: 550; }
+.application-home button { min-height: 35px; }
+.application-home .application-home-intro { display: flex; align-items: flex-start; justify-content: space-between; gap: 22px; margin: 12px 0 28px; }
+.application-status { margin: 0 0 10px; color: var(--muted); font-size: 12px; }
+.application-description { color: var(--muted); line-height: 1.8; margin: 12px 0 22px; max-width: 620px; }
+.application-home-intro > button { flex: none; display: inline-flex; align-items: center; gap: 7px; margin-top: 28px; }
+.application-section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 13px; }
+.application-recent { margin-top: 30px; }
+.application-recent-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
+.application-home .application-recent-item { display: flex; align-items: center; gap: 12px; text-align: left; padding: 18px; border: 1px solid var(--line); min-height: 91px; background: var(--surface); }
+.application-recent-item > span:nth-child(2) { flex: 1; min-width: 0; }
+.application-recent-item strong { font-size: 14px; display: block; overflow-wrap: anywhere; }
+.application-recent-item small { display: block; margin-top: 5px; font-size: 11px; line-height: 1.5; font-weight: 400; }
+.application-avatar { width: 36px; height: 36px; border-radius: 10px; background: var(--accent-soft); color: var(--accent); display: grid; place-items: center; flex: none; font-weight: 600; font-size: 17px; }
+.application-resume, .application-attention { display: flex; align-items: center; gap: 15px; padding: 16px 18px; margin: 14px 0; border-radius: 10px; background: var(--accent-soft); }
+.application-resume > div, .application-attention > div { flex: 1; min-width: 0; }
+.application-resume p, .application-attention p { margin: 5px 0 0; color: var(--muted); font-size: 12px; }
+.application-attention { background: var(--warning-soft); }
+.application-pending { margin-top: 26px; }
+.application-pending-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid var(--line); padding: 11px 0; }
+.application-pending-row strong { font-size: 13px; font-weight: 500; }
+.application-pending-row small { display: block; margin-top: 4px; }
+.application-usage { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-top: 30px; padding-top: 15px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+.application-scan-summary { margin-top: 14px; font-size: 12px; color: var(--muted); }
+.application-scan-summary button { margin-left: 6px; }
+.application-home-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-top: 28px; padding: 15px 0 2px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11px; }
+.application-task { max-width: 710px; margin: 14px auto 0; padding: 28px 30px 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
+.application-task-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 22px; color: var(--muted); font-size: 12px; }
+.application-task-head > span:last-child { color: var(--accent); }
+.application-task h2 { font-size: 23px; }
+.application-task-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 22px 0 8px; }
+.application-task-exit { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 16px; border-top: 1px solid var(--line); padding-top: 10px; }
+.application-task-exit small { margin-right: auto; font-size: 11px; }
+.application-choices { display: grid; gap: 10px; margin-top: 20px; }
+.application-home .application-choice { display: flex; align-items: center; gap: 13px; padding: 15px 17px; text-align: left; width: 100%; background: var(--surface); border: 1px solid var(--line); }
+.application-choice > span:nth-child(2) { flex: 1; }
+.application-choice strong { display: block; font-size: 14px; font-weight: 550; }
+.application-choice small { display: block; margin-top: 4px; font-size: 12px; font-weight: 400; }
+.application-review { display: grid; gap: 15px; padding: 18px; margin: 20px 0; background: var(--surface-soft); border-radius: 10px; }
+.application-review > div { display: grid; grid-template-columns: 78px minmax(0,1fr); gap: 14px; }
+.application-review dt { color: var(--muted); }
+.application-review dd { margin: 0; overflow-wrap: anywhere; }
+.application-task details { color: var(--muted); font-size: 12px; margin: 20px 0; }
+.application-task details p { margin-top: 8px; line-height: 1.7; }
+.application-notice { padding: 12px 15px; margin: 14px 0; border-radius: 9px; background: var(--warning-soft); color: var(--ink); line-height: 1.7; }
+.application-next { padding: 15px; margin-top: 20px; border-radius: 9px; background: var(--accent-soft); }
+.application-next p { margin-bottom: 10px; }
+.application-launch { margin: 22px 0; padding: 15px; background: var(--surface-soft); border-radius: 9px; }
+.application-launch p { font-size: 12px; color: var(--muted); margin-bottom: 9px; }
+.application-launch code { display: block; overflow-wrap: anywhere; margin-bottom: 8px; }
+.application-message { padding: 17px 20px; background: var(--surface-soft); border-radius: 9px; font-size: 16px; margin-top: 20px; }
+.application-wait { margin-top: 17px; color: var(--muted); font-size: 12px; }
+.application-success { display: grid; place-items: center; width: 38px; height: 38px; margin-bottom: 17px; color: var(--success); background: var(--success-soft); border-radius: 50%; }
+@media(max-width:650px) {
+  .application-home h2 { font-size: 22px; }
+  .application-home-intro { flex-wrap: wrap; }
+  .application-home-intro > button { margin-top: 0; }
+  .application-recent-grid { grid-template-columns: 1fr; }
+  .application-task { padding: 22px 18px 13px; }
+  .application-task-head { flex-wrap: wrap; }
+  .application-resume, .application-attention { flex-wrap: wrap; }
+  .application-review { padding: 14px; }
+  .application-review > div { grid-template-columns: 66px minmax(0,1fr); gap: 10px; }
+}

@@ -1,0 +1,58 @@
+.app-shell.task-app-shell {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.app-shell.task-app-shell:has(> .app-error) { grid-template-rows: auto auto minmax(0, 1fr); }
+.task-app-shell > .app-header {
+  grid-row: 1;
+  grid-column: 1;
+  flex-direction: row;
+  align-items: center;
+  gap: 28px;
+  min-height: 70px;
+  padding: 14px clamp(18px, 3vw, 40px);
+  background: var(--surface);
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  overflow: visible;
+}
+.task-app-shell .brand { padding: 0; font-size: 20px; }
+.task-app-shell .brand img { width: 28px; height: 28px; }
+.task-app-shell .app-nav {
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+.task-app-shell .app-nav button { min-height: 36px; padding: 7px 15px; font-size: 14px; }
+.task-app-shell .app-nav button .symbol-icon { display: none; }
+.task-app-shell .app-nav button.on,
+.task-app-shell .app-nav button.on:hover:not(:disabled) {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.task-app-shell .app-nav [data-page="settings"] { margin-top: 0; margin-left: auto; }
+.task-app-shell > .app-main,
+.task-app-shell > .app-error { grid-column: 1; }
+.task-app-shell > .app-main { padding: 26px clamp(18px, 4vw, 46px); }
+.task-settings-nav {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-bottom: 15px;
+  margin-bottom: 23px;
+  border-bottom: 1px solid var(--line);
+}
+.task-settings-nav button.ghost { min-height: 34px; padding: 6px 12px; color: var(--muted); font-size: 13px; }
+.task-settings-nav button[aria-current="page"] { color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+@media (max-width: 640px) {
+  .task-app-shell > .app-header { gap: 10px; padding: 13px 16px; flex-wrap: wrap; }
+  .task-app-shell .brand { font-size: 18px; }
+  .task-app-shell .brand img { width: 25px; height: 25px; }
+  .task-app-shell .app-nav { flex-basis: 100%; gap: 4px; justify-content: flex-start; }
+  .task-app-shell .app-nav button { padding: 7px 10px; font-size: 13px; }
+  .task-app-shell > .app-main { padding: 20px 16px; }
+  .task-settings-nav { gap: 4px; margin-bottom: 18px; }
+  .task-settings-nav button.ghost { padding: 6px 9px; }
+}

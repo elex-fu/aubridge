@@ -18,10 +18,11 @@ function AgentStatus({ agent, unknown = false }: { agent: AgentRow; unknown?: bo
   return <span className={`badge ${step.tone}`}>{step.status}</span>;
 }
 
-function AgentEditor({ agent, models, providers, gateway, settings, configured, failed, loading, connectionBusy, preview, disconnectBusy, onCancelDisconnect, onConfirmDisconnect, onClose, onReload, onToggle, go, setErr, active, entry, refreshRevision, onPrerequisites }: {
+function AgentEditor({ agent, models, providers, gateway, settings, configured, failed, loading, connectionBusy, preview, disconnectBusy, disconnectUnknown, reconnectPreview, onCancelDisconnect, onConfirmDisconnect, onReconcileDisconnect, onReconnect, onClose, onReload, onToggle, go, setErr, active, entry, refreshRevision, onPrerequisites }: {
   agent: AgentRow; models: string[]; providers: ProvidersPage | null; gateway: GatewayPage | null;
   settings: SettingsPage | null; configured: boolean; failed: boolean; loading: boolean; connectionBusy: boolean;
   preview: DisconnectPreview | null; disconnectBusy: boolean; onCancelDisconnect: () => void; onConfirmDisconnect: () => void;
+  disconnectUnknown: boolean; reconnectPreview: boolean; onReconcileDisconnect: () => void; onReconnect: () => void;
   onClose: () => void; onReload: () => void; onToggle: (on: boolean) => void;
   go: (tab: "providers" | "proxy") => void; setErr: (message: string) => void;
   active: boolean; entry?: AgentEntry; refreshRevision: number; onPrerequisites?: (intent: AgentPrerequisite) => void;
@@ -41,8 +42,9 @@ function AgentEditor({ agent, models, providers, gateway, settings, configured, 
   const pending = useRef(false);
   const manualTrigger = useRef<HTMLButtonElement>(null);
   const configTrigger = useRef<HTMLButtonElement>(null);
-  const busy = saving || connectionBusy || configBusy || validationBusy || disconnectBusy || checkingCli;
+  const busy = saving || connectionBusy || configBusy || validationBusy || disconnectBusy || disconnectUnknown || checkingCli;
   const cli = cliPreparation(agent);
+  const managedRepair = agent.access === "registered" && (!agent.wired || agent.drift === "port-changed" || agent.drift === "replaced");
   const simpleModel = agent.id === "opencode" || agent.id === "gemini";
   const canEditModel = simpleModel && configured && !failed && agent.wired && agent.drift === "clean";
   useEffect(() => { setModel(agent.model || ""); setSaved(false); }, [agent.model]);
@@ -53,7 +55,9 @@ function AgentEditor({ agent, models, providers, gateway, settings, configured, 
     setView(next);
   };
   useEffect(() => {
-    if (entry && entry.target !== "connection") { setVisited(current => ({ ...current, validation: true })); setView("validation"); }
+    if (!entry) return;
+    if (entry.target === "connection") setView("connection");
+    else { setVisited(current => ({ ...current, validation: true })); setView("validation"); }
   }, [entry?.sequence]);
   useEffect(() => {
     if (!active || loading || failed || !resumePending.current) return;
@@ -90,10 +94,10 @@ function AgentEditor({ agent, models, providers, gateway, settings, configured, 
     catch { setErr(`暂时无法检测 ${agent.name} CLI 与版本，请重新读取本机状态后再试。`); }
     finally { pending.current = false; setCheckingCli(false); }
   };
-  return <Dialog label={preview ? `预览断开 ${agent.name}` : `编辑 ${agent.name}`} busy={busy} active={active} onClose={preview ? onCancelDisconnect : onClose} className="modal-wide agent-editor">
-    <div className="modal-header"><h2>{preview ? `断开 ${agent.name}` : `编辑 ${agent.name}`}</h2><AgentStatus agent={agent} unknown={failed} /></div>
+  return <Dialog label={preview ? `预览${reconnectPreview ? "重新接入" : "断开"} ${agent.name}` : `编辑 ${agent.name}`} busy={busy} active={active} onClose={preview ? onCancelDisconnect : onClose} className="modal-wide agent-editor">
+    <div className="modal-header"><h2>{preview ? `${reconnectPreview ? "重新接入" : "断开"} ${agent.name}` : `编辑 ${agent.name}`}</h2><AgentStatus agent={agent} unknown={failed} /></div>
     <div className="modal-body" ref={workspace}>
-      {preview && <DisconnectView agent={agent} preview={preview} busy={disconnectBusy} onClose={onCancelDisconnect} onConfirm={onConfirmDisconnect} />}
+      {preview && <DisconnectView agent={agent} preview={preview} busy={disconnectBusy} unknown={disconnectUnknown} reconnect={reconnectPreview} onClose={onCancelDisconnect} onConfirm={onConfirmDisconnect} onReconcile={onReconcileDisconnect} />}
       <div className="task-workspace-nav task-workspace-pane" aria-label={`${agent.name} 编辑工作区`} hidden={Boolean(preview)}>
         <button className="ghost" aria-pressed={view !== "validation"} disabled={busy} onClick={() => enter("connection")}>连接与模型</button>
         <button className="ghost" aria-pressed={view === "validation"} disabled={busy} onClick={() => enter("validation")}>验证</button>
@@ -103,13 +107,14 @@ function AgentEditor({ agent, models, providers, gateway, settings, configured, 
         <div className="actions"><button className="ghost" disabled={busy || loading || failed} onClick={() => void checkCli()}>{checkingCli ? "本地检测中…" : "重新检测 CLI 与版本"}</button>{cliInstallations[agent.id] && <a href={cliInstallations[agent.id]} target="_blank" rel="noreferrer">{agent.name} 官方安装说明</a>}</div>
         <p className="muted">检测只在本机执行 --version，不调用模型、不改写接线。CLI 未就绪时仍可手动预配或预览断开。</p>
         <div className="section-head"><h3>连接与模型</h3>
-          <button className={agent.wired ? "ghost" : "button-primary"} disabled={busy || loading || failed || !configured || !agent.wired && agent.drift === "replaced"} onClick={() => onToggle(!agent.wired)}>{connectionBusy ? "处理中…" : agent.wired ? "预览断开" : "连接到 aubridge"}</button>
+          <button className={agent.wired ? "ghost" : "button-primary"} disabled={busy || loading || failed || !configured || !managedRepair && !agent.wired && agent.drift === "replaced"} onClick={() => managedRepair ? onReconnect() : onToggle(!agent.wired)}>{connectionBusy ? "处理中…" : managedRepair ? "预览移除并重新接入" : agent.wired ? "预览断开" : "连接到 aubridge"}</button>
         </div>
         <p className="muted">连接会将此 Agent 的请求指向本机网关；连接成功不代表文件工具任务已经通过。</p>
         {failed && <p className="alert error" role="alert">连接状态尚未确认，请重新读取后再操作。<button className="ghost" disabled={loading} onClick={onReload}>重新读取</button></p>}
         {agent.drift === "replaced" && <p className="alert">接线字段已被改写，请核对当前配置。断开前会预览受管字段的恢复操作。</p>}
-        {!agent.wired && agent.drift && agent.drift !== "unwired" && <button className="ghost" disabled={busy || failed || !configured} onClick={() => onToggle(false)}>预览清理受管连接</button>}
-        {agent.drift === "port-changed" && <button className="ghost" disabled={busy || failed || !configured} onClick={() => onToggle(true)}>按当前网关重新连接</button>}
+        {managedRepair && <p className="alert">受管配置与当前连接不一致。先核对移除预览，再返回首页重新接入原连接；原限额和历史记录会保留。<button className="ghost" disabled={busy || loading} onClick={onReload}>重新读取连接状态</button></p>}
+        {!managedRepair && !agent.wired && agent.drift && agent.drift !== "unwired" && <button className="ghost" disabled={busy || failed || !configured} onClick={() => onToggle(false)}>预览清理受管连接</button>}
+        {agent.access !== "registered" && agent.drift === "port-changed" && <button className="ghost" disabled={busy || failed || !configured} onClick={() => onToggle(true)}>按当前网关重新连接</button>}
         {simpleModel ? <>
           <div className="field"><label htmlFor={`agent-model-${agent.id}`}>使用模型</label>
             <select id={`agent-model-${agent.id}`} aria-label={`${agent.name} 使用模型`} value={model} disabled={busy || loading || !canEditModel} onChange={event => { setModel(event.target.value); setSaved(false); }}>
@@ -144,14 +149,19 @@ function AgentEditor({ agent, models, providers, gateway, settings, configured, 
   </Dialog>;
 }
 
-function DisconnectView({ agent, preview, busy, onClose, onConfirm }: {
+function DisconnectView({ agent, preview, busy, unknown = false, reconnect = false, onClose, onConfirm, onReconcile }: {
   agent: AgentRow; preview: DisconnectPreview; busy: boolean; onClose: () => void; onConfirm: () => void;
+  unknown?: boolean; reconnect?: boolean; onReconcile?: () => void;
 }) {
-  return <TaskView title={`预览断开 ${agent.name}`} busy={busy} onBack={onClose}>
-    <p className="muted">确认前，核对以下配置恢复操作。</p>
+  return <TaskView title={`预览${reconnect ? "重新接入" : "断开"} ${agent.name}`} busy={busy || unknown} onBack={onClose}>
+    <p className="muted">{reconnect ? "确认后先移除以下受管配置，再返回首页为原连接重新接入。原连接的限额和历史保留，重新接入需要再次确认。" : "确认前，核对以下配置恢复操作。"}</p>
+    {reconnect && agent.id === "codex" && <p className="alert">这会删除独立的 aubridge.config.toml，其中自定义模型和高级参数也会移除；重新接入会创建默认 profile。Codex 默认 config.toml 不变。</p>}
     {preview.changes.length ? <ul>{preview.changes.map(change => <li key={change.field}><code>{change.field}</code>{" "}{change.action === "restore" ? "恢复备份值" : change.action === "remove" ? "移除接线时添加的值" : "保留现值"}</li>)}</ul> : <p>没有受 aubridge 管理的字段。</p>}
-    {preview.blocked && <p className="alert error">受管配置已被改写。请先核对当前设置，再回来预览。</p>}
-    <div className="actions"><button className="ghost" disabled={busy} onClick={onClose}>取消</button><button className="button-danger" disabled={busy || preview.blocked} onClick={onConfirm}>{busy ? "断开中…" : "确认断开"}</button></div>
+    {preview.blocked && <p className="alert error">无法确认当前配置可安全移除。请先备份并手动核对被修改的字段，保留不认识的设置；取消后重新读取连接状态，再查看新的移除预览。</p>}
+    {unknown && <p className="alert error" role="alert">尚未确认移除结果。请先读取当前配置核对，核对前不会重复提交。</p>}
+    <div className="actions"><button className="ghost" disabled={busy || unknown} onClick={onClose}>取消</button>{unknown
+      ? <button className="button-primary" disabled={busy} onClick={onReconcile}>{busy ? "核对中…" : "核对移除结果"}</button>
+      : <button className="button-danger" disabled={busy || preview.blocked} onClick={onConfirm}>{busy ? "移除中…" : reconnect ? "确认移除，保留原连接" : "确认断开"}</button>}</div>
   </TaskView>;
 }
 
@@ -159,18 +169,21 @@ function DisconnectView({ agent, preview, busy, onClose, onConfirm }: {
 // Reads refresh status only. Opening an editor never applies settings or runs a test.
 export function Agents({
   toolsOnly, setErr,
+  connectionView = "home",
   go,
   active = true,
   refreshRevision = 0,
   onPrerequisites,
   onOpenSource,
   onOpenRequests,
+  onBusyChange,
 }: {
-  toolsOnly: boolean; setErr: (s: string) => void;
-  go: (t: "agents" | "tools" | "providers" | "models" | "proxy" | "plugins") => void;
+  toolsOnly: boolean; connectionView?: "home" | "manage"; setErr: (s: string) => void;
+  go: (t: "agents" | "applications" | "tools" | "providers" | "models" | "usage" | "proxy" | "plugins") => void;
   active?: boolean; refreshRevision?: number; onPrerequisites?: (intent?: AgentPrerequisite, startAdding?: boolean) => void;
   onOpenSource: (destination: SourceDestination) => void;
   onOpenRequests?: (range: AnalyticsRange) => void;
+  onBusyChange?: (busy: boolean) => void;
 }) {
   const [data, setData] = useState<AgentsPage | null>(null);
   const [provs, setProvs] = useState<ProvidersPage | null>(null);
@@ -179,6 +192,8 @@ export function Agents({
   const [connectionFailed, setConnectionFailed] = useState(false);
   const [loading, setLoading] = useState(true);
   const loadGeneration = useRef(0);
+  const loadRequest = useRef<AbortController | null>(null);
+  const [readIssue, setReadIssue] = useState("");
   const [readRevision, setReadRevision] = useState<number | null>(null);
   const [entry, setEntry] = useState<AgentEntry>({ target: "connection", sequence: 0 });
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -196,8 +211,15 @@ export function Agents({
   const reportTrigger = useRef<HTMLElement | null>(null);
   const [connectionBusy, setConnectionBusy] = useState(false);
   const connectionPending = useRef(false);
-  const [disconnect, setDisconnect] = useState<{ agent: AgentRow; preview: DisconnectPreview } | null>(null);
+  const [disconnect, setDisconnect] = useState<{ agent: AgentRow; preview: DisconnectPreview; reconnect: boolean; unknown: boolean } | null>(null);
   const [disconnectBusy, setDisconnectBusy] = useState(false);
+  const disconnectPending = useRef(false);
+  const [reconnectReady, setReconnectReady] = useState<string | null>(null);
+  const [taskBusy, setTaskBusy] = useState(false);
+  useEffect(() => {
+    onBusyChange?.(taskBusy || connectionBusy || disconnectBusy || disconnect?.unknown === true);
+    return () => onBusyChange?.(false);
+  }, [taskBusy, connectionBusy, disconnectBusy, disconnect?.unknown, onBusyChange]);
   const openUsage = (range?: AnalyticsRange, apps = false) => {
     reportTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : usageTrigger.current;
     const scroll = reportTrigger.current?.closest(".app-main");
@@ -209,32 +231,47 @@ export function Agents({
     window.requestAnimationFrame(() => (reportTrigger.current?.isConnected ? reportTrigger.current : appUsageEntry ? appUsageTrigger.current : usageTrigger.current)?.focus());
   };
 
-  const load = () => {
-    if (!active) return;
+  const load = async () => {
+    if (!active) throw new DOMException("Inactive", "AbortError");
     const generation = ++loadGeneration.current;
+    loadRequest.current?.abort();
+    const request = new AbortController();
+    loadRequest.current = request;
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(8_000)]);
     setLoading(true);
-    void Promise.all([
-      toolsOnly ? fetchJson<AgentsPage>("/admin/agents") : null,
-      fetchJson<ProvidersPage>("/admin/providers?sample=0"),
-      fetchJson<GatewayPage>("/admin/gateway?limit=1"),
-      fetchJson<SettingsPage>("/admin/settings"),
-    ]).then(([agents, providers, gateway, settings]) => {
-      if (generation !== loadGeneration.current) return;
+    try {
+      const [agents, providers, gateway, settings] = await Promise.all([
+        toolsOnly ? fetchJson<AgentsPage>("/admin/agents", { signal, cache: "no-store" }) : null,
+        fetchJson<ProvidersPage>("/admin/providers?sample=0", { signal, cache: "no-store" }),
+        fetchJson<GatewayPage>("/admin/gateway?limit=1", { signal, cache: "no-store" }),
+        fetchJson<SettingsPage>("/admin/settings", { signal, cache: "no-store" }),
+      ]);
+      signal.throwIfAborted();
+      if (generation !== loadGeneration.current || loadRequest.current !== request) throw new DOMException("Superseded", "AbortError");
       setReadRevision(refreshRevision);
-      setData(agents); setProvs(providers); setGateway(gateway); setCostSettings(settings);
-      setConnectionFailed(false);
-    }).catch(() => {
-      if (generation === loadGeneration.current) setConnectionFailed(true);
-    }).finally(() => {
-      if (generation === loadGeneration.current) setLoading(false);
-    });
+      if (agents) setData(agents);
+      setProvs(providers); setGateway(gateway); setCostSettings(settings);
+      setConnectionFailed(false); setReadIssue("");
+    } catch (error) {
+      if (generation === loadGeneration.current && !request.signal.aborted) {
+        setConnectionFailed(true);
+        setReadIssue(signal.aborted ? "来源与连接状态读取超时，当前任务已保留。" : "暂时无法读取来源与连接状态，当前任务已保留。");
+      }
+      throw error;
+    } finally {
+      request.abort();
+      if (loadRequest.current === request) { loadRequest.current = null; setLoading(false); }
+    }
   };
+  const refreshContext = () => { void load().catch(() => {}); };
   useEffect(() => {
     if (!active || usageView) return;
-    load();
-    const timer = window.setInterval(load, 20_000);
-    return () => { window.clearInterval(timer); loadGeneration.current++; };
-  }, [setErr, active, refreshRevision, usageView]);
+    refreshContext();
+    const timer = window.setInterval(refreshContext, 20_000);
+    return () => { window.clearInterval(timer); loadGeneration.current++; loadRequest.current?.abort(); loadRequest.current = null; };
+  }, [setErr, active, refreshRevision, usageView, toolsOnly]);
+
+  useEffect(() => { setUsageView(false); }, [toolsOnly, connectionView]);
 
   const agents: AgentRow[] = [
     ["claude-code", "Claude Code"], ["codex", "Codex"], ["opencode", "OpenCode"], ["gemini", "Gemini CLI"],
@@ -248,47 +285,78 @@ export function Agents({
   const confirmed = (id: string) => active && readRevision === refreshRevision && !connectionFailed && data?.agents?.some(agent => agent.id === id) === true;
   const models = data?.models || ["aubridge"];
 
-  const toggle = async (a: AgentRow, on: boolean) => {
-    if (connectionPending.current) return;
+  const toggle = async (a: AgentRow, on: boolean, reconnect = false) => {
+    if (connectionPending.current || disconnectPending.current || disconnect?.unknown) return;
     connectionPending.current = true; setConnectionBusy(true);
     try {
       if (supportsWiring(a.id) && !on) {
-        const preview = await fetchJson<DisconnectPreview>(`/admin/agents/${a.id}/disconnect-preview`);
-        setDisconnect({ agent: a, preview });
+        const preview = await fetchJson<DisconnectPreview>(`/admin/agents/${a.id}/disconnect-preview`, { signal: AbortSignal.timeout(8_000), cache: "no-store" });
+        setDisconnect({ agent: a, preview, reconnect, unknown: false });
         return;
       }
       await postJson(`/admin/agents/${a.id}/enable`, { on });
-      load();
+      refreshContext();
     } catch (e) {
       setErr(`切换 ${a.name} 失败:${e}`);
     } finally { connectionPending.current = false; setConnectionBusy(false); }
   };
 
-  const confirmDisconnect = async () => {
-    if (!disconnect || disconnect.preview.blocked) return;
-    setDisconnectBusy(true);
-    try {
-      await postJson(`/admin/agents/${disconnect.agent.id}/enable`, { on: false, preview: disconnect.preview });
-      setDisconnect(null);
-      load();
-    } catch {
-      setDisconnect(null);
-      setErr("断开未完成，请重新预览当前配置后再试。");
-      load();
-    } finally {
-      setDisconnectBusy(false);
+  const closeDisconnect = () => {
+    if (!disconnectPending.current && !disconnect?.unknown) setDisconnect(null);
+  };
+  const finishDisconnect = (current: NonNullable<typeof disconnect>) => {
+    setDisconnect(null);
+    if (current.reconnect) {
+      setEditingId(null);
+      setReconnectReady(current.agent.name);
     }
+    refreshContext();
+  };
+  const confirmDisconnect = async () => {
+    if (!disconnect || disconnect.preview.blocked || disconnect.unknown || disconnectPending.current) return;
+    disconnectPending.current = true; setDisconnectBusy(true);
+    try {
+      await postJson(`/admin/agents/${disconnect.agent.id}/enable`, { on: false, preview: disconnect.preview }, AbortSignal.timeout(15_000));
+      finishDisconnect(disconnect);
+    } catch {
+      setDisconnect({ ...disconnect, unknown: true });
+    } finally {
+      disconnectPending.current = false; setDisconnectBusy(false);
+    }
+  };
+  const reconcileDisconnect = async () => {
+    if (!disconnect?.unknown || disconnectPending.current) return;
+    disconnectPending.current = true; setDisconnectBusy(true);
+    try {
+      const fresh = await fetchJson<AgentsPage>("/admin/agents", { signal: AbortSignal.timeout(8_000), cache: "no-store" });
+      const agent = fresh.agents?.find(item => item.id === disconnect.agent.id);
+      if (!agent) throw new Error();
+      if (!agent.wired && agent.drift === "unwired") {
+        setData(fresh);
+        finishDisconnect(disconnect);
+      } else {
+        const preview = await fetchJson<DisconnectPreview>(`/admin/agents/${agent.id}/disconnect-preview`, { signal: AbortSignal.timeout(8_000), cache: "no-store" });
+        setData(fresh);
+        setDisconnect({ ...disconnect, agent, preview, unknown: false });
+      }
+    } catch {
+      setErr("仍无法确认移除结果，请再次核对当前配置。尚未重复提交。");
+    } finally { disconnectPending.current = false; setDisconnectBusy(false); }
   };
 
   return (
     <div className="agents-page">
       <section className="task-workspace-pane" hidden={usageView}>
-      {!toolsOnly && !usageView && !editing && !connectionFailed && provs && <SourceAttention data={provs} onOpen={onOpenSource} />}
-      {!toolsOnly && !editing && <ClientConnections active={active && !usageView} readFailed={connectionFailed} serving={connectionFailed ? undefined : gateway?.serving} onGateway={() => go("proxy")} onTools={()=>go("tools")} providers={connectionFailed ? null : provs?.providers ?? null} settings={connectionFailed ? null : costSettings} onSources={startAdding => onPrerequisites ? onPrerequisites(undefined, startAdding) : go("providers")} onRefresh={load}
-        usageButtonRef={appUsageTrigger} onViewUsage={() => openUsage(undefined, true)}/>}
-      {connectionFailed && <p className="alert error" role="alert">暂时无法读取连接状态。<button className="ghost" disabled={loading} onClick={load}>重新读取</button></p>}
+      {!toolsOnly && connectionView === "manage" && !usageView && !connectionFailed && provs && <SourceAttention data={provs} onOpen={onOpenSource} />}
+      <div className="task-workspace-pane" hidden={toolsOnly}><ClientConnections active={active && !usageView && !toolsOnly} view={connectionView} onManage={() => go("applications")} onOpenSource={onOpenSource} onUsage={() => go("usage")} readFailed={connectionFailed} serving={connectionFailed ? undefined : gateway?.serving} onGateway={() => go("proxy")} onTools={agentId => {
+        setEntry(current => ({ target: "connection", sequence: current.sequence + 1 }));
+        setEditingId(agentId ?? null); go("tools");
+      }} onTaskBusyChange={setTaskBusy} providers={connectionFailed ? null : provs?.providers ?? null} settings={connectionFailed ? null : costSettings} onSources={startAdding => onPrerequisites ? onPrerequisites(undefined, startAdding) : go("providers")} onRefresh={load}
+        usageButtonRef={appUsageTrigger} onViewUsage={() => openUsage(undefined, true)}/></div>
+      {connectionFailed && <p className="alert error" role="alert">{readIssue}<button className="ghost" disabled={loading} onClick={refreshContext}>重新读取</button></p>}
       {toolsOnly && <>
       <div className="page-heading"><h2>命令行工具</h2><button className="ghost" onClick={()=>go("agents")}>返回应用连接</button></div>
+      {reconnectReady && <p className="alert" role="status">已移除 {reconnectReady} 的受管配置，原连接及记录保留。<button className="button-primary" disabled={connectionBusy || disconnectBusy || loading} onClick={() => { setReconnectReady(null); go("agents"); }}>返回首页继续重新接入</button></p>}
       {data?.registered_only && <p className="muted">已安装的工具可在应用首页确认代理。在这里可以核对配置、验证工具或预览断开。</p>}
       <div className="agent-grid">
         {agents.map(agent => {
@@ -306,12 +374,12 @@ export function Agents({
             <h3>{agent.name}</h3>
             <div className="agent-card-status"><AgentStatus agent={agent} unknown={!confirmed(agent.id)} /></div>
             <p className="agent-card-model muted">{!confirmed(agent.id) ? "模型尚未确认" : agent.model ? agent.model === "aubridge" ? "自动(aubridge)" : agent.model : agent.id === "opencode" ? "沿用原默认模型" : "尚未选择模型"}</p>
-            <div className="agent-actions"><button className="button-primary" aria-label={`${agent.name}：${step.action}`} onClick={() => step.refresh ? load() : open(step.target)}>{step.action}</button></div>
+            <div className="agent-actions"><button className="ghost" aria-label={`${agent.name}：连接与配置`} disabled={!confirmed(agent.id)} onClick={() => open("connection")}>连接与配置</button><button className="button-primary" aria-label={`${agent.name}：${step.action}`} onClick={() => step.refresh ? refreshContext() : open(step.target)}>{step.action}</button></div>
           </article>;
         })}
       </div>
       </>}
-      {!toolsOnly && <div className="home-reports">
+      {!toolsOnly && connectionView === "manage" && <div className="home-reports">
       <button ref={usageTrigger} className="ghost" onClick={() => openUsage()}>查看完整使用统计</button>
       </div>}
       </section>
@@ -319,18 +387,20 @@ export function Agents({
         <Analytics active={active && usageView} key={appUsageEntry ? usageEntry : "report"} applicationsToday={appUsageEntry} initialRange={usageRange} entryKey={usageEntry}
           backLabel={appUsageEntry ? "返回应用连接" : "返回应用概览"} onOpenRequests={onOpenRequests} onBack={closeUsage} />
       </section>}
-      {active && manualAgent && gateway && <CliConnectionGuide agent={manualAgent} endpoint={gateway.endpoint} onClose={() => setEditingId(null)} />}
-      {!editing && disconnect && <Dialog label={`断开 ${disconnect.agent.name}`} active={active} busy={disconnectBusy} onClose={() => setDisconnect(null)}>
-        <DisconnectView agent={disconnect.agent} preview={disconnect.preview} busy={disconnectBusy} onClose={() => setDisconnect(null)} onConfirm={confirmDisconnect} />
+      {active && toolsOnly && manualAgent && gateway && !disconnect && <CliConnectionGuide agent={manualAgent} endpoint={gateway.endpoint} onClose={() => setEditingId(null)} />}
+      {!editing && disconnect && <Dialog label={`断开 ${disconnect.agent.name}`} active={active && toolsOnly} busy={disconnectBusy || disconnect.unknown} onClose={closeDisconnect}>
+        <DisconnectView agent={disconnect.agent} preview={disconnect.preview} busy={disconnectBusy} unknown={disconnect.unknown} reconnect={disconnect.reconnect} onClose={closeDisconnect} onConfirm={confirmDisconnect} onReconcile={reconcileDisconnect} />
       </Dialog>}
       {editing && <AgentEditor key={editing.id}
         agent={editing} models={models} providers={provs} gateway={gateway} settings={costSettings}
         configured={data?.configured === true && data.agents?.some(agent => agent.id === editing.id) === true}
         failed={!confirmed(editing.id)} loading={loading} connectionBusy={connectionBusy}
         preview={disconnect?.agent.id === editing.id ? disconnect.preview : null} disconnectBusy={disconnectBusy}
-        onCancelDisconnect={() => setDisconnect(null)} onConfirmDisconnect={confirmDisconnect}
-        onClose={() => setEditingId(null)} onReload={load} onToggle={on => void toggle(editing, on)}
-        go={go} setErr={setErr} active={active} entry={entry} refreshRevision={refreshRevision} onPrerequisites={onPrerequisites} />}
+        disconnectUnknown={disconnect?.unknown === true} reconnectPreview={disconnect?.reconnect === true}
+        onCancelDisconnect={closeDisconnect} onConfirmDisconnect={confirmDisconnect} onReconcileDisconnect={reconcileDisconnect}
+        onReconnect={() => void toggle(editing, false, true)}
+        onClose={() => setEditingId(null)} onReload={refreshContext} onToggle={on => void toggle(editing, on)}
+        go={go} setErr={setErr} active={active && toolsOnly} entry={entry} refreshRevision={refreshRevision} onPrerequisites={onPrerequisites} />}
     </div>
   );
 }

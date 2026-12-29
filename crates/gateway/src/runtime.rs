@@ -111,7 +111,7 @@ impl Runtime {
         if desktop {
             state = state.with_desktop_access();
         }
-        state.refresh_claude_cli().await;
+        let _ = state.refresh_claude_cli().await;
         let saved_port = Settings::load_port(&config);
         let listener =
             crate::bind_listener(&state, saved_port.unwrap_or_else(|| state.port())).await?;
@@ -124,7 +124,7 @@ impl Runtime {
                 let Some(state) = weak.upgrade() else {
                     break;
                 };
-                state.refresh_claude_cli().await;
+                let _ = state.refresh_claude_cli().await;
                 if state.key_set("zhipu")
                     && !state.provider_paused("zhipu")
                     && state.zhipu_price.due(crate::upstream::unix_now())

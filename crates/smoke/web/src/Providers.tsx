@@ -35,6 +35,18 @@ import { matchesSource, PresetHelp, SourcePicker, sourceName } from "./SourcePic
 import { OpenRouterFreeEvidence, OpenRouterKeyFacts } from "./OpenRouterFacts";
 import type { SourceDestination } from "./SourceAttention";
 
+// Bound the whole local wait, including a response body that ignores abort.
+async function waitForSource<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+  let abort: (() => void) | undefined;
+  try {
+    return await Promise.race([operation, new Promise<never>((_, reject) => {
+      abort = () => reject(signal.reason);
+      if (signal.aborted) abort();
+      else signal.addEventListener("abort", abort, { once: true });
+    })]);
+  } finally { if (abort) signal.removeEventListener("abort", abort); }
+}
+
 const CATALOG_ISSUES = {
   network: "无法连接到目录",
   "http-status": "目录服务返回错误",
@@ -788,7 +800,14 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
   const addTrigger = useRef<HTMLButtonElement>(null);
   const taskTrigger=useRef<HTMLButtonElement|null>(null);
   const [checks, setChecks] = useState<Record<string, ProviderCheck | "checking">>({});
-  const checkRequests = useRef(new Map<string, symbol>());
+  const checkRequests = useRef(new Map<string, AbortController>());
+  const [checkIssues, setCheckIssues] = useState<Record<string, string>>({});
+  const providerRead = useRef<AbortController | null>(null);
+  const agentsRead = useRef<AbortController | null>(null);
+  const routingRequest = useRef<AbortController | null>(null);
+  const directoryRequest = useRef<AbortController | null>(null);
+  const [directoryIssue, setDirectoryIssue] = useState("");
+  const [routingNotice, setRoutingNotice] = useState<{id:string; identity:string; action:"pause"|"resume-routing"; target:boolean; unknown:boolean; message:string} | null>(null);
   const providerConnections=useRef(new Map<string,string>());
   const [checkModels, setCheckModels] = useState<Record<string, string>>({});
   const [refreshing, setRefreshing] = useState(false);
@@ -815,18 +834,37 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
   const [savedWarning, setSavedWarning] = useState<{id:string; message:string} | null>(null);
   const [search,setSearch] = useState("");
   const [filter,setFilter] = useState<"all"|"mine"|"attention">("all");
-  const loadProviders = (keyOnly = false) => {
+  const loadProviders = (keyOnly = false, externalSignal?: AbortSignal, snapshotOnly = false) => {
     const revision = ++providerRevision.current;
-    return fetchJson<ProvidersPage>(keyOnly ? "/admin/providers?sample=openrouter" : onReturn ? "/admin/providers?sample=0" : "/admin/providers").then(value => {
+    providerRead.current?.abort();
+    const request = new AbortController();
+    providerRead.current = request;
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(8000), ...(externalSignal ? [externalSignal] : [])]);
+    return waitForSource(fetchJson<ProvidersPage>(keyOnly ? "/admin/providers?sample=openrouter" : onReturn || snapshotOnly || externalSignal ? "/admin/providers?sample=0" : "/admin/providers", { signal, cache: "no-store" }), signal).then(value => {
       if (revision !== providerRevision.current) return;
       const changed:string[]=[];
+      const nextConnections = new Map<string, string>();
       for(const provider of value.providers??[]) {
         const identity=provider.source_health?.cost.connection_identity??provider.base;
         const previous=providerConnections.current.get(provider.id);
-        if(previous!==undefined && previous!==identity) {changed.push(provider.id);checkRequests.current.delete(provider.id);}
-        providerConnections.current.set(provider.id,identity);
+        if(previous!==undefined && previous!==identity) {
+          changed.push(provider.id);
+          checkRequests.current.get(provider.id)?.abort(); checkRequests.current.delete(provider.id);
+        }
+        nextConnections.set(provider.id,identity);
       }
-      if(changed.length)setChecks(current=>Object.fromEntries(Object.entries(current).filter(([id])=>!changed.includes(id))));
+      for (const id of providerConnections.current.keys()) {
+        if (!nextConnections.has(id)) {
+          changed.push(id);
+          checkRequests.current.get(id)?.abort(); checkRequests.current.delete(id);
+        }
+      }
+      providerConnections.current = nextConnections;
+      setRoutingNotice(current => current && nextConnections.get(current.id) !== current.identity ? null : current);
+      if(changed.length) {
+        setChecks(current=>Object.fromEntries(Object.entries(current).filter(([id])=>!changed.includes(id))));
+        setCheckIssues(current=>Object.fromEntries(Object.entries(current).filter(([id])=>!changed.includes(id))));
+      }
       setData(value);
       setLoadFailed(false);
       const id = newlyAdded.current;
@@ -838,6 +876,7 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
           setManaged(current => ({ ...current, [id]: true })); setPurpose("manage"); setActiveProvider(id);
         } else setErr("来源已保存，但在当前列表中找不到，请刷新后核对。");
       }
+      return value;
     }).catch(error => {
       if (revision === providerRevision.current) {
         if (newlyAdded.current) {
@@ -847,13 +886,16 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
         }
         throw error;
       }
-    });
+    }).finally(() => { if (providerRead.current === request) providerRead.current = null; });
   };
   const load = () => {
     loadProviders().catch(e => { setLoadFailed(true); setErr(String(e)); });
-    fetchJson<AgentsPage>("/admin/agents")
-      .then(value => { setAgents(value); setAgentsFailed(false); })
-      .catch(e => { setAgentsFailed(true); setErr(String(e)); });
+    agentsRead.current?.abort();
+    const request = new AbortController(); agentsRead.current = request;
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(8000)]);
+    waitForSource(fetchJson<AgentsPage>("/admin/agents", { signal }), signal)
+      .then(value => { if (agentsRead.current === request) { setAgents(value); setAgentsFailed(false); } })
+      .catch(e => { if (agentsRead.current === request) { setAgentsFailed(true); setErr(String(e)); } });
   };
   useEffect(load, [setErr]);
   useEffect(() => {
@@ -865,7 +907,15 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
   }, [setErr, Boolean(onReturn)]);
   useEffect(() => {
     const requests = checkRequests.current;
-    return () => requests.clear();
+    return () => {
+      providerRevision.current += 1;
+      providerRead.current?.abort(); providerRead.current = null;
+      agentsRead.current?.abort(); agentsRead.current = null;
+      routingRequest.current?.abort(); routingRequest.current = null;
+      directoryRequest.current?.abort(); directoryRequest.current = null;
+      for (const request of requests.values()) request.abort();
+      requests.clear();
+    };
   }, []);
 
   useEffect(()=>{
@@ -906,6 +956,7 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
   };
 
   const invalidateCheck = (id: string) => {
+    checkRequests.current.get(id)?.abort();
     checkRequests.current.delete(id);
     setChecks(current => {
       const next = { ...current };
@@ -934,46 +985,87 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
   };
 
   const check = async (p: ProviderSourceRow, model: string | undefined) => {
-    if (!model) return;
-    const request = Symbol();
+    if (!model || checkRequests.current.has(p.id)) return;
+    const request = new AbortController();
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(65000)]);
     checkRequests.current.set(p.id, request);
+    setCheckIssues(current => ({ ...current, [p.id]: "" }));
     setChecks(current => ({ ...current, [p.id]: "checking" }));
     try {
-      const result = await postJson<ProviderCheck>(`/admin/providers/${p.id}/check?${new URLSearchParams({model})}`, {});
+      const result = await waitForSource(postJson<ProviderCheck>(`/admin/providers/${encodeURIComponent(p.id)}/check?${new URLSearchParams({model})}`, {}, signal), signal);
       if (checkRequests.current.get(p.id) !== request) return;
       checkRequests.current.delete(p.id);
       setChecks(current => ({ ...current, [p.id]: result }));
-    } catch (e) {
+    } catch {
       if (checkRequests.current.get(p.id) !== request) return;
       invalidateCheck(p.id);
-      setErr(`检测 ${p.id} 失败 · ${readableActionError(e)}`);
+      setCheckIssues(current => ({ ...current, [p.id]: "检测结果尚未确认。已停止本地等待，模型调用可能仍在进行。请先核对来源状态，避免重复检测。" }));
+    }
+  };
+
+  const reconcileRouting = async () => {
+    if (!routingNotice?.unknown || routingRequest.current) return;
+    const notice = routingNotice;
+    const request = new AbortController(); routingRequest.current = request;
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(8000)]);
+    setRoutingPending(true);
+    try {
+      const page = await loadProviders(false, signal);
+      if (routingRequest.current !== request || providerConnections.current.get(notice.id) !== notice.identity) return;
+      const provider = page?.providers?.find(row => row.id === notice.id);
+      const actual = notice.action === "pause" ? provider?.paused : provider?.routing_disabled;
+      if (typeof actual !== "boolean") throw new Error("missing_routing_state");
+      setRoutingNotice({ ...notice, unknown: false, message: actual === notice.target
+        ? "已核对，当前路由状态符合刚才的目标。"
+        : "已核对，当前路由状态与刚才的目标不同。请按当前状态重新选择操作。" });
+    } catch {
+      if (routingRequest.current === request && providerConnections.current.get(notice.id) === notice.identity) setRoutingNotice({ ...notice, message: "路由状态尚未确认。读取当前状态失败，请稍后再核对；未重新提交更改。" });
+    } finally {
+      if (routingRequest.current === request) { routingRequest.current = null; setRoutingPending(false); }
     }
   };
 
   const updateRouting = async (p: ProviderSourceRow, action: "pause" | "resume-routing") => {
-    setRoutingPending(true);
+    if (routingRequest.current || routingNotice?.unknown) return;
+    const request = new AbortController(); routingRequest.current = request;
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(8000)]);
+    const notice = { id: p.id, identity: p.source_health?.cost.connection_identity ?? p.base,
+      action, target: action === "pause" ? !p.paused : false, unknown: true,
+      message: "路由状态尚未确认。已停止本地等待，更改可能已经生效；请先核对当前状态，避免重复提交。" };
+    setRoutingPending(true); setRoutingNotice(null);
     try {
-      const body = action === "pause" ? { paused: !p.paused } : {};
-      await postJson(`/admin/providers/${encodeURIComponent(p.id)}/${action}`, body);
-      await loadProviders();
-    } catch (e) {
-      setErr(`更新 ${p.id} 的路由状态失败 · ${e}`);
+      await waitForSource(postJson(`/admin/providers/${encodeURIComponent(p.id)}/${action}`, action === "pause" ? { paused: !p.paused } : {}, signal), signal);
+      const page = await loadProviders(false, signal);
+      if (routingRequest.current !== request || providerConnections.current.get(p.id) !== notice.identity) return;
+      const current = page?.providers?.find(row => row.id === p.id);
+      const actual = action === "pause" ? current?.paused : current?.routing_disabled;
+      if (actual !== notice.target) throw new Error("routing_state_not_confirmed");
+      setRoutingNotice({ ...notice, unknown: false, message: "已核对，当前路由状态符合刚才的目标。" });
+    } catch {
+      if (routingRequest.current === request && providerConnections.current.get(p.id) === notice.identity) setRoutingNotice(notice);
     } finally {
-      setRoutingPending(false);
+      if (routingRequest.current === request) { routingRequest.current = null; setRoutingPending(false); }
     }
   };
 
+  const readDirectoryState = async () => {
+    try { if (await loadProviders(false, undefined, true)) setDirectoryIssue("已重新读取本地目录状态，未重新请求厂商刷新。"); }
+    catch { setDirectoryIssue("本地目录状态暂不可读，保留上次目录。请稍后重新读取。"); }
+  };
   const refreshDirectory = async () => {
-    setRefreshing(true);
+    if (directoryRequest.current) return;
+    const request = new AbortController(); directoryRequest.current = request;
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(20000)]);
+    setRefreshing(true); setDirectoryIssue("");
     try {
-      const result = await postJson<OpenRouterCatalog>("/admin/providers/openrouter/catalog", {});
+      const result = await waitForSource(postJson<OpenRouterCatalog>("/admin/providers/openrouter/catalog", {}, signal), signal);
+      if (directoryRequest.current !== request) return;
       reportOpenCodeSync(result, setErr);
-      await loadProviders();
-    } catch (e) {
-      setData(current => current && { ...current, openrouter_catalog: null });
-      setErr(`刷新 OpenRouter 目录失败 · ${e}`);
+      if (!await loadProviders(false, signal)) throw new Error("directory_read_superseded");
+    } catch {
+      if (directoryRequest.current === request) setDirectoryIssue("目录刷新结果尚未确认，保留上次目录。已停止本地等待，厂商请求可能仍在进行；可先读取本地目录状态。");
     } finally {
-      setRefreshing(false);
+      if (directoryRequest.current === request) { directoryRequest.current = null; setRefreshing(false); }
     }
   };
 
@@ -987,6 +1079,13 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
   return (
     <div className="providers-page management-page">
       {returnControl}
+      {loadFailed && <p role="alert">来源列表读取失败，保留上次状态。<button onClick={load}>重新读取来源</button></p>}
+      {routingPending && <p role="status">正在处理路由状态…<button onClick={() => routingRequest.current?.abort()}>停止等待路由更新</button></p>}
+      {routingNotice && <p role="status">{routingNotice.id} · {routingNotice.message}
+        {routingNotice.unknown && <button disabled={routingPending} onClick={() => void reconcileRouting()}>核对路由状态</button>}
+      </p>}
+      {refreshing && <p role="status">正在刷新厂商目录…<button onClick={() => directoryRequest.current?.abort()}>停止等待目录刷新</button></p>}
+      {directoryIssue && <p role="status">{directoryIssue}<button disabled={refreshing} onClick={() => void readDirectoryState()}>读取本地目录状态</button></p>}
       <div className="task-workspace-pane" hidden={activeProvider!==null || catalogVisible || adding}>
       {costFrom && <div>
         <button ref={costReturn} disabled={costBusy} onClick={returnFromCost}>返回模型源 · {costFrom}</button>
@@ -1101,7 +1200,7 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
             <p className="muted">这个 Key 仅供 Aubridge 访问厂商。接入聊天应用时，请使用单独签发的应用凭据。</p>
             <KeyForm key={preset.id} p={preset} onBusyChange={presetBusy} onDone={() => { invalidateCheck(preset.id); load(); }} setErr={setErr} />
           </>}
-          {preset.id === "openrouter" && preset.key_set && <OpenRouterKeyFacts status={data.openrouter_key_status} onRead={() => loadProviders(true)} />}
+          {preset.id === "openrouter" && preset.key_set && <OpenRouterKeyFacts status={data.openrouter_key_status} onRead={() => loadProviders(true).then(() => {})} />}
           <div className="actions"><button className="ghost" disabled={addBusy} onClick={() => { setAdding(false); setAddChoice(null); setManaged(current=>({...current,[preset.id]:true})); setPurpose("manage"); setActiveProvider(preset.id); }}>查看来源状态与检测</button></div>
         </section> : <SourcePicker rows={rows} onPick={setAddChoice} onCustom={() => setAddChoice("custom")} />}
       </TaskView>}
@@ -1165,7 +1264,9 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
                     <button disabled={!(p.ready || p.source_health?.credential.required === false && p.source_health.credential.usable) || !checkModel || result === "checking"} onClick={() => { if (checkModel === retryModel) setRepair(null); void check(p, checkModel); }}>
                       {result === "checking" ? "检测中…" : "检测连接"}
                     </button>
+                    {result === "checking" && <button onClick={() => checkRequests.current.get(p.id)?.abort()}>停止等待检测</button>}
                   </div>
+                  {checkIssues[p.id] && <p role="status">{checkIssues[p.id]}<button onClick={() => void loadProviders(false, undefined, true).catch(() => setErr("来源状态暂不可读，请稍后再核对。"))}>读取来源状态</button></p>}
                   <p className="muted">向选中模型发送一条短请求，可能使用额度或产生费用。此显式检测独立于自动推理的费用范围，不会修改费用选择。</p>
                   {result && result !== "checking" && result.model === checkModel && <p role="status">
                     {fmtRouteReason(result.status)}
@@ -1188,8 +1289,8 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
                   </div>}
                 </section>
                 <div className="actions">
-                  <button id={p.routing_disabled ? undefined : "source-toggle-" + p.id} disabled={routingPending} onClick={() => updateRouting(p, "pause")}>{p.id === "claude-cli" ? p.paused ? "启用 Claude CLI（待实机验证）" : "停用" : p.paused ? "恢复推理" : "暂停推理"}</button>
-                  {p.routing_disabled && <button id={"source-toggle-" + p.id} disabled={routingPending} onClick={() => updateRouting(p, "resume-routing")}
+                  <button id={p.routing_disabled ? undefined : "source-toggle-" + p.id} disabled={routingPending || routingNotice?.unknown} onClick={() => updateRouting(p, "pause")}>{p.id === "claude-cli" ? p.paused ? "启用 Claude CLI（待实机验证）" : "停用" : p.paused ? "恢复推理" : "暂停推理"}</button>
+                  {p.routing_disabled && <button id={"source-toggle-" + p.id} disabled={routingPending || routingNotice?.unknown} onClick={() => updateRouting(p, "resume-routing")}
                     title="确认上游限制已解除后，允许该源再次参与路由">重新允许路由</button>}
                   {p.source === "custom" && <>
                     <button onClick={() => setEditingProvider(p)}>编辑来源</button>
@@ -1199,7 +1300,7 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
               </div>
           </div>
           <div className="task-workspace-pane" hidden={purpose!=="quota"}>
-                  {p.id === "openrouter" && p.key_set && <OpenRouterKeyFacts status={data.openrouter_key_status} onRead={() => loadProviders(true)} />}
+                  {p.id === "openrouter" && p.key_set && <OpenRouterKeyFacts status={data.openrouter_key_status} onRead={() => loadProviders(true).then(() => {})} />}
                   {(p.util_5h != null || p.util_7d != null) ? (
                     <p className="muted">
                       5 小时 / 7 天窗口已用:{fmtUtil(p)}
@@ -1213,7 +1314,7 @@ export function Providers({ setErr, onReturn, returnLabel, onBusyChange, startAd
 
           </div>
           <div className="task-workspace-pane" hidden={purpose!=="directory"}>
-            {directoryVisited[p.id] && <ModelDirectory provider={p} onDone={loadProviders} setErr={setErr} onBusyChange={directoryActivity} />}
+            {directoryVisited[p.id] && <ModelDirectory provider={p} onDone={() => loadProviders().then(() => {})} setErr={setErr} onBusyChange={directoryActivity} />}
           </div>
           <div className="task-workspace-pane" hidden={purpose!=="routing"}>
             {models.length ? <ul className="model-list">{models.map(model=><li key={model}>{model}

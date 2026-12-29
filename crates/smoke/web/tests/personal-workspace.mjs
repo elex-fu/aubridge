@@ -144,7 +144,7 @@ export async function verifyPersonalWorkspace({ start, btn, record, shot, chat, 
   assert.equal(policy.daily_calls,10);assert.equal(policy.daily_tokens,15);assert.equal(policy.stop_at_tokens,true);
   const picker = dialog.getByLabel("要填写的客户端");
   const templates = [];
-  for (const [value,base,path,auth] of [["magpie","/v1","/chat/completions","Authorization: Bearer"],["responses","/v1","/responses","Authorization: Bearer"],["anthropic","","/v1/messages","x-api-key"]]) {
+  for (const [value,base,path,auth] of [["magpie","/v1","/chat/completions","Authorization: Bearer"],["responses","/v1","/responses","Authorization: Bearer"],["anthropic","","/v1/messages","x-api-key"],["gemini","/v1beta","/models/sonnet:generateContent","x-goog-api-key"]]) {
     await picker.selectOption(value);
     const endpoint = session.endpoint+base;
     await dialog.locator(".client-field").getByText(endpoint,{exact:true}).waitFor();
@@ -156,6 +156,17 @@ export async function verifyPersonalWorkspace({ start, btn, record, shot, chat, 
     if (value==="responses") assert.ok(text.includes('{"stream":true,"store":false}'));
     templates.push({value,base,path,auth});
   }
+  await dialog.getByText("连接示例（不含 Key）",{exact:true}).click();
+  const examples=dialog.locator(".connection-examples");
+  assert.equal(await examples.getByLabel("示例接口").inputValue(),"gemini");
+  for (const language of ["curl","python"]) {
+    await examples.getByLabel("示例语言").selectOption(language);
+    await btn(examples,"复制示例（不含 Key）").click();
+    const code=await page.evaluate(()=>window.templateCopy);
+    assert.ok(code.includes("AUBRIDGE_API_KEY") && code.includes("/v1beta/models/sonnet:generateContent"));
+    assert.ok(![restricted.secret,limited.secret,other.secret,session.admin_token].some(secret=>code.includes(secret)));
+  }
+  await dialog.getByText("连接示例（不含 Key）",{exact:true}).click();
   assert.equal(host.count(),0);
   await btn(dialog,"检查本机凭据").click();await dialog.getByText(/本机网关已接受/).waitFor();
   assert.equal((await chat(host,other.secret,"sonnet")).status,200);

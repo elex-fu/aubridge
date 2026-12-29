@@ -117,26 +117,50 @@ function Usage({label,w}:{label:string;w:Window}){
     {w.remaining_calls != null && <small>还可发 {fmt(w.remaining_calls)} 次</small>}
     <small>下次重置 {fmtTime(w.reset_at)}</small></div>
 }
-export function ClientBudget({id,disabled,onObserve,receiptLimit,refreshRevision,onSaved,focusOnOpen}:{
+type ClientBudgetProps = {
   id:string;disabled:boolean;onObserve:()=>void;receiptLimit?:"client-call-limit"|"client-token-limit";
   refreshRevision?:number;onSaved?:()=>void;focusOnOpen?:boolean;
-}){
+};
+export function ClientBudget(props: ClientBudgetProps) {
+  return <ClientBudgetContent key={props.id} {...props}/>;
+}
+function ClientBudgetContent({id,disabled,onObserve,receiptLimit,refreshRevision,onSaved,focusOnOpen}:ClientBudgetProps){
   const [report,setReport]=useState<ClientBudgetReport|null>(null);
   const [edit,setEdit]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(""),[message,setMessage]=useState("");
+  const [reading,setReading]=useState(true),[readError,setReadError]=useState("");
   const [draft,setDraft]=useState<Record<string,string>>({}),[stop,setStop]=useState(false),[version,reload]=useState(0);
   const [limitLifted,setLimitLifted]=useState(false);
   const [draftRevision,setDraftRevision]=useState(0);
   const [proposal,setProposal]=useState<{changes:CallChange[];snapshot:CallSnapshot} | null>(null);
   const editableFields = fields.filter(([key]) => report?.week || (key !== "weekly_tokens" && key !== "weekly_calls"));
   const heading=useRef<HTMLHeadingElement>(null);
+  const pendingRead=useRef<AbortController|null>(null),pendingSave=useRef<AbortController|null>(null);
+  const unconfirmedSave=useRef(false);
   useEffect(()=>{if(focusOnOpen) heading.current?.focus();},[id,focusOnOpen]);
+  useEffect(()=>()=>{pendingSave.current?.abort();pendingSave.current=null;},[]);
   const endpoint="/admin/client-connections/"+encodeURIComponent(id)+"/budget";
-  useEffect(()=>{const ac=new AbortController();setError("");
-    fetchJson<ClientBudgetReport>(endpoint,{signal:ac.signal,cache:"no-store"}).then(r=>{if(!ac.signal.aborted)setReport(r)}).catch(()=>{if(!ac.signal.aborted){setReport(null);setError("暂时无法读取用量保护。")}});
-    return ()=>ac.abort();
+  useEffect(()=>{
+    if(pendingSave.current)return;
+    const ac=new AbortController(),signal=AbortSignal.any([ac.signal,AbortSignal.timeout(8000)]);
+    pendingRead.current=ac;setReading(true);setReadError("");
+    fetchJson<ClientBudgetReport>(endpoint,{signal,cache:"no-store"}).then(r=>{
+      if(pendingRead.current!==ac || signal.aborted)return;
+      setReport(r);
+      if(unconfirmedSave.current){
+        unconfirmedSave.current=false;
+        setMessage("已重新读取当前生效的用量保护，请核对后再修改。之前的保存没有自动重试。");
+      }
+    }).catch(()=>{
+      if(pendingRead.current!==ac || ac.signal.aborted)return;
+      setReadError(signal.aborted ? "用量保护读取超时，请重新刷新。" : "暂时无法读取用量保护，请重新刷新。");
+    }).finally(()=>{
+      if(pendingRead.current===ac){pendingRead.current=null;setReading(false);}
+    });
+    return ()=>{ac.abort();if(pendingRead.current===ac)pendingRead.current=null;};
   },[endpoint,version,refreshRevision]);
+  const currentReport=!!report && !reading && !readError;
   function start(changes: CallChange[] = []) {
-    if(!report)return;
+    if(!report || !currentReport || busy)return;
     const values = Object.fromEntries(editableFields.map(([k])=>[k,report.policy[k]?.toString()??""]));
     for (const {field,after} of changes) values[field] = String(after);
     setProposal(changes.length ? {changes, snapshot:{
@@ -147,31 +171,40 @@ export function ClientBudget({id,disabled,onObserve,receiptLimit,refreshRevision
     setDraftRevision(report.revision);setDraft(values);setStop(report.policy.stop_at_tokens);
     setMessage("");setError("");setLimitLifted(false);setEdit(true);
   }
-  async function save(){if(!report || busy || disabled || report.editable === false)return;
+  async function save(){if(!report || !currentReport || pendingSave.current || busy || disabled || report.editable === false)return;
     const policy:Limits={daily_tokens:null,monthly_tokens:null,daily_calls:null,monthly_calls:null,monthly_usd_alert:null,stop_at_tokens:stop,
       ...(report.week && {weekly_tokens:null, weekly_calls:null})};
     for(const [k] of editableFields){const v=(draft[k]??"").trim();if(!v)continue;const n=Number(v);
       if(!Number.isFinite(n) || (k==="monthly_usd_alert" ? n<=0 || n>1e9 : !Number.isSafeInteger(n) || n<0 || n>1e12)) {setError("请填写有效的非负整数。美元提醒须大于零。");return;}policy[k]=n;}
     if(stop && !periods.some(({tokens}) => policy[tokens] != null)){setError("请至少填写一个周期的 token 提醒值。");return;}
+    const request=new AbortController();pendingSave.current=request;
+    pendingRead.current?.abort();pendingRead.current=null;
     setBusy(true);setError("");
     try{
       const next=await postJson<ClientBudgetReport>(endpoint,{
         expected_revision:draftRevision, policy, expected_call_limit:proposal?.snapshot,
-      },AbortSignal.timeout(12000));setReport(next);setEdit(false);setMessage("已保存，只影响这个应用。");
+      },AbortSignal.any([request.signal,AbortSignal.timeout(12000)]));
+      if(pendingSave.current!==request || request.signal.aborted)return;
+      setReport(next);setEdit(false);setMessage("已保存，只影响这个应用。");
       setLimitLifted(!!report.block && !next.block);onSaved?.();}
     catch(e){
-      setEdit(false);setReport(null);
-      setMessage(proposal && e instanceof Error && e.message==="client-budget-changed"
+      if(pendingSave.current!==request || request.signal.aborted)return;
+      const changed=!!proposal && e instanceof Error && e.message==="client-budget-changed";
+      unconfirmedSave.current=!changed;
+      setEdit(false);setLimitLifted(false);setReading(true);setReadError("");
+      setMessage(changed
         ? "用量或上限已经变化，请核对最新数值再调整。"
         : "未能确认保存结果。请核对重新读取的设置后再修改。");
       reload(n=>n+1);
     }
-    finally{setBusy(false);}
+    finally{if(pendingSave.current===request){pendingSave.current=null;setBusy(false);}}
   }
-  const changes=report && !disabled ? nextCallChanges(report) : [];
+  const changes=report && currentReport && !disabled ? nextCallChanges(report) : [];
   const editing=edit && !disabled && report?.editable !== false;
   return <section className="client-section" aria-label={receiptLimit ? "本次限额处理" : "此应用的用量保护"}><div className="panel-heading"><h3 ref={heading} tabIndex={-1}>{receiptLimit ? "此应用的当前限额" : "此应用的用量保护"}</h3>
-    <button className="ghost" disabled={busy||editing} onClick={()=>{setMessage("");reload(n=>n+1)}}>刷新用量</button></div>
+    <button className="ghost" disabled={busy||editing||reading} onClick={()=>{if(!unconfirmedSave.current)setMessage("");reload(n=>n+1)}}>刷新用量</button></div>
+    {reading && <p role="status">{report ? "正在刷新用量保护，以下为上次读取的数据。" : "正在读取用量保护…"}</p>}
+    {readError && <p role="alert">{readError}{report && " 以下为上次读取的数据，尚未确认当前用量与设置。"}</p>}
     {report && <>{receiptLimit ? <>
       {periods.map(({id,name:period,tokens}) => {
         const w = report[id], tokenLimit = report.policy[tokens];
@@ -181,7 +214,7 @@ export function ClientBudget({id,disabled,onObserve,receiptLimit,refreshRevision
         return tokenLimit != null && <p key={period}>{period}限额周期 · {tokenUsage(w)}，提醒值 {fmt(tokenLimit)}
           {usageCoverage(w) ? ` · ${usageCoverage(w)}` : ` · 距提醒值还差 ${fmt(Math.max(0, tokenLimit-w.tokens))}`} · {fmtTime(w.reset_at)} 重置</p>;
       })}
-      {(disabled || report.editable === false) ? <p>这份连接当前无法发起新请求。</p> : !report.block && <p>这条回执记录了此前的拦截。当前限额允许再次尝试。</p>}
+      {(disabled || report.editable === false) ? <p>这份连接当前无法发起新请求。</p> : currentReport && !report.block && <p>这条回执记录了此前的拦截。当前限额允许再次尝试。</p>}
     </> : <><div className="budget-windows">{periods.map(({id,name}) => {
       const w = report[id];
       return w && <Usage key={id} label={name + "限额周期"} w={w}/>;
@@ -193,7 +226,7 @@ export function ClientBudget({id,disabled,onObserve,receiptLimit,refreshRevision
         {periods.some(({tokens}) => report.policy[tokens] != null) && (report.policy.stop_at_tokens?" · 达到 token 提醒值后暂停新请求":" · token 仅提醒")}</p>
         {!disabled && report.editable !== false && <div className="actions">
           {changes.length>0 && <button className="ghost" onClick={()=>start(changes)}>按当前用量再留 1 次</button>}
-          <button className="ghost" onClick={()=>start()}>{receiptLimit ? "调整此应用上限" : "设置用量保护"}</button></div>}</>}
+          <button className="ghost" disabled={!currentReport||busy} onClick={()=>start()}>{receiptLimit ? "调整此应用上限" : "设置用量保护"}</button></div>}</>}
       {editing && <form onSubmit={e=>{e.preventDefault();void save()}}>
         {proposal ? <><p>按当前用量，保存后还可发 1 次请求。新的次数上限在以后周期继续生效。</p>
           <ul>{proposal.changes.map(change=><li key={change.field}>{change.label} {fmt(change.before)} → {fmt(change.after)}</li>)}</ul></> :
@@ -201,14 +234,14 @@ export function ClientBudget({id,disabled,onObserve,receiptLimit,refreshRevision
         <div className="budget-inputs">{editableFields.map(([k,l])=><label key={k}>{l}<input type="number" min={k==="monthly_usd_alert"?0.00000001:0} max={k==="monthly_usd_alert"?1e9:1e12} step={k==="monthly_usd_alert"?"any":"1"} placeholder="不设置" value={draft[k]??""} disabled={busy} onChange={e=>setDraft({...draft,[k]:e.target.value})}/></label>)}</div>
         <label className="check"><input type="checkbox" checked={stop} disabled={busy} onChange={e=>setStop(e.target.checked)}/> 达到 token 提醒值后暂停新请求</label>
         <p className="muted">次数上限在发往厂商前执行。token 以厂商回执为准，最后一条回复可能跨过提醒值。启用暂停后，本应用一次放行一条，若用量缺失将暂停到周期重置。查询模型列表不计数。</p></>}
-        <div className="actions"><button type="submit" className="button-primary" disabled={busy}>保存用量保护</button><button type="button" className="ghost" disabled={busy} onClick={()=>{setEdit(false);setError("")}}>取消修改</button></div>
+        <div className="actions"><button type="submit" className="button-primary" disabled={busy||!currentReport}>保存用量保护</button><button type="button" className="ghost" disabled={busy} onClick={()=>{setEdit(false);setError("")}}>取消修改</button></div>
       </form>}</>}
     {error && <p role="alert">{error}</p>}{message && <p role="status">{message}</p>}
-    {limitLifted && report && !report.block && !disabled && <div>
+    {limitLifted && report && currentReport && !report.block && !disabled && <div>
       <p>本机已解除这项限制。请到原应用发一条消息，收到新回执后再确认结果。</p>
       <p>如果 Magpie 仍显示上一次 Aubridge 的次数或 token 上限，可在 Magpie 的「供应商」打开对应来源，点「立即重试」。若提示厂商限流，请按厂商给出的时间重试。</p>
     </div>}
-    {report && !report.block && !disabled && report.editable !== false && (limitLifted || receiptLimit) &&
+    {report && currentReport && !report.block && !disabled && report.editable !== false && (limitLifted || receiptLimit) &&
       <button className="ghost" onClick={onObserve}>观察原应用的新回执</button>}
   </section>
 }

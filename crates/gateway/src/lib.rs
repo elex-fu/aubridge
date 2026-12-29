@@ -95,6 +95,12 @@ pub fn app(state: Arc<GatewayState>) -> Router {
                 analytics::read(state, headers, query)
             })
         })
+        .route("/admin/analytics/sessions", {
+            let state = state.clone();
+            get(move |headers: HeaderMap, query: Result<Query<analytics::SessionsQuery>, QueryRejection>| {
+                analytics::sessions(state, headers, query)
+            })
+        })
         .route("/admin/analytics/app-receipts", {
             let state = state.clone();
             get(move |headers: HeaderMap, query: Result<Query<analytics::ReceiptsQuery>, QueryRejection>| {
@@ -1508,6 +1514,9 @@ struct GatewayHistoryQuery {
     failure_reason: Option<String>,
     kind: Option<String>,
     model: Option<String>,
+    requested_model: Option<String>,
+    served_model: Option<String>,
+    protocol: Option<String>,
     before: Option<String>,
 }
 
@@ -1571,6 +1580,20 @@ async fn gateway_route(
     if !matches!(kind, None | Some("free_tier" | "subscription")) {
         return error_response(StatusCode::BAD_REQUEST, "invalid history kind");
     }
+    if !matches!(
+        query.protocol.as_deref(),
+        None | Some(
+            "messages"
+                | "chat_completions"
+                | "responses"
+                | "verify_model"
+                | "gemini"
+                | "other"
+                | "unknown"
+        )
+    ) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid history protocol");
+    }
     let before = if let Some(value) = &query.before {
         let Some(cursor) = history_cursor(value) else {
             return error_response(StatusCode::BAD_REQUEST, "invalid history cursor");
@@ -1622,6 +1645,15 @@ async fn gateway_route(
                 .as_deref()
                 .map(str::trim)
                 .filter(|value| !value.is_empty()),
+            requested_model: query
+                .requested_model
+                .as_deref()
+                .filter(|value| !value.trim().is_empty()),
+            served_model: query
+                .served_model
+                .as_deref()
+                .filter(|value| !value.trim().is_empty()),
+            protocol: query.protocol.as_deref(),
             before,
         };
         if ranged {
@@ -1935,7 +1967,7 @@ async fn provider_pause_route(
     match state.set_provider_paused(&id, request.paused) {
         Ok(()) => {
             if id == crate::claude_cli::ID && !request.paused {
-                state.refresh_claude_cli().await;
+                let _ = state.refresh_claude_cli().await;
             }
             Json(serde_json::json!({"paused": request.paused})).into_response()
         }

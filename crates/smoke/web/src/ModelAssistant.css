@@ -17,6 +17,9 @@
 .model-consent input[type=password] { flex: 1 1 160px; min-width: 0; height: 34px; }
 .model-consent .assist-line { justify-content: flex-end; }
 .model-advice .model-result { background: var(--surface); border-radius: 10px; padding: 10px; margin-bottom: 0; }
+.model-check-evidence { margin: 10px 0; border-left: 3px solid var(--line); padding: 5px 10px; overflow-wrap: anywhere; }
+.model-check-evidence p { margin: 5px 0; }
+.model-check-evidence small { display: block; color: var(--muted); }
 .alias-editor label { display: flex; align-items: center; flex: 1 1 154px; gap: 8px; }
 .alias-editor input { min-width: 0; flex: 1; }
 .alias-dialog textarea { width: 100%; margin-top: 12px; resize: vertical; font: 13px/1.6 ui-monospace, monospace; padding: 10px; border-radius: 10px; border: 1px solid var(--control-line); background: var(--surface); color: inherit; }

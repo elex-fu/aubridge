@@ -19,6 +19,12 @@ struct Installed {
     status: &'static str,
     preview_id: Option<String>,
     launch_command: Option<String>,
+    connection_id: Option<String>,
+    connection_revision: Option<i64>,
+    connection_created_at: Option<i64>,
+    connection_rotated_at: Option<i64>,
+    observed_at: u64,
+    review_reason: Option<&'static str>,
 }
 
 fn db(state: &GatewayState) -> Result<MutexGuard<'_, Ledger>, &'static str> {
@@ -37,20 +43,65 @@ fn inspect(
 ) -> Option<Installed> {
     let id = w.id();
     let launch = state.validation_launch_command(id)?;
+    let existing = state.managed_connection_for(id);
+    let now = unix_now();
     let mut row = Installed {
         id,
         name: w.name(),
         status: "review",
         preview_id: None,
         launch_command: None,
+        connection_id: existing
+            .as_ref()
+            .map(|c| c.id.clone())
+            .or_else(|| pending.map(|p| p.id.clone())),
+        connection_revision: existing.as_ref().map(|c| c.revision),
+        connection_created_at: existing.as_ref().map(|c| c.created_at),
+        connection_rotated_at: existing.as_ref().and_then(|c| c.rotated_at),
+        observed_at: now,
+        review_reason: None,
     };
     if !state.can_create_agent_target(id) {
+        row.review_reason = Some("config_target_unsafe");
         return Some(row);
     }
-    let existing = state.managed_connection_for(id);
-    let owned = w.managed_credential().ok();
+    if let Some(c) = &existing {
+        row.review_reason = if c.disabled_at.is_some() {
+            Some("connection_disabled")
+        } else if c.archived {
+            Some("connection_archived")
+        } else if c.paused {
+            Some("connection_paused")
+        } else if !c.active_at(now as i64) {
+            Some("connection_expired")
+        } else {
+            None
+        };
+        if row.review_reason.is_some() {
+            return Some(row);
+        }
+    }
+    if let Some(p) = pending {
+        let matches = p.kind == id
+            && match (&existing, p.expected_revision) {
+                (None, None) => true,
+                (Some(c), Some(revision)) => c.id == p.id && c.revision == revision,
+                _ => false,
+            };
+        if !matches {
+            row.review_reason = Some("pending_conflict");
+            return Some(row);
+        }
+    }
+    let owned = match w.managed_credential() {
+        Ok(owned) => owned,
+        Err(_) => {
+            row.review_reason = Some("config_unreadable");
+            return Some(row);
+        }
+    };
     row.status = match (&owned, pending, &existing) {
-        (Some(ManagedCredential::Owned(key)), None, _)
+        (ManagedCredential::Owned(key), None, _)
             if w.wired()
                 && w.drift() == Some(agents::Drift::Clean)
                 && state
@@ -69,18 +120,29 @@ fn inspect(
                 ..row
             });
         }
-        (Some(ManagedCredential::Owned(key)), Some(p), None)
-            if verifier(key) == p.secret_hash && w.wired() =>
+        (ManagedCredential::Owned(key), Some(p), _)
+            if verifier(key) == p.secret_hash
+                && w.wired()
+                && w.drift() == Some(agents::Drift::Clean)
+                && state.managed_target_is_private(id) =>
         {
             "resume"
         }
-        (Some(ManagedCredential::Unwired), _, None) => "new",
-        (Some(ManagedCredential::Unwired), None, Some(c))
-            if c.active_at(unix_now() as i64) && !c.archived =>
-        {
-            "reconnect"
+        (ManagedCredential::Unwired, _, None) => "new",
+        (ManagedCredential::Unwired, _, Some(_)) => "reconnect",
+        _ => {
+            row.review_reason = Some(match owned {
+                ManagedCredential::Drifted => "config_drifted",
+                ManagedCredential::Owned(_)
+                    if !w.wired() || w.drift() != Some(agents::Drift::Clean) =>
+                {
+                    "config_drifted"
+                }
+                _ if pending.is_some() => "pending_conflict",
+                _ => "credential_mismatch",
+            });
+            return Some(row);
         }
-        _ => return Some(row),
     };
     // Bind confirmation to the executable, config, gateway and current grant.
     // Keep the internal validation fingerprint and reservation verifier private.
@@ -88,10 +150,11 @@ fn inspect(
     row.preview_id = Some(credentials::quota::subject_tag(
         "agent-install",
         &format!(
-            "{}\0{id}\0{}\0{identity}\0{}",
+            "{}\0{id}\0{}\0{identity}\0{}\0{:?}",
             state.admin_token(),
             row.status,
-            pending.map_or("", |p| &p.secret_hash)
+            pending.map_or("", |p| &p.secret_hash),
+            pending.and_then(|p| p.expected_revision)
         ),
     ));
     Some(row)
@@ -218,6 +281,7 @@ fn install(state: &GatewayState, id: &str, preview: &str) -> Result<Installed, &
         kind: id.into(),
         name: w.name().into(),
         secret_hash: String::new(),
+        expected_revision: existing.as_ref().map(|c| c.revision),
     };
     if row.status == "resume" {
         grant.secret_hash = pending.ok_or(CHANGED)?.secret_hash;
@@ -227,15 +291,15 @@ fn install(state: &GatewayState, id: &str, preview: &str) -> Result<Installed, &
             crate::runtime::random_token().map_err(|_| UNAVAILABLE)?
         );
         grant.secret_hash = verifier(&key);
-        if existing.is_none() {
-            db(state)?
-                .stage_agent_install(&grant, pending.as_ref().map(|p| p.secret_hash.as_str()))
-                .map_err(|_| UNAVAILABLE)?;
-        }
+        db(state)?
+            .stage_agent_install(
+                &grant,
+                pending.as_ref().map(|p| p.secret_hash.as_str()),
+                unix_now() as i64,
+            )
+            .map_err(|_| UNAVAILABLE)?;
         if w.apply_registered(&key).is_err() {
-            if existing.is_none()
-                && matches!(w.managed_credential(), Ok(ManagedCredential::Unwired))
-            {
+            if matches!(w.managed_credential(), Ok(ManagedCredential::Unwired)) {
                 db(state)?
                     .discard_client_migration(&grant.id, &grant.secret_hash)
                     .map_err(|_| UNAVAILABLE)?;
@@ -259,11 +323,7 @@ fn install(state: &GatewayState, id: &str, preview: &str) -> Result<Installed, &
             return Err(UNAVAILABLE);
         }
         let now = unix_now() as i64;
-        let result = if let Some(c) = existing {
-            store.mutate_client(&c.id, c.revision, Some(&grant.secret_hash), now)
-        } else {
-            store.finish_agent_install(&grant.id, &grant.secret_hash, now)
-        };
+        let result = store.finish_agent_install(&grant.id, &grant.secret_hash, now);
         match result {
             Ok(connection) => registry.publish(connection, Some(grant.secret_hash)),
             Err(_) => {

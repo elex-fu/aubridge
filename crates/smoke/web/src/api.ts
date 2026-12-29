@@ -70,8 +70,9 @@ export function listenServingChanged(handler: (serving: boolean) => void): Promi
 }
 
 let access: Promise<GatewayAccess> | undefined;
+let pendingAccess: Promise<GatewayAccess> | undefined;
 
-export function resetGatewayAccess(): void { access = undefined; }
+export function resetGatewayAccess(): void { access = undefined; pendingAccess = undefined; }
 
 async function gatewayAccess(signal?: AbortSignal | null): Promise<GatewayAccess> {
   signal?.throwIfAborted();
@@ -85,15 +86,28 @@ async function gatewayAccess(signal?: AbortSignal | null): Promise<GatewayAccess
       return { ...session, endpoint: url.origin };
     });
     access = request;
-    void request.catch(() => { if (access === request) access = undefined; });
+    pendingAccess = request;
+    void request.then(() => {
+      if (pendingAccess === request) pendingAccess = undefined;
+    }, () => {
+      if (access === request) access = undefined;
+      if (pendingAccess === request) pendingAccess = undefined;
+    });
   }
-  if (!signal) return access;
+  const request = access;
+  if (!signal) return request;
   // The gateway may be restarting while the native bridge still owns the request.
   let onAbort: (() => void) | undefined;
   try {
-    return await Promise.race([access, new Promise<never>((_, reject) => {
-      onAbort = () => reject(signal.reason);
-      signal.addEventListener("abort", onAbort, { once: true });
+    return await Promise.race([request, new Promise<never>((_, reject) => {
+      onAbort = () => {
+        // Release only this unresolved generation so a later refresh can invoke
+        // the native bridge again without evicting a newer or valid session.
+        if (access === request && pendingAccess === request) resetGatewayAccess();
+        reject(signal.reason);
+      };
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
     })]);
   } finally { if (onAbort) signal.removeEventListener("abort", onAbort); }
 }
@@ -162,9 +176,19 @@ export async function fetchJson<T>(path: string, init?: RequestInit): Promise<T>
 
 // The page test is ordinary inference attributed to ui-test, never an admin call.
 async function fetchModelTest(path: string, signal: AbortSignal, body?: unknown): Promise<Response> {
+  signal.throwIfAborted();
   const core = (window as Window & { __TAURI__?: { core: TauriCore } }).__TAURI__?.core;
   if (!core) throw new Error("请从 aubridge 桌面窗口测试模型");
-  const [endpoint, token] = await Promise.all([gatewayEndpoint(), core.invoke<string>("gateway_test_token")]);
+  const native = Promise.all([gatewayEndpoint(signal), core.invoke<string>("gateway_test_token")]);
+  let onAbort: (() => void) | undefined;
+  let endpoint: string, token: string;
+  try {
+    [endpoint, token] = await Promise.race([native, new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    })]);
+  } finally { if (onAbort) signal.removeEventListener("abort", onAbort); }
   signal.throwIfAborted();
   return fetch(endpoint + path, {
     method: body === undefined ? "GET" : "POST",
@@ -224,6 +248,7 @@ export interface ModelTestReceipt {
   reply: string | null;
   truncated: boolean;
   message: string;
+  requestId: string | null;
 }
 
 /** Only the Messages completion contract can establish this request's success. */
@@ -234,7 +259,7 @@ export function classifyModelTest(status: number, value: unknown, provider: stri
     state: "failed", httpStatus: status,
     provider: source && source !== "none" ? source : null,
     responseModel: typeof body?.model === "string" && body.model.trim() ? body.model : null,
-    reply: null, truncated: false, message: "",
+    reply: null, truncated: false, message: "", requestId: null,
   };
   const content = Array.isArray(body?.content) ? body.content : [];
   if (status < 200 || status >= 300 || body?.error != null || body?.type === "error" ||
@@ -262,16 +287,22 @@ export function classifyModelTest(status: number, value: unknown, provider: stri
   };
 }
 
-export async function testProxyModel(model: string, signal: AbortSignal): Promise<ModelTestReceipt> {
+export async function testProxyModel(model: string, signal: AbortSignal, onRequestId?: (requestId: string) => void): Promise<ModelTestReceipt> {
   const response = await fetchModelTest("/v1/messages", signal, {
     model, stream: false, max_tokens: 512,
     messages: [{ role: "user", content: "只回复 OK。" }],
   });
-  const body: unknown = await response.json().catch(error => {
+  const requestId = response.headers.get("x-aubridge-request-id")?.trim() || null;
+  if (requestId) onRequestId?.(requestId);
+  let body: unknown;
+  try { body = await response.json(); }
+  catch (error) {
     if (signal.aborted) throw error;
-    return null;
-  });
-  return classifyModelTest(response.status, body, response.headers.get("x-aubridge-provider"));
+    if (response.ok) return { ...classifyModelTest(response.status, null, response.headers.get("x-aubridge-provider")),
+      state: "unconfirmed", requestId, message: "未能完整读取本次回复。请先查看已有请求记录，避免重复测试。" };
+    body = null;
+  }
+  return { ...classifyModelTest(response.status, body, response.headers.get("x-aubridge-provider")), requestId };
 }
 
 export function postJson<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
@@ -349,6 +380,7 @@ export interface SkippedCandidate {
 }
 
 export interface DecisionRow {
+  client_id?: string | null;
   session_id?: string | null;
   parent_session_id?: string | null;
   purpose?: string | null;

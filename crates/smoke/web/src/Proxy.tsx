@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { GatewayPage, DecisionAttempt, DecisionRow, SkippedCandidate, deleteJson, fetchJson, postJson, listenServingChanged } from "./api";
+import { GatewayPage, DecisionAttempt, DecisionRow, deleteJson, fetchJson, postJson, listenServingChanged } from "./api";
 import { fmtDuration, fmtRouteReason, fmtTime } from "./format";
 import { SessionDiagnostics } from "./SessionDiagnostics";
 import { Dialog } from "./Dialog";
@@ -8,6 +8,9 @@ import { TaskView } from "./TaskView";
 import { Analytics } from "./Analytics";
 import { SourceInspection } from "./Providers";
 import { AnalyticsRange, analyticsQuery, validRange } from "./analytics-types";
+import { ReceiptDiagnosis } from "./ClientDiagnosis";
+import { projectTrace, receiptDuration } from "./receipt-diagnosis";
+export { projectTrace } from "./receipt-diagnosis";
 
 function historicalKind(d: DecisionRow): "free_tier" | "subscription" | "unknown" {
   if (!Array.isArray(d.attempts)) return "unknown";
@@ -24,14 +27,14 @@ function historicalKind(d: DecisionRow): "free_tier" | "subscription" | "unknown
 }
 
 function DecisionTrace({ trace }: { trace: ReturnType<typeof projectTrace> }) {
-  const { attempts, skipped, legacy, unavailable } = trace;
+  const { attempts, skipped, legacy, unavailable, partial, skippedIncomplete } = trace;
   return (
     <>
       {legacy ?? (!!attempts?.length && (
         <ol className="trace-list">
-          {attempts.map((attempt, index) => (
-            <li className="trace-attempt" key={index}>
-              <strong>{attempt.id || "源未知"}</strong>{" "}
+          {attempts.map(attempt => (
+            <li className="trace-attempt" key={attempt.recorded_index} value={attempt.recorded_index}>
+              <strong>第 {attempt.recorded_index} 次尝试 · {attempt.id || "源未知"}</strong>{" "}
               {attempt.chosen && <span className="badge">网关记录选中</span>}
               {attempt.kind === "subscription" && <span className="badge subscription">订阅</span>}
               {attempt.kind === "free_tier" && <span className="badge off">免费档</span>}
@@ -48,8 +51,8 @@ function DecisionTrace({ trace }: { trace: ReturnType<typeof projectTrace> }) {
                   attempt.status ? `HTTP ${attempt.status}` : "",
                   attempt.reason ? fmtRouteReason(attempt.reason) : "",
                   attempt.stream_limit_reason ? `流中限制 · ${fmtRouteReason(attempt.stream_limit_reason)}` : "",
-                  attempt.duration_ms != null ? fmtDuration(attempt.duration_ms) : "",
                 ].filter(Boolean).join(" · ") || "此尝试未提供状态或原因"}
+                {" · 尝试耗时 "}{receiptDuration(attempt.duration_ms)}
               </div>
             </li>
           ))}
@@ -57,7 +60,7 @@ function DecisionTrace({ trace }: { trace: ReturnType<typeof projectTrace> }) {
       ))}
       {!!skipped?.length && (
         <section className="trace-skipped">
-          <h4>跳过 {skipped.length} 个候选</h4>
+          <h4>{skippedIncomplete ? "可读取的跳过记录：" : "跳过 "}{skipped.length} 个候选</h4>
           <ul>
             {skipped.map((entry, index) => (
               <li key={index}>
@@ -71,48 +74,12 @@ function DecisionTrace({ trace }: { trace: ReturnType<typeof projectTrace> }) {
           </ul>
         </section>
       )}
-      {unavailable && <div>轨迹暂不可用</div>}
+      {unavailable && <div>{partial ? "部分轨迹缺失；仅显示可读取的记录，尝试序号保留原始位置。" : "轨迹暂不可用"}</div>}
       {!legacy && !skipped?.length && (!attempts?.length || attempts.every(a => !a.reason || a.reason === "ok")) && !unavailable && (
         <div className="muted">此记录未提供完整的选源原因。</div>
       )}
     </>
   );
-}
-
-function diagnosticEntries(entries: unknown, fields: Record<string, "string" | "number" | "boolean">) {
-  if (!Array.isArray(entries)) return null;
-  return entries.flatMap(entry => {
-    if (entry == null || typeof entry !== "object" || Array.isArray(entry)) return [];
-    const result: Record<string, string | number | boolean> = {};
-    for (const [field, type] of Object.entries(fields)) {
-      const value: unknown = entry[field];
-      if (typeof value === type && (typeof value === "string" || typeof value === "boolean" ||
-        (typeof value === "number" && Number.isFinite(value)))) {
-        result[field] = value;
-      }
-    }
-    return Object.keys(result).length ? [result] : [];
-  });
-}
-
-export function projectTrace(d: DecisionRow) {
-  const legacy = typeof d.attempts === "string" ? d.attempts : null;
-  const attempts = diagnosticEntries(d.attempts, {
-    id: "string", model: "string", requested_model: "string", model_evidence: "string", kind: "string", status: "number",
-    reason: "string", stream_limit_reason: "string", chosen: "boolean", duration_ms: "number",
-    cache_read_tokens: "number", cache_write_tokens: "number", upstream_request_id: "string",
-  }) as Partial<DecisionAttempt>[] | null;
-  const skipped = diagnosticEntries(d.skipped, {
-    id: "string", model: "string", kind: "string", reason: "string", retry_at: "number",
-    context_window: "number", estimated_input_tokens: "number",
-  }) as Partial<SkippedCandidate>[] | null;
-  const unavailable = (legacy == null && invalidTrace(d.attempts, attempts)) || invalidTrace(d.skipped, skipped);
-  return { attempts, skipped, legacy, unavailable };
-}
-
-function invalidTrace(raw: unknown, entries: unknown[] | null): boolean {
-  if (raw == null) return false;
-  return entries == null || (Array.isArray(raw) && raw.length > 0 && entries.length === 0);
 }
 
 export function RequestTrace({ decision }: { decision: DecisionRow }) {
@@ -129,7 +96,7 @@ function requestSources(d: DecisionRow, trace: ReturnType<typeof projectTrace>) 
   return Array.from(entries, ([id, kind]) => ({ id, kind }));
 }
 
-function routeDiagnostic(d: DecisionRow, { attempts, skipped }: ReturnType<typeof projectTrace>): string {
+function routeDiagnostic(d: DecisionRow, { attempts, skipped, unavailable, partial }: ReturnType<typeof projectTrace>): string {
   return JSON.stringify({
     ts: d.ts,
     agent: d.agent,
@@ -147,6 +114,8 @@ function routeDiagnostic(d: DecisionRow, { attempts, skipped }: ReturnType<typeo
     input_includes_cache:d.input_includes_cache ?? null,price_snapshot:d.price_snapshot ?? null,estimate:d.estimate ?? null,
     attempts,
     skipped,
+    trace_incomplete: unavailable,
+    trace_partial: partial,
   }, null, 2);
 }
 
@@ -211,15 +180,15 @@ export function Proxy({
   const initialQuery = useRef(initialHistoryRange && validRange(initialHistoryRange) ? analyticsQuery(initialHistoryRange) : "");
   const entrySeen = useRef(historyEntryKey);
   const ready = useRef(false);
-  const [data, setData] = useState<GatewayPage | null>(null);
+  const [data, setData] = useState<(GatewayPage & { historyFilters: string | null }) | null>(null);
   const [status, setStatus] = useState<"loading" | "ready" | { error: string; before?: string }>("loading");
+  const [servingKnown, setServingKnown] = useState(false);
   const [historyDialog, setHistoryDialog] = useState<"confirm" | "clearing" | { error: string } | null>(null);
   const [shownAdminToken, setShownAdminToken] = useState<string | null>(null);
   const [appliedFilters, setAppliedFilters] = useState("");
   const [syncError, setSyncError] = useState(false);
   const latestServing = useRef<boolean | null>(null);
   const servingVersion = useRef(0);
-  const servingEventsActive = useRef(false);
   const activeFilters = useRef("");
   const activeRequest = useRef<AbortController | null>(null);
 
@@ -230,33 +199,37 @@ export function Proxy({
     activeFilters.current = filters;
     setAppliedFilters(filters);
     setStatus("loading");
-    if (!before) {
-      setData(current => current && { ...current, requests: [], next: null });
-    }
+    setServingKnown(false);
 
     const query = new URLSearchParams(filters);
     if (before) query.set("before", before);
     const version = servingVersion.current;
+    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(8000)]);
     try {
-      const page = await fetchJson<GatewayPage>(`/admin/gateway?${query}`, { signal: request.signal, cache: "no-store" });
-      if (request.signal.aborted) return;
-      if (servingEventsActive.current || servingVersion.current !== version) {
+      const page = await fetchJson<GatewayPage>(`/admin/gateway?${query}`, { signal, cache: "no-store" });
+      if (activeRequest.current !== request || request.signal.aborted) return;
+      signal.throwIfAborted();
+      if (servingVersion.current !== version) {
         page.serving = latestServing.current ?? page.serving;
       }
+      latestServing.current = page.serving;
+      setServingKnown(true);
       if (page.history_status === "unavailable") {
-        setData(current => before && current
-          ? { ...page, requests: current.requests, next: current.next }
-          : page);
+        setData(current => ({ ...page, historyFilters: current?.historyFilters ?? null,
+          requests: current?.requests ?? page.requests, next: current?.next ?? page.next }));
         setStatus({ error: "", before });
         return;
       }
-      setData(current => before && current
-        ? { ...page, requests: [...(current.requests ?? []), ...(page.requests ?? [])] }
-        : page);
+      setData(current => ({ ...page, historyFilters: filters,
+        requests: before && current?.historyFilters === filters
+          ? [...(current.requests ?? []), ...(page.requests ?? [])] : page.requests }));
       setStatus("ready");
-    } catch (e) {
-      if (request.signal.aborted) return;
-      setStatus({ error: String(e), before });
+    } catch {
+      if (activeRequest.current !== request || request.signal.aborted) return;
+      setServingKnown(false);
+      setStatus({ error: signal.aborted ? "读取超过 8 秒。" : "请确认本机网关仍在运行。", before });
+    } finally {
+      if (activeRequest.current === request) activeRequest.current = null;
     }
   }, []);
 
@@ -268,21 +241,21 @@ export function Proxy({
       latestServing.current = serving;
       servingVersion.current++;
       setData(current => current && { ...current, serving });
+      setServingKnown(true);
     }).then(stop => {
       if (active) {
         unlisten = stop;
-        servingEventsActive.current = true;
       }
       else stop();
     }).catch(() => {
       if (active) setSyncError(true);
-    }).finally(() => {
-      if (active) { ready.current = true; void load(initialQuery.current); }
     });
+    // History remains usable even if the native event subscription never settles.
+    ready.current = true;
+    void load(initialQuery.current);
     return () => {
       active = false;
       ready.current = false;
-      servingEventsActive.current = false;
       unlisten?.();
       activeRequest.current?.abort();
       activeRequest.current = null;
@@ -306,6 +279,14 @@ export function Proxy({
     setFromLocalAnalytics(true); setTask("history"); void load(analyticsQuery(range));
     requestAnimationFrame(() => { const scroll = proxyRoot.current?.closest(".app-main"); if (scroll) scroll.scrollTop = 0; });
   };
+  const openTestHistory = (requestId?: string) => {
+    const filters = new URLSearchParams({ agent: "ui-test" });
+    if (requestId) filters.set("request_id", requestId);
+    setShownAdminToken(null); setSelectedRequest(null); setSourceContext(null);
+    setFromLocalAnalytics(false); setTask("history");
+    void load(filters.toString());
+    requestAnimationFrame(() => document.getElementById("request-history-title")?.focus());
+  };
   const backToAnalytics = () => {
     if (!fromLocalAnalytics) { onBackToAnalytics?.(); return; }
     setTask("analytics");
@@ -328,10 +309,11 @@ export function Proxy({
     const version = servingVersion.current;
     try {
       const receipt = await postJson<{ serving: boolean }>("/admin/gateway", { serving: on });
-      if (activeRequest.current && servingVersion.current === version) {
+      if (ready.current && servingVersion.current === version) {
         latestServing.current = receipt.serving;
         servingVersion.current++;
         setData(current => current && { ...current, serving: receipt.serving });
+        setServingKnown(true);
       }
     } catch (e) {
       setErr(on ? `启动网关失败:${e}` : `停止网关失败:${e}`);
@@ -343,7 +325,8 @@ export function Proxy({
     try {
       await deleteJson("/admin/gateway/history");
       setHistoryDialog(null);
-      if (activeRequest.current) void load();
+      setData(current => current && { ...current, requests: [], next: null });
+      if (ready.current) void load();
     } catch (e) {
       setHistoryDialog({ error: String(e) });
     }
@@ -360,6 +343,9 @@ export function Proxy({
     free_tier: "免费档", subscription: "订阅", ok: "成功", failed: "失败", cancelled: "取消",
   };
   const filterEntries = Array.from(new URLSearchParams(appliedFilters).entries());
+  const describeFilters = (filters: string) => Array.from(new URLSearchParams(filters).entries())
+    .map(([key, value]) => `${filterLabels[key] ?? key}：${key === "kind" || key === "outcome" ? filterValues[value] ?? value : value}`).join(" · ");
+  const retainedHistory = data !== null && data.historyFilters !== null && status !== "ready";
 
   return (
     <div ref={proxyRoot} className="proxy-page">
@@ -368,16 +354,16 @@ export function Proxy({
         <>
           <div className="status-line gateway-strip">
             <div className="gateway-status">
-              <span className={`badge ${data.serving ? "success" : "warn"}`}>
-                {data.serving ? "网关运行中" : "新请求已暂停"}
+              <span className={`badge ${!servingKnown ? "off" : data.serving ? "success" : "warn"}`}>
+                {!servingKnown ? "网关当前状态待核实" : data.serving ? "网关运行中" : "新请求已暂停"}
               </span>
               <span className="muted">暂停后不再接收新推理，已进入的请求继续完成。</span>
             </div>
-            <button disabled={status === "loading"} onClick={() => setServing(!data.serving)}>
+            <button disabled={status === "loading" || !servingKnown} onClick={() => setServing(!data.serving)}>
               {data.serving ? "暂停新请求" : "恢复新请求"}
             </button>
           </div>
-          {data.request_limits && <p className="muted">
+          {data.request_limits && <p className="muted">{!servingKnown && "上次读取："}
             请求体上限 {data.request_limits.decoded_body_bytes / 1024 / 1024} MiB（解压后）
             {" · 支持 "}{data.request_limits.encodings.join(" / ")}
             {" · 在途 "}{data.request_limits.active_requests}/{data.request_limits.max_requests}
@@ -397,7 +383,7 @@ export function Proxy({
       {(fromLocalAnalytics || initialHistoryRange && onBackToAnalytics) && <button className="ghost" onClick={backToAnalytics}>返回使用统计</button>}
       <section className="panel history-panel" aria-labelledby="request-history-title">
         <div className="section-head panel-header">
-          <h2 id="request-history-title">请求记录</h2>
+          <h2 id="request-history-title" tabIndex={-1}>请求记录</h2>
           <div className="actions">
             <button className="ghost" onClick={() => void load()}>刷新</button>
             <button className="ghost" disabled={!data} onClick={() => setHistoryDialog("confirm")}>清空请求历史</button>
@@ -405,8 +391,9 @@ export function Proxy({
         </div>
 
         {filterEntries.length > 0 && (
-          <p className="filter-summary muted">当前条件：{filterEntries.map(([key, value]) => `${filterLabels[key] ?? key}：${key === "kind" || key === "outcome" ? filterValues[value] ?? value : value}`).join(" · ")}</p>
+          <p className="filter-summary muted">当前条件：{describeFilters(appliedFilters)}</p>
         )}
+        {retainedHistory && <p className="muted" role="status">当前显示上次读取的记录{data.historyFilters !== appliedFilters ? `（条件：${describeFilters(data.historyFilters ?? "") || "全部请求"}）` : ""}；读取成功前不代表最新结果。</p>}
         <div className="request-list">
             {reqs.map((d) => {
               const kind = historicalKind(d);
@@ -443,7 +430,7 @@ export function Proxy({
               加载更早
             </button>
           )}
-          {status === "loading" && <span className="status-loading">正在加载请求历史…</span>}
+          {status === "loading" && <span className="status-loading">{retainedHistory ? "正在刷新请求历史…" : "正在加载请求历史…"}</span>}
           {typeof status === "object" && (
             <>
               <span role="alert">历史请求读取失败，请重试。{status.error}</span>
@@ -453,7 +440,7 @@ export function Proxy({
         </div>
       </section>
       </div>
-      {visited.filter && <div className="task-workspace-pane" hidden={task !== "filter"}><TaskView title="筛选请求" onBack={back}>        <form
+      {visited.filter && <div className="task-workspace-pane" hidden={task !== "filter"}><TaskView title="筛选请求" onBack={back}>        <form key={appliedFilters}
           className="field-grid"
           onSubmit={e => {
             e.preventDefault();
@@ -469,15 +456,15 @@ export function Proxy({
           }}
           onReset={() => { void load(""); back(); }}
         >
-          <label className="field">客户端 ID <input name="agent" placeholder="opencode" /></label>
-          <label className="field">请求 ID <input name="request_id" placeholder="req_…" /></label>
-          <label className="field">会话 ID <input name="session_id" placeholder="客户端明确会话 ID" /></label>
-          <label className="field">选中源 ID <input name="provider" placeholder="kimi-code" /></label>
-          <label className="field">涉及源 ID <input name="related_provider" placeholder="openrouter" title="匹配选中、尝试或跳过的源" /></label>
-          <label className="field">模型 ID（请求或实际） <input name="model" placeholder="vendor/model:free" /></label>
+          <label className="field">客户端 ID <input name="agent" placeholder="opencode" defaultValue={new URLSearchParams(appliedFilters).get("agent") ?? ""} /></label>
+          <label className="field">请求 ID <input name="request_id" placeholder="req_…" defaultValue={new URLSearchParams(appliedFilters).get("request_id") ?? ""} /></label>
+          <label className="field">会话 ID <input name="session_id" placeholder="客户端明确会话 ID" defaultValue={new URLSearchParams(appliedFilters).get("session_id") ?? ""} /></label>
+          <label className="field">选中源 ID <input name="provider" placeholder="kimi-code" defaultValue={new URLSearchParams(appliedFilters).get("provider") ?? ""} /></label>
+          <label className="field">涉及源 ID <input name="related_provider" placeholder="openrouter" title="匹配选中、尝试或跳过的源" defaultValue={new URLSearchParams(appliedFilters).get("related_provider") ?? ""} /></label>
+          <label className="field">模型 ID（请求或实际） <input name="model" placeholder="vendor/model:free" defaultValue={new URLSearchParams(appliedFilters).get("model") ?? ""} /></label>
           <label className="field">
             选中源类别{" "}
-            <select name="kind">
+            <select name="kind" defaultValue={new URLSearchParams(appliedFilters).get("kind") ?? ""}>
               <option value="">全部</option>
               <option value="free_tier">免费档</option>
               <option value="subscription">订阅</option>
@@ -485,7 +472,7 @@ export function Proxy({
           </label>
           <label className="field">
             结果{" "}
-            <select name="outcome">
+            <select name="outcome" defaultValue={new URLSearchParams(appliedFilters).get("outcome") ?? ""}>
               <option value="">全部</option>
               <option value="ok">成功</option>
               <option value="failed">失败</option>
@@ -499,7 +486,7 @@ export function Proxy({
         </form>
 </TaskView></div>}
       {visited.analytics && <div className="task-workspace-pane" hidden={task !== "analytics"}><Analytics active={task === "analytics"} onBack={back} onOpenRequests={openRangeRequests} /></div>}
-      {visited.test && data && <div className="task-workspace-pane" hidden={task !== "test"}><TaskView title="测试模型" onBack={back} busy={testRunning}><ProxyModelTest onBusyChange={setTestRunning} serving={data.serving} onCheckSources={() => go("providers")} /></TaskView></div>}
+      {visited.test && data && <div className="task-workspace-pane" hidden={task !== "test"}><TaskView title="测试模型" onBack={back} busy={testRunning}><ProxyModelTest onBusyChange={setTestRunning} serving={servingKnown ? data.serving : null} onCheckSources={() => go("providers")} onViewHistory={openTestHistory} /></TaskView></div>}
       {visited.access && data && <div className="task-workspace-pane" hidden={task !== "access"}><TaskView title="网关管理凭据" onBack={back}>          <div className="gateway-access">
             <div className="panel-body access-grid">
               <div className="row">
@@ -519,12 +506,13 @@ export function Proxy({
         void load(filters.toString()); back();
       }} /></div>}
       {task === "request" && selectedRequest && <TaskView title={`请求诊断 · ${selectedRequest.request_id ?? "旧记录"}`} onBack={back}>{(() => { const d = selectedRequest; const trace = projectTrace(d); return (                  <div className="request-detail detail-panel">
+                    <ReceiptDiagnosis row={d} />
                     <dl className="request-facts">
                       <div className="request-fact"><dt>网关记录的服务模型</dt><dd>{d.served_model || "未记录"}（缺上游型号时可能沿用发出模型）</dd></div>
                       <div className="request-fact"><dt>请求结果</dt><dd>{d.outcome === "ok" ? "成功" : d.outcome === "cancelled" ? "已取消" : "失败"}；选中不等于成功服务，用量缺失不抹去已知选择。</dd></div>
                       <div className="request-fact"><dt>请求时间</dt><dd>{new Date(d.ts * 1000).toLocaleString()}</dd></div>
-                      <div className="request-fact"><dt title="从进入推理路由算到有效内容就绪，非流式为完整响应就绪">首段就绪</dt><dd>{fmtDuration(d.first_content_ms)}</dd></div>
-                      <div className="request-fact"><dt>总耗时</dt><dd>{fmtDuration(d.duration_ms)}</dd></div>
+                      <div className="request-fact"><dt title="从进入推理路由算到有效内容就绪，非流式为完整响应就绪">首段就绪</dt><dd>{receiptDuration(d.first_content_ms)}</dd></div>
+                      <div className="request-fact"><dt>总耗时</dt><dd>{receiptDuration(d.duration_ms)}</dd></div>
                       <div className="request-fact"><dt>输入 / 输出 token</dt><dd>{d.input_tokens ?? "—"} / {d.output_tokens ?? "—"}</dd></div>
                       <div className="request-fact"><dt>缓存读取 / 创建 token</dt><dd>{d.cache_read_tokens ?? "未报告"} / {d.cache_write_tokens ?? "未报告"}</dd></div>
                       <div className="request-fact"><dt>会话 / 父会话</dt><dd>{d.session_id ?? "未上报"} / {d.parent_session_id ?? "未上报"}</dd></div>

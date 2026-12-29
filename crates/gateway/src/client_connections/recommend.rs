@@ -26,6 +26,7 @@ pub(crate) struct Probe {
     pub(crate) kind: ProviderKind,
     pub(crate) model: String,
     tools: bool,
+    structured: bool,
     created: Instant,
     version: ConnectionVersion,
     subject: String,
@@ -101,6 +102,15 @@ fn request(model: &str, tools: bool) -> MessagesRequest {
         value["tool_choice"] = json!({"type":"tool","name":"confirm_ready"});
     }
     serde_json::from_value(value).expect("static verification prompt")
+}
+
+fn check_request(model: &str, tools: bool, structured: bool) -> MessagesRequest {
+    if !structured {
+        return request(model, tools);
+    }
+    serde_json::from_value(json!({"model":model,"max_tokens":128,"stream":false,
+        "messages":[{"role":"user","content":"For the numbers [2, 5, 8], return only a JSON object with exactly two fields: even (the even numbers in input order) and sum (the sum of all input numbers). Do not include markdown or explanations."}]
+    })).expect("static structured task")
 }
 
 fn chat_id(id: &str) -> bool {
@@ -267,6 +277,8 @@ pub(super) struct Selection {
     provider: String,
     kind: ProviderKind,
     tools: bool,
+    #[serde(default)]
+    structured: bool,
     revision: i64,
     budget_revision: u64,
 }
@@ -278,6 +290,9 @@ pub(super) async fn prepare(
     Path(id): Path<String>,
     Json(q): Json<Selection>,
 ) -> Response {
+    if q.structured && q.tools {
+        return error(StatusCode::BAD_REQUEST, "invalid-check-task");
+    }
     let Ok(a) = suggest(&state, &id, q.tools, Some(&q.model)) else {
         return stale();
     };
@@ -312,13 +327,13 @@ pub(super) async fn prepare(
     if tickets.len() >= LIMIT {
         return error(StatusCode::TOO_MANY_REQUESTS, "too-many-previews");
     }
-    let req = request(&q.model, q.tools);
+    let req = check_request(&q.model, q.tools, q.structured);
     let remaining = [&a.budget.day, &a.budget.week, &a.budget.month]
         .into_iter()
         .filter_map(|w| w.remaining_calls)
         .min();
     let preview = json!({"ticket":ticket,"model":q.model,"provider":q.provider,"kind":q.kind,"tools":q.tools,
-        "prompt":req.messages[0].content,"max_tokens":req.max_tokens,"expires_in":TTL.as_secs(),"remaining_calls":remaining});
+        "prompt":req.messages[0].content,"max_tokens":req.max_tokens,"expires_in":TTL.as_secs(),"remaining_calls":remaining,"structured":q.structured});
     tickets.insert(
         ticket,
         Probe {
@@ -329,6 +344,7 @@ pub(super) async fn prepare(
             kind: q.kind,
             model: q.model,
             tools: q.tools,
+            structured: q.structured,
             created: Instant::now(),
             version,
             subject,
@@ -369,9 +385,36 @@ fn passed(value: &Value, tools: bool) -> bool {
             && b["text"].as_str().is_some_and(|s| s.trim() == "HELLO")
     }
 }
+
+fn structured_passed(value: &Value) -> bool {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Answer {
+        even: [i64; 2],
+        sum: i64,
+    }
+    let Some(blocks) = value["content"].as_array() else {
+        return false;
+    };
+    let visible: Vec<_> = blocks
+        .iter()
+        .filter(|b| !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")))
+        .collect();
+    value["stop_reason"] == "end_turn"
+        && visible.len() == 1
+        && visible[0]["type"] == "text"
+        && visible[0]["text"]
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Answer>(s).ok())
+            .is_some_and(|answer| answer.even == [2, 8] && answer.sum == 15)
+}
 #[derive(Clone)]
-pub(crate) struct CheckEvidence(Value);
+pub(crate) struct CheckEvidence(pub(crate) Value);
 impl Probe {
+    pub(crate) fn metadata(&self) -> Value {
+        json!({"tools":self.tools,"scope":if self.structured {"structured-sample"}else{"basic"}})
+    }
+
     pub(crate) fn evidence(
         &self,
         message: &Value,
@@ -384,9 +427,15 @@ impl Probe {
             "reported" => "different",
             _ => "unknown",
         };
+        let passed = if self.structured {
+            structured_passed(message)
+        } else {
+            passed(message, self.tools)
+        };
         CheckEvidence(json!({
-            "state": if passed(message,self.tools){"verified"}else{"inconclusive"},
-            "status":200,"provider":self.provider,"model":self.model,"tools":self.tools,
+            "state": if passed {"verified"}else{"inconclusive"},
+            "status":200,"provider":self.provider,"model":self.model,"tools":self.tools,"protocol":protocol,
+            "scope":if self.structured {"structured-sample"}else{"basic"},
             "identity":identity,"input_tokens":usage.input_with_cache(protocol),"output_tokens":usage.output,
         }))
     }
@@ -434,7 +483,7 @@ pub(super) async fn verify(
             trusted.insert(key, v.clone());
         }
     }
-    let req = request(&probe.model, probe.tools);
+    let req = check_request(&probe.model, probe.tools, probe.structured);
     let body = serde_json::to_string(&req).expect("static verification request");
     let mut response = crate::upstream::verify_model(state, &req, &trusted, &body, &probe).await;
     let value = response.extensions_mut().remove::<CheckEvidence>().map(|proof|proof.0).unwrap_or_else(||json!({
@@ -446,6 +495,29 @@ pub(super) async fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn structured_task_requires_correct_values_and_a_complete_reply() {
+        let answer = |text: &str, stop: &str| json!({"content":[{"type":"text","text":text}],"stop_reason":stop});
+        assert!(structured_passed(&answer(
+            r#"{"sum":15,"even":[2,8]}"#,
+            "end_turn"
+        )));
+        for text in [
+            r#"{"sum":10,"even":[2,8]}"#,
+            r#"{"sum":15,"even":[8,2]}"#,
+            r#"{"sum":15,"even":[2,8],"extra":true}"#,
+            r#"{"sum":0,"sum":15,"even":[2,8]}"#,
+            "```json\n{}\n```",
+            "HELLO",
+        ] {
+            assert!(!structured_passed(&answer(text, "end_turn")));
+        }
+        assert!(!structured_passed(&answer(
+            r#"{"sum":15,"even":[2,8]}"#,
+            "max_tokens"
+        )));
+        assert_eq!(check_request("m", false, true).max_tokens, 128);
+    }
     #[test]
     fn probes_require_a_complete_answer() {
         assert_eq!(request("m", true).max_tokens, 64);

@@ -138,3 +138,113 @@ export async function verifyInstalledAgents({ start, btn, record, shot, until })
   record("installed_agents",{detected:4,distinct_keys:4,unconfirmed_writes:0,dispatches:1,reported_tokens:14,
     stale_preview_blocked:true,disconnect_restored:true,reconnect_retained_id:true,disabled_protected:true});
 }
+
+// Exercise detection only: neither a stalled scan nor a retry may configure an Agent.
+export async function verifyInstalledAgentsRecovery({ start, btn, record, shot }) {
+  const host = await start("installed-agents-recovery");
+  await host.authorize();
+  const { page, admin, home } = host;
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.name));
+  await page.addInitScript(() => {
+    const original = window.fetch;
+    window.agentScanMode = "hang";
+    window.agentScanAborts = 0;
+    window.agentScanAbortDelays = [];
+    window.lateAgentScanReady = false;
+    window.fetch = (input, init) => {
+      const url = new URL(String(input), location.href);
+      if (url.pathname !== "/admin/agents/installed" || window.agentScanMode === "normal") return original(input, init);
+      const started = Date.now();
+      const mode = window.agentScanMode;
+      return new Promise((resolve, reject) => {
+        const abort = () => {
+          window.agentScanAborts++;
+          window.agentScanAbortDelays.push(Date.now() - started);
+          if (mode === "hang") reject(init.signal.reason);
+        };
+        if (init.signal.aborted) abort();
+        else init.signal.addEventListener("abort", abort, { once: true });
+        if (mode === "late") {
+          // An old read that ignores cancellation must not clear a newer successful scan.
+          window.lateAgentScanReady = true;
+          window.releaseLateAgentScan = () => resolve(new Response(JSON.stringify({ agents: [] }), {
+            status: 200, headers: { "Content-Type": "application/json" },
+          }));
+        }
+      });
+    };
+  });
+  await host.open();
+  await page.getByText("正在检测本机 Agent…", { exact: false }).waitFor();
+  await page.locator(".first-connection").waitFor();
+  assert.equal(await btn(page, "连接其他应用").isDisabled(), false);
+  await page.getByText("暂时无法检测本机 Agent，请重新检测。", { exact: false }).waitFor({ timeout: 12000 });
+  assert.equal(await page.evaluate(() => window.agentScanAborts), 1);
+  assert.equal(await btn(page, "重新检测").isDisabled(), false);
+  assert.equal(await btn(page, "连接其他应用").isDisabled(), false);
+  const expected = (await admin("agents/installed")).agents.filter(a => ["claude-code", "codex", "opencode", "gemini"].includes(a.id));
+  assert.ok(expected.length > 0);
+  const panel = page.getByRole("region", { name: "本机 Agent" });
+  const found = panel.getByText("已发现 " + expected.length + " 个 Agent", { exact: true });
+  const retryNormally = async () => {
+    await page.evaluate(() => { window.agentScanMode = "normal"; });
+    const loaded = page.waitForResponse(response => response.url().endsWith("/admin/agents/installed") && response.ok());
+    await btn(page, "重新检测").click();
+    await loaded;
+    await found.waitFor();
+    await panel.getByText(/当前为上次检测结果/).waitFor({ state: "hidden" });
+  };
+  await retryNormally();
+  const first = expected.find(agent => agent.preview_id);
+  assert.ok(first);
+  await btn(panel, first.name).click();
+  const confirm = btn(panel, "确认代理 " + first.name);
+  await confirm.waitFor();
+  assert.equal(await confirm.isDisabled(), false);
+  await page.evaluate(() => { window.agentScanMode = "hang"; });
+  await btn(panel, "重新检测").click();
+  await panel.getByText(/正在重新检测，当前为上次检测结果/).waitFor();
+  await found.waitFor();
+  assert.equal(await confirm.isDisabled(), true);
+  await panel.getByText(/检测失败，当前为上次检测结果/).waitFor({ timeout: 12000 });
+  assert.equal(await btn(page, "连接其他应用").isDisabled(), false);
+  assert.equal(await confirm.isDisabled(), true);
+  await retryNormally();
+  assert.equal(await confirm.isDisabled(), false);
+
+  await page.evaluate(() => { window.agentScanMode = "late"; window.lateAgentScanReady = false; });
+  await btn(panel, "重新检测").click();
+  await page.waitForFunction(() => window.lateAgentScanReady);
+  await retryNormally();
+  await page.evaluate(async () => {
+    window.releaseLateAgentScan();
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  await found.waitFor();
+  assert.equal(await page.getByText("未找到支持的 Agent 命令行工具", { exact: false }).count(), 0);
+
+  await page.evaluate(() => { window.agentScanMode = "late"; window.lateAgentScanReady = false; });
+  await btn(panel, "重新检测").click();
+  await page.waitForFunction(() => window.lateAgentScanReady);
+  await btn(page.getByLabel("主导航"), "设置").click();
+  await page.evaluate(() => { window.agentScanMode = "normal"; });
+  await btn(page.getByLabel("主导航"), "应用").click();
+  await found.waitFor();
+  await page.evaluate(async () => {
+    window.releaseLateAgentScan();
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  await found.waitFor();
+  assert.equal((await admin("client-connections")).connections.length, 0);
+  assert.equal(host.count(), 0);
+  assert.equal(fs.existsSync(path.join(home, ".claude/settings.json")), false);
+  assert.deepEqual(errors, []);
+  await shot(page, "agents-scan-recovered");
+  record("installed_agents_recovery", {
+    initial_timeout_has_manual_setup: true, previous_scan_retained: true,
+    retry_recovers: true, old_retry_and_unmounted_reads_ignored: true,
+    configured_connections: 0, model_dispatches: 0, production_timeout_ms: 8000,
+    observed_abort_delays_ms: await page.evaluate(() => window.agentScanAbortDelays),
+  });
+}

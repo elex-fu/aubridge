@@ -108,6 +108,9 @@ fn inspect(state: &GatewayState) -> Result<(Preview, Vec<Inspected>)> {
         let status = match (&observed, &reservation, connection) {
             (None, _, _) => Status::Unreadable,
             (Some(ManagedCredential::Drifted), _, _) => Status::Drifted,
+            // Registered reconnects resume through the application task, not the
+            // legacy migration flow, which must never consume their reservation.
+            (_, Some(p), _) if p.expected_revision.is_some() => Status::Drifted,
             (Some(ManagedCredential::Unwired), Some(_), None) => Status::Pending,
             (Some(ManagedCredential::Unwired), _, _) => Status::Unwired,
             (Some(ManagedCredential::Owned(_)), _, _) if !state.managed_target_is_private(id) => {
@@ -151,6 +154,10 @@ fn inspect(state: &GatewayState) -> Result<(Preview, Vec<Inspected>)> {
                 .map(|p| p.secret_hash.clone())
                 .unwrap_or_default(),
         );
+        generation.push(format!(
+            "{:?}",
+            reservation.as_ref().and_then(|p| p.expected_revision)
+        ));
         inspected.push(Inspected {
             wiring,
             observed,
@@ -238,6 +245,13 @@ pub(super) async fn migrate(
 }
 
 fn migrate_file(state: &GatewayState, item: Inspected) -> Result<()> {
+    if item
+        .pending
+        .as_ref()
+        .is_some_and(|p| p.expected_revision.is_some())
+    {
+        return Err(BLOCKED);
+    }
     let wiring = item.wiring;
     let kind = wiring.id();
     if let (Some(ManagedCredential::Unwired), Some(pending)) = (&item.observed, &item.pending) {

@@ -714,6 +714,7 @@ async fn forward_with_probe(
                     log.compaction_key = compact.then_some(key);
                     let lease = state.admit_probe(id, &connection.version, unix_now())?;
                     log.start(candidate, connection, lease);
+                    log.active_mut().model_check = probe.map(|p| p.metadata());
                     Ok(())
                 },
             ),
@@ -942,6 +943,7 @@ async fn forward_with_probe(
                 // ends a parked tool run immediately without executing a tool.
                 let evidence =
                     probe.map(|p| p.evidence(&message, &log.active_mut().usage, protocol));
+                log.active_mut().model_check = evidence.as_ref().map(|proof| proof.0.clone());
                 if probe.is_none() {
                     reply.cli_delivered();
                 }
@@ -1564,7 +1566,7 @@ async fn send(
         if state.provider_paused(crate::claude_cli::ID) {
             return Err("provider-paused");
         }
-        state.refresh_claude_cli().await;
+        state.refresh_claude_cli().await?;
     }
     let (credential, version) = state.dispatch_credential(&candidate.manifest)?;
     let chatgpt = if matches!(credential, Credential::ChatGpt) {
@@ -2092,6 +2094,8 @@ struct DispatchedConnection {
 }
 
 struct Attempt {
+    route_binding: Option<String>,
+    model_check: Option<Value>,
     probe: Option<Arc<crate::state::recovery::Probe>>,
     started: Instant,
     id: String,
@@ -2204,6 +2208,14 @@ impl RequestLog {
         probe: Option<Arc<crate::state::recovery::Probe>>,
     ) {
         self.active = Some(Attempt {
+            route_binding: self.state.model_bindings.route(
+                &candidate.manifest,
+                &candidate.model,
+                &connection.version,
+                &connection.quota_subject,
+                connection.cli_epoch.as_ref(),
+            ),
+            model_check: None,
             probe,
             started: Instant::now(),
             id: candidate.manifest.id.clone(),
@@ -2437,6 +2449,7 @@ impl RequestLog {
             "duration_ms":attempt.started.elapsed().as_millis() as u64,
             "cache_read_tokens":cache_read,"cache_write_tokens":cache_write,"upstream_request_id":upstream_request_id,
             "price_snapshot":price,"benchmark_snapshot":benchmark,
+            "protocol":attempt.protocol,"route_binding":attempt.route_binding,"model_check":attempt.model_check,
         });
         if outcome != "ok" {
             entry["reason"] = Value::String(

@@ -1,7 +1,10 @@
 //! Official CLI alone owns authentication and native token refresh.
 use serde_json::Value;
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, process::Stdio, time::Duration};
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::{
+    io::AsyncReadExt,
+    process::{Child, Command},
+};
 
 #[derive(Clone)]
 pub(super) struct Login {
@@ -64,20 +67,43 @@ pub(super) fn command(program: &PathBuf, env: &BTreeMap<OsString, OsString>) -> 
     cmd
 }
 
+struct ProbeChild(Child);
+
+impl ProbeChild {
+    fn kill_group(&mut self) {
+        // Only a not-yet-reaped child still owns this process-group identifier.
+        #[cfg(unix)]
+        if let Some(pid) = self.0.id() {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", &format!("-{pid}")])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+impl Drop for ProbeChild {
+    fn drop(&mut self) {
+        self.kill_group();
+    }
+}
+
 pub(super) async fn probe(program: &PathBuf) -> Option<Login> {
     let mut env = environment();
     let mut cmd = command(program, &env);
     cmd.args(["--setting-sources", "", "auth", "status", "--json"]);
-    let mut child = cmd.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
+    let mut child = ProbeChild(cmd.spawn().ok()?);
+    let mut stdout = child.0.stdout.take()?;
     let result = tokio::time::timeout(Duration::from_secs(10), async {
         let mut bytes = Vec::new();
+        // Keep the leader unreaped while descendants may still hold stdout open.
         (&mut stdout)
             .take(65537)
             .read_to_end(&mut bytes)
             .await
             .ok()?;
-        if bytes.len() > 65536 || !child.wait().await.ok()?.success() {
+        if bytes.len() > 65536 || !child.0.wait().await.ok()?.success() {
             return None;
         }
         let status: Value = serde_json::from_slice(&bytes).ok()?;
@@ -117,6 +143,12 @@ pub(super) async fn probe(program: &PathBuf) -> Option<Login> {
     .await
     .ok()
     .flatten();
-    super::run::kill_group(&mut child).await;
+    child.kill_group();
+    let _ = child.0.start_kill();
+    let _ = child.0.wait().await;
     result
 }
+
+#[cfg(all(test, unix))]
+#[path = "auth_tests.rs"]
+mod tests;

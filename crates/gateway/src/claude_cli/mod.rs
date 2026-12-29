@@ -1,6 +1,8 @@
 //! A single native Claude login, served through the official CLI and client-owned tools.
 mod auth;
 mod mcp;
+#[cfg(test)]
+mod refresh_tests;
 mod run;
 pub(crate) use run::Lease;
 
@@ -14,8 +16,24 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
+    time::Duration,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{watch, Semaphore};
+
+struct RefreshState {
+    completed: u64,
+    result: Result<(), &'static str>,
+    cancelled: watch::Sender<()>,
+}
+impl Default for RefreshState {
+    fn default() -> Self {
+        Self {
+            completed: 0,
+            result: Err("missing-credential"),
+            cancelled: watch::channel(()).0,
+        }
+    }
+}
 
 pub(crate) const ID: &str = "claude-cli";
 pub(crate) const CALL_PREFIX: &str = "aubcc_";
@@ -32,6 +50,7 @@ pub(crate) struct Channel {
     program: Option<PathBuf>,
     login: Mutex<Option<auth::Login>>,
     probe: tokio::sync::Mutex<()>,
+    refresh_state: Mutex<RefreshState>,
     runs: Mutex<BTreeMap<String, Arc<run::Run>>>,
     generation: AtomicU64,
     epoch: Mutex<Arc<()>>,
@@ -48,6 +67,7 @@ impl Channel {
             program: super::agent_test::resolve_program("claude-code", "claude").ok(),
             login: Mutex::new(None),
             probe: tokio::sync::Mutex::new(()),
+            refresh_state: Mutex::default(),
             runs: Mutex::new(BTreeMap::new()),
             generation: AtomicU64::new(0),
             epoch: Mutex::new(Arc::new(())),
@@ -59,25 +79,70 @@ impl Channel {
     pub(crate) fn ready(&self) -> bool {
         self.login.lock().expect("claude login").is_some()
     }
-    pub(crate) async fn refresh(&self, enabled: impl Fn() -> bool) {
-        let Some(program) = &self.program else {
-            return;
+    pub(crate) async fn refresh(&self, enabled: impl Fn() -> bool) -> Result<(), &'static str> {
+        let program = self.program.as_ref().ok_or("missing-credential")?;
+        self.refresh_with(enabled, auth::probe(program)).await
+    }
+    async fn refresh_with(
+        &self,
+        enabled: impl Fn() -> bool,
+        probe: impl std::future::Future<Output = Option<auth::Login>>,
+    ) -> Result<(), &'static str> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let (completed, mut cancelled) = {
+            let state = self.refresh_state.lock().expect("claude refresh");
+            (state.completed, state.cancelled.subscribe())
         };
-        let _guard = self.probe.lock().await;
-        if !enabled() {
-            return;
+        let _guard = tokio::select! {
+            biased;
+            _ = cancelled.changed() => return Err("claude-login-changed"),
+            guard = tokio::time::timeout_at(deadline, self.probe.lock()) => {
+                guard.map_err(|_| "claude-auth-timeout")?
+            }
+        };
+        {
+            let state = self.refresh_state.lock().expect("claude refresh");
+            // Only calls overlapping a completed probe may reuse its result.
+            if cancelled.has_changed().unwrap_or(true) {
+                return Err("claude-login-changed");
+            }
+            if state.completed != completed {
+                return state.result;
+            }
         }
-        let Ok(_activity) = crate::state::UpdateActivityLease::acquire(self.update_gate.clone())
-        else {
-            return;
+        if !enabled() {
+            return Err("provider-paused");
+        }
+        let _activity = crate::state::UpdateActivityLease::acquire(self.update_gate.clone())?;
+        let probe_result = tokio::select! {
+            biased;
+            _ = cancelled.changed() => return Err("claude-login-changed"),
+            login = tokio::time::timeout_at(deadline, probe) => login,
         };
-        let login = auth::probe(program).await;
+        let (login, result) = match probe_result {
+            Ok(login) if tokio::time::Instant::now() < deadline => {
+                let result = login.as_ref().map(|_| ()).ok_or("missing-credential");
+                (login, result)
+            }
+            _ => (None, Err("claude-auth-timeout")),
+        };
+        let mut state = self.refresh_state.lock().expect("claude refresh");
+        if cancelled.has_changed().unwrap_or(true) {
+            return Err("claude-login-changed");
+        }
+        if !enabled() {
+            return Err("provider-paused");
+        }
         let subject = login.as_ref().map(|l| &l.subject);
         let mut current = self.login.lock().expect("claude login");
         if current.as_ref().map(|l| &l.subject) != subject {
-            self.cancel_all();
+            // Identity changes invalidate runs, not this source's coalesced refreshes.
+            self.cancel_runs();
         }
         *current = login;
+        state.completed += 1;
+        state.result = result;
+        result
     }
     pub(crate) fn binding(&self) -> Option<(String, Arc<()>)> {
         let login = self.login.lock().expect("claude login");
@@ -93,6 +158,11 @@ impl Channel {
         }
     }
     pub(crate) fn cancel_all(&self) {
+        let state = self.refresh_state.lock().expect("claude refresh");
+        state.cancelled.send_replace(());
+        self.cancel_runs();
+    }
+    fn cancel_runs(&self) {
         *self.epoch.lock().expect("claude epoch") = Arc::new(());
         self.generation.fetch_add(1, Ordering::SeqCst);
         let mut runs = self.runs.lock().expect("claude runs");
@@ -312,8 +382,8 @@ printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","ac
             Arc::new(state)
         };
         let state = make_state();
-        state.refresh_claude_cli().await;
-        state.refresh_claude_cli().await;
+        let _ = state.refresh_claude_cli().await;
+        let _ = state.refresh_claude_cli().await;
         let req: MessagesRequest = serde_json::from_value(serde_json::json!({
             "model":"sonnet","max_tokens":8,"stream":false,
             "messages":[{"role":"user","content":"hello"}]
@@ -353,31 +423,31 @@ printf '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","ac
             .iter()
             .any(|candidate| candidate.manifest.id == ID));
         let reloaded = make_state();
-        reloaded.refresh_claude_cli().await;
+        reloaded.refresh_claude_cli().await.unwrap();
         assert!(!reloaded.provider_paused(ID));
         assert!(crate::route_plan::credential(&reloaded, &registry::claude_cli()).is_some());
         assert_eq!(std::fs::read(&count).unwrap(), b"xx");
         reloaded.set_provider_paused(ID, true).unwrap();
-        reloaded.refresh_claude_cli().await;
+        let _ = reloaded.refresh_claude_cli().await;
         crate::upstream::check_provider(&reloaded, ID, None)
             .await
             .unwrap();
         assert!(crate::route_plan::credential(&reloaded, &registry::claude_cli()).is_none());
         assert_eq!(std::fs::read(&count).unwrap(), b"xx");
         let disabled = make_state();
-        disabled.refresh_claude_cli().await;
+        let _ = disabled.refresh_claude_cli().await;
         assert!(disabled.provider_paused(ID));
         std::fs::write(&config, "broken").unwrap();
         assert!(disabled.set_provider_paused(ID, false).is_err());
-        disabled.refresh_claude_cli().await;
+        let _ = disabled.refresh_claude_cli().await;
         assert!(disabled.provider_paused(ID));
         assert_eq!(std::fs::read(&count).unwrap(), b"xx");
         let invalid = make_state();
-        invalid.refresh_claude_cli().await;
+        let _ = invalid.refresh_claude_cli().await;
         assert!(invalid.provider_paused(ID));
         std::fs::remove_file(&config).unwrap();
         let missing = make_state();
-        missing.refresh_claude_cli().await;
+        let _ = missing.refresh_claude_cli().await;
         assert!(missing.provider_paused(ID));
         assert_eq!(std::fs::read(&count).unwrap(), b"xx");
         std::fs::remove_dir_all(root).unwrap();

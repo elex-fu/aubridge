@@ -4,7 +4,7 @@ import { ConnectionDiagnosis } from "./ClientDiagnosis";
 import { useWatch } from "./UsageWatch";
 import { BatchProfiles } from "./BatchProfiles";
 import { MagpieSetup } from "./MagpieSetup";
-import { useEffect, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { fetchJson, gatewayEndpoint, postJson, resetGatewayAccess, type CostSettings, type HealthProvider } from "./api";
 import { ClientBudget, budgetNotice, type ClientBudgetReport } from "./ClientBudget";
 import { AppModelScope } from "./AppModelScope";
@@ -16,17 +16,21 @@ import { ClientConnectionCheck } from "./ClientConnectionCheck";
 import { ConnectionProtectionAction } from "./ConnectionProtectionAction";
 import { clientStatus, keyLifetime, type ClientAccess, type LifetimeDays } from "./client-access";
 import { ConnectionMigration } from "./ConnectionMigration";
-import { ClientSetupHelp, IssuedCredentialDialog } from "./IssuedCredential";
+import { ClientSetupHelp, IssuedCredentialDialog, clientTemplate } from "./IssuedCredential";
+import { connectionProtocols, type ConnectionProtocol } from "./connection-example-code";
 import { sourceName } from "./SourcePicker";
 import { CopyBtn } from "./CopyButton";
 import { CostIntentEditor } from "./CostIntent";
 import { Dialog } from "./Dialog";
 import { fmtRouteReason, fmtTime } from "./format";
 import { RoutePreviewResult } from "./Models";
-import { FirstConnection, ConnectionRow, appSignal, currentReceipt } from "./ConnectionHome";
+import { FirstConnection, ConnectionRow, ConnectionProgress, appSignal, currentReceipt } from "./ConnectionHome";
 import { InstalledAgents } from "./InstalledAgents";
 import { AnalyticsOverview } from "./Analytics";
 import { SymbolIcon } from "./Symbol";
+import { ApplicationHome } from "./ApplicationHome";
+import type { SourceDestination } from "./SourceAttention";
+import { readManualDraft, writeManualDraft, type ManualConnectionDraft } from "./connection-draft";
 import type { ApplicationReceipts } from "./analytics-types";
 
 export type Connection = ClientAccess & {
@@ -45,12 +49,13 @@ export type Registry = {
   literal_models?: string[];
 };
 type Change = { connection: Connection; secret?: string };
+type OrganizationRequest = { action: "rename" | "archive"; controller: AbortController };
 type Edit = { action: "create" } | { action: "disable"; revision: number }
   | { action: "cost-scope"; revision: number; freeOnly: boolean }
   | { action: "pause"; revision: number; paused: boolean };
 type SourceProps = {
   providers: HealthProvider[] | null; settings: CostSettings | null;
-  onSources: (startAdding?: boolean) => void; onRefresh: () => void;
+  onSources: (startAdding?: boolean) => void; onRefresh: () => Promise<void>;
 };
 const path = "/admin/client-connections";
 const hasCredential = (p: HealthProvider) => p.ready || p.source_health?.credential.present || p.source_health?.credential.required === false;
@@ -69,11 +74,12 @@ function AddressChangeNotice({ change, onObserve }: { change: AddressChange; onO
 }
 
 type NewConnectionDraft = { protection: ProtectionDraft; pane: ProfilePane };
-function ClientEditor({ id, initialDraft, initialName, initialSection, initialRequest, openBudget, registry, endpoint, providers, settings, onSources, onRefresh, onRead, onUpdate, onInspect, onReconnect, onClose, onKeepDraft }: SourceProps & {
+function ClientEditor({ id, initialDraft, initialName, initialSection, initialRequest, openBudget, registry, receipt, endpoint, providers, settings, onSources, onRefresh, onRead, onUpdate, onInspect, onReconnect, onClose, onKeepDraft, onDraftChanged }: SourceProps & {
   initialDraft?: NewConnectionDraft; id: string; initialName: string; initialSection?: number;
-  initialRequest?: string; openBudget?: boolean; registry: Registry; endpoint: string;
-  onRead: () => Promise<Registry>; onUpdate: (row: Connection) => void; onInspect: (row: Connection) => void; onReconnect: (name: string, lifetime: LifetimeDays) => void; onClose: () => void;
+  initialRequest?: string; openBudget?: boolean; registry: Registry; receipt: LastReceipt | null | undefined; endpoint: string;
+  onRead: () => Promise<Registry>; onUpdate: (row: Connection) => void; onInspect: (row: Connection) => void; onReconnect: (name: string, lifetime: LifetimeDays) => string | void; onClose: () => void;
   onKeepDraft: (name: string, draft: NewConnectionDraft, section: number) => void;
+  onDraftChanged: (draft: ManualConnectionDraft) => void;
 }) {
   const row = registry.connections.find(item => item.id === id);
   const [draft, setDraft] = useState(() => initialDraft?.protection ?? everyday());
@@ -85,6 +91,12 @@ function ClientEditor({ id, initialDraft, initialName, initialSection, initialRe
   const [suggestion,setSuggestion]=useState<{revision:number;model:string}>();
   const clientModel = row && suggestion?.revision===row.revision && (!row.allowed_models || row.allowed_models.includes(suggestion.model))
     ? suggestion.model : (row ? row.allowed_models : models)?.[0] ?? "aubridge";
+  const [protocol, setProtocol] = useState<ConnectionProtocol>("chat");
+  const template = clientTemplate(protocol, endpoint, clientModel);
+  const addressChange = registry.address_change && {
+    previous: clientTemplate(protocol, registry.address_change.previous.replace(/\/v1\/?$/, ""), clientModel).base,
+    current: template.base,
+  };
   const status = row && clientStatus(row);
   const inactive = !!row && status !== "已授权";
   const reconnectLifetime = row?.expires_at == null ? null : row.expires_at - row.created_at > 86400 ? 7 : 1;
@@ -129,6 +141,9 @@ function ClientEditor({ id, initialDraft, initialName, initialSection, initialRe
   const pausedAtStart = !!profile && blockedAtStart(profile.policy);
   const canIssue = pane !== "import" && Boolean(name.trim()) && !!profile && modelsValid && authorized && !blocked && !stateUnknown;
   const keep = () => onKeepDraft(name, { protection: draft, pane: pane === "import" ? "library" : pane }, sectionIndex);
+  useEffect(() => {
+    if (!row) onDraftChanged({ id, name, protection: draft, section: sectionIndex });
+  }, [id, name, draft, sectionIndex, row, onDraftChanged]);
   function showSection(index: number, focusCosts = false) {
     setSection({ index, focus: focusCosts ? "costs" : "start" });
     setVisited(current => current.has(index) ? current : new Set([...current, index]));
@@ -148,12 +163,12 @@ function ClientEditor({ id, initialDraft, initialName, initialSection, initialRe
   useEffect(() => {
     if (!row && editingCost && !authorized) jump(globalCost.current);
   }, [editingCost, authorized, row]);
-  const receipt = registry.latest_receipts?.[id];
-  const recentSuccess = receipt?.outcome === "ok" && (row?.rotated_at == null || receipt.ts > row.rotated_at);
-
   function observeReceipts() {
     setReceiptPlan({ observe: true });
     showSection(3);
+  }
+  function openReceipt(request:string) {
+    setReceived(request);setReceiptPlan({observe:false});showSection(3);
   }
 
   async function change(edit: Edit) {
@@ -256,6 +271,9 @@ function ClientEditor({ id, initialDraft, initialName, initialSection, initialRe
       {row && <>
         <section className="client-section" tabIndex={-1} ref={connectionSection} hidden={sectionIndex !== 0}>
           <div className="panel-heading"><h3>应用连接设置</h3><span className={inactive ? "badge off" : "badge success"}>{status}</span></div>
+          <ConnectionProgress row={row} last={receipt} budget={registry.budgets?.[id]}
+            onReceipt={openReceipt} onObserve={observeReceipts} onBudget={()=>showSection(1)}
+            onHistory={()=>{setReceiptPlan({observe:false});showSection(3);}}/>
           <ConnectionDiagnosis key={row.revision + "-" + budgetRevision} id={id} onJump={showSection} disabled={blocked}/>
           {isMagpie && magpieSetup}
           <p className="muted">连接 ID <code>{id}</code></p>
@@ -264,18 +282,24 @@ function ClientEditor({ id, initialDraft, initialName, initialSection, initialRe
             <button className="button-primary" disabled={blocked || stateUnknown} onClick={()=>void change({action:"pause",revision:row.revision,paused:false})}>继续使用原 Key</button></> : inactive ? <><p>{status === "已停用" ? `${fmtTime(row.disabled_at)} 已停用。此凭据的新请求将被拒绝。历史回执仍可查阅。` :
             "原 Key 已到期，新请求将被拒绝。历史回执仍可查阅。继续使用时，请创建新连接，将新 Key 填回原应用，并为新连接设置所需的模型范围与限额。"}</p>
             {managed ? <p>原工具配置中的凭据已失效。</p> :
-              <button className="ghost" disabled={blocked} onClick={() => onReconnect(row.name, reconnectLifetime)}>重新连接并领取新凭据</button>}</> : <>
+              <button className="ghost" disabled={blocked} onClick={() => { const issue = onReconnect(row.name, reconnectLifetime); if (issue) setError(issue); }}>重新连接并领取新凭据</button>}</> : <>
             {managed ? <><p>此凭据由工具配置管理。请在应用首页核对代理状态，按提示开启新会话后查看「调用回执」。</p>
-              {sectionIndex===0&&<AppModelAdvice key={row.revision+"-"+budgetRevision} id={id} endpoint={endpoint} managed/>}</> : <>
-            <p>在本机聊天应用中选择 OpenAI 兼容接口，将以下三项填入它的服务商设置。</p>
-            <p className="client-first-message"><strong>接通到哪一步了？</strong> 已签发本机应用 Key。{recentSuccess ? "此连接收到过成功回执。配置有变化时，请再发一条短消息核对回复。" : "还需在原应用发一条消息并核对回复。能读取模型列表只说明本机接受了凭据。"} 厂商 Key 保留在「模型源」。</p>
-            <ClientSetupHelp model={clientModel} endpoint={endpoint}/>
-            {registry.address_change ? <AddressChangeNotice change={registry.address_change} onObserve={observeReceipts} /> :
-              <div className="client-field"><span>API 地址（Base URL）</span><code>{endpoint}/v1</code><CopyBtn text={`${endpoint}/v1`} label="复制地址" /></div>}
+              {sectionIndex===0&&<AppModelAdvice key={row.revision+"-"+budgetRevision} id={id} endpoint={endpoint} managed onReceipt={openReceipt} onObserve={observeReceipts} onHistory={()=>{setReceiptPlan({observe:false});showSection(3);}}/>}</> : <>
+            <p>选择与原应用一致的接口，将以下连接信息填入它的服务商设置。</p>
+            <label>客户端接口 <select value={protocol} onChange={event => setProtocol(event.target.value as ConnectionProtocol)}>
+              {(Object.keys(connectionProtocols) as ConnectionProtocol[]).map(value => <option key={value} value={value}>{connectionProtocols[value]}</option>)}
+            </select></label>
+            <ClientSetupHelp model={clientModel} endpoint={endpoint} protocol={protocol} onProtocolChange={setProtocol}/>
+            {addressChange ? <AddressChangeNotice change={addressChange} onObserve={observeReceipts} /> :
+              <div className="client-field"><span>API 地址（Base URL）</span><code>{template.base}</code><CopyBtn key={template.base} text={template.base} label="复制地址" /></div>}
             <div className="client-field"><span>模型 ID</span><code>{clientModel}</code><CopyBtn text={clientModel} label="复制模型" /></div>
             <div className="client-field"><span>应用访问凭据（API Key）</span><span>已签发。需要新值时可换发。</span></div>
+            <div className="template-preview"><span>{template.protocol} · {template.auth}</span>
+              <code>POST {template.url}</code><CopyBtn key={template.text} text={template.text} label="复制配置说明（不含 Key）"/></div>
             {row.rotated_at != null && <p>此连接在 {fmtTime(row.rotated_at)} 换发过凭据。若原应用仍使用旧 Key，请更新这个连接的 API Key。</p>}
             {sectionIndex===0&&<AppModelAdvice key={row.revision+"-"+budgetRevision} id={id} endpoint={endpoint}
+              onReceipt={openReceipt} onObserve={observeReceipts} onHistory={()=>{setReceiptPlan({observe:false});showSection(3);}}
+              onSelect={model=>setSuggestion({revision:row.revision,model})}
               onInitial={row.allowed_models?.length?model=>setSuggestion(old=>old?.revision===row.revision?old:{revision:row.revision,model}):undefined}/>}
             <ClientConnectionCheck key={row.revision} endpoint={endpoint} clientId={row.id} />
             <details><summary>原应用连不上，怎么恢复？</summary>
@@ -324,7 +348,7 @@ function ClientEditor({ id, initialDraft, initialName, initialSection, initialRe
           <CostIntentEditor key={JSON.stringify([settings.cost_intent, settings.cost_policy_issue, settings.subscription_authorizations, providers.map(p => [p.id, p.source_health?.cost.connection_identity])])} settings={settings} providers={providers} onBusyChange={setCostBusy}
             activeConnections={registry.connections.filter(connection => clientStatus(connection) === "已授权").length}
             onSaved={() => {
-              onRefresh(); setPreviewRevision(value => value + 1); setEditingCost(false);
+              void onRefresh().catch(() => {}); setPreviewRevision(value => value + 1); setEditingCost(false);
               if (!row && !name.trim()) requestAnimationFrame(()=>jump(appName.current));
             }} />
         </div>}
@@ -366,6 +390,7 @@ function ClientEditor({ id, initialDraft, initialName, initialSection, initialRe
         <ClientReceipts key={id} client={id} name={row.name} initialRequest={received ?? initialRequest} disabled={inactive}
           sectionRef={receipts} readPlan={receiptPlan} setReadPlan={setReceiptPlan} budgetRevision={budgetRevision} onBudgetSaved={budgetSaved}
           onAppCosts={() => showSection(2, true)}
+          onConnection={()=>showSection(0)}
           onSources={() => { if (!blocked) { keep(); onSources(); } }} />
       </div>}
     </div>
@@ -374,36 +399,107 @@ function ClientEditor({ id, initialDraft, initialName, initialSection, initialRe
         <span className="issue-summary">{!modelsValid ? "请核对模型范围" : !profile ? "请检查限制值" : pausedAtStart ? "当前限额不允许发消息" :
           routeReady === false ? "暂无可用模型，可先领取 Key" : !name.trim() ? "请选择或输入应用名称" : "只给这个应用使用，可单独停用"}</span>)}
       <button disabled={blocked} onClick={close}>{importing ? "取消导入" : "关闭"}</button>
+      {!row && !importing && <button disabled={blocked} onClick={() => { keep(); onClose(); }}>稍后继续</button>}
       {!row && !importing && <button form="issue-client" type="submit" className="button-primary" disabled={!canIssue}>创建应用访问凭据</button>}
     </div>
   </Dialog>;
 }
 
-export function ClientConnections({ active, readFailed, serving, onGateway, onTools, onViewUsage, usageButtonRef, ...sources }: SourceProps & {
-  readFailed: boolean; serving?: boolean; onGateway: () => void; onTools: () => void; active: boolean; onViewUsage: () => void; usageButtonRef: Ref<HTMLButtonElement>;
+export function ClientConnections({ active, view = "manage", readFailed, serving, onGateway, onTools, onTaskBusyChange, onViewUsage, usageButtonRef, onManage, onUsage, onOpenSource, ...sources }: SourceProps & {
+  readFailed: boolean; serving?: boolean; onGateway: () => void; onTools: (agentId?: string) => void; onTaskBusyChange?: (busy: boolean) => void; active: boolean; onViewUsage: () => void; usageButtonRef: Ref<HTMLButtonElement>;
+  view?: "home" | "manage"; onManage: () => void; onUsage: () => void; onOpenSource: (target: SourceDestination) => void;
 }) {
   const watch = useWatch();
   const [registry, setRegistry] = useState<Registry | null>(null);
   const [endpoint, setEndpoint] = useState("");
   const [error, setError] = useState(false);
+  const [reading, setReading] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [editing, setEditing] = useState<{ id: string; name: string; draft?: NewConnectionDraft; section?: number; request?: string; budget?: boolean } | null>(null);
+  const [manualDraft, setManualDraft] = useState<ManualConnectionDraft | null>(null);
+  const [draftStorageFailed, setDraftStorageFailed] = useState(false);
+  const draftScope = useRef("");
+  const rememberDraft = useCallback((draft: ManualConnectionDraft) => {
+    setManualDraft(draft);
+    setEditing(current => current?.id === draft.id ? { ...current, name: draft.name, draft: { protection: draft.protection, pane: current.draft?.pane ?? null }, section: draft.section } : current);
+    setDraftStorageFailed(!writeManualDraft(endpoint, draft));
+  }, [endpoint]);
+  useEffect(() => {
+    if (!endpoint || draftScope.current === endpoint) return;
+    draftScope.current = endpoint;
+    setManualDraft(readManualDraft(endpoint, registry?.address_change?.previous));
+  }, [endpoint, registry?.address_change?.previous]);
+  useEffect(() => {
+    if (!manualDraft || !registry?.connections.some(row => row.id === manualDraft.id)) return;
+    setManualDraft(null);
+    setDraftStorageFailed(!writeManualDraft(endpoint, null));
+  }, [registry, manualDraft, endpoint]);
   const [batch, setBatch] = useState(false);
   const [migration, setMigration] = useState(false);
   const generation = useRef(0);
+  const connectionRevisions = useRef(new Map<string, number>());
+  const registryRequest = useRef<AbortController | null>(null);
+  const organizationRequest = useRef<OrganizationRequest | null>(null);
+  const unknownOrganization = useRef<OrganizationRequest | null>(null);
+  const [organizing, setOrganizing] = useState<OrganizationRequest["action"] | null>(null);
+  const [organizeUnknown, setOrganizeUnknown] = useState(false);
+  const [organizeError, setOrganizeError] = useState("");
+  const [renaming, setRenaming] = useState<Connection | null>(null);
+  const [draftName, setDraftName] = useState("");
+  const savingName = organizing === "rename";
+  useEffect(() => () => {
+    generation.current++;
+    registryRequest.current?.abort();
+    registryRequest.current = null;
+    organizationRequest.current?.controller.abort();
+    organizationRequest.current = null;
+  }, []);
   async function read(signal?: AbortSignal) {
     const version = ++generation.current;
-    const next = await fetchJson<Registry>(path + "?calendar=true", { signal, cache: "no-store" });
-    const address = await gatewayEndpoint(signal);
-    if (version === generation.current && !signal?.aborted) {
+    registryRequest.current?.abort();
+    const request = new AbortController();
+    registryRequest.current = request;
+    const deadline = AbortSignal.any([request.signal, AbortSignal.timeout(8_000), ...(signal ? [signal] : [])]);
+    const unknown = unknownOrganization.current;
+    setReading(true);
+    try {
+      const next = await fetchJson<Registry>(path + "?calendar=true", { signal: deadline, cache: "no-store" });
+      const address = await gatewayEndpoint(deadline);
+      deadline.throwIfAborted();
+      if (version !== generation.current || registryRequest.current !== request) throw new DOMException("Superseded", "AbortError");
+      connectionRevisions.current = new Map(next.connections.map(row => [row.id, row.revision]));
       watch.update(next); setRegistry(next); setEndpoint(address.replace(/\/$/, "")); setError(false);
+      // Only a read begun after the uncertain write can reconcile that write.
+      if (unknown && unknownOrganization.current === unknown) {
+        unknownOrganization.current = null;
+        setOrganizeUnknown(false);
+        setOrganizeError("已重新读取列表，请核对当前名称和归档状态后再操作。");
+      }
+      return next;
+    } catch (failure) {
+      if (version === generation.current && registryRequest.current === request && !request.signal.aborted && !signal?.aborted) setError(true);
+      throw failure;
+    } finally {
+      if (registryRequest.current === request) {
+        registryRequest.current = null;
+        setReading(false);
+      }
     }
-    return next;
+  }
+  function updateConnection(updated: Connection) {
+    if (updated.revision < (connectionRevisions.current.get(updated.id) ?? -1)) return false;
+    connectionRevisions.current.set(updated.id, updated.revision);
+    generation.current++;
+    registryRequest.current?.abort();
+    registryRequest.current = null;
+    setReading(false);
+    setRegistry(current => current && { ...current, connections: [...current.connections.filter(item => item.id !== updated.id), updated] });
+    return true;
   }
   useEffect(() => {
     if (!active) return;
     const request = new AbortController();
-    read(request.signal).catch(() => { if (!request.signal.aborted) setError(true); });
+    void read(request.signal).catch(() => {});
     return () => request.abort();
   }, [active, refresh]);
   useEffect(() => {
@@ -415,19 +511,28 @@ export function ClientConnections({ active, readFailed, serving, onGateway, onTo
   }, [active, watch.focus, registry]);
   const hasBudget = !!registry?.budgets && Object.keys(registry.budgets).length > 0;
   useEffect(() => {
-    if (!active || !hasBudget || editing) return;
+    if (!active || !hasBudget || editing || renaming || organizing || organizeUnknown) return;
     const reload = () => { if (!document.hidden) setRefresh(n => n + 1); };
     const timer = window.setInterval(reload, 10000);
     window.addEventListener("focus", reload);
     return () => { window.clearInterval(timer); window.removeEventListener("focus", reload); };
-  }, [active, hasBudget, editing]);
+  }, [active, hasBudget, editing, renaming, organizing, organizeUnknown]);
   async function reconcile() {
     resetGatewayAccess();
-    const current = await read(AbortSignal.timeout(12_000));
-    sources.onRefresh();
+    const [current] = await Promise.all([read(AbortSignal.timeout(12_000)), sources.onRefresh()]);
     return current;
   }
-  const create = (name = "", lifetime: LifetimeDays = null) => setEditing({ id: crypto.randomUUID(), name, draft: { protection: everyday(lifetime), pane: null } });
+  const create = (name = "", lifetime: LifetimeDays = null) => {
+    if (error || !registry) return;
+    const pending = manualDraft && !registry.connections.some(row => row.id === manualDraft.id) ? manualDraft : null;
+    const draft = pending ?? { id: crypto.randomUUID(), name, protection: everyday(lifetime), section: 0 };
+    rememberDraft(draft);
+    setEditing({ id: draft.id, name: draft.name, draft: { protection: draft.protection, pane: null }, section: draft.section });
+  };
+  const reconnect = (name: string, lifetime: LifetimeDays) => {
+    if (manualDraft) return `还有“${manualDraft.name || "其他应用"}”的接入草稿。请先关闭此窗口，在首页继续该草稿，或到“我的应用”清除草稿后再为 ${name} 重新接入。`;
+    create(name, lifetime);
+  };
   const connections = registry?.connections ?? [];
   const [, updateClock] = useState(0);
   const now = Date.now();
@@ -447,22 +552,55 @@ export function ClientConnections({ active, readFailed, serving, onGateway, onTo
   const today = new Map(calendar?.today.map(usage => [usage.id, usage]));
   const month = new Map(calendar?.month.map(usage => [usage.id, usage]));
   const [query,setQuery] = useState(""), [filter,setFilter] = useState("current");
-  const [organizeError,setOrganizeError]=useState(""), [renaming,setRenaming]=useState<Connection | null>(null), [draftName,setDraftName]=useState(""), [savingName,setSavingName]=useState(false);
-  const archive = async (row:Connection) => {
-    try {
-      await postJson<Change>(path+"/"+encodeURIComponent(row.id)+"/archive",{expected_revision:row.revision,archived:!row.archived});
-      setOrganizeError("");
-    }catch{setOrganizeError("归档状态未确认，已重新读取列表。");}finally {setRefresh(n=>n+1);}
+  const stopOrganization = () => {
+    const request = organizationRequest.current;
+    if (request) {
+      organizationRequest.current = null;
+      request.controller.abort();
+      unknownOrganization.current = request;
+      setOrganizeUnknown(true);
+      setOrganizing(null);
+      setOrganizeError("已停止等待，更改可能已生效。请重新读取列表核对，避免重复提交。");
+    }
+    setRenaming(null);
   };
+  useEffect(() => { if (!active) stopOrganization(); }, [active]);
+  const organize = async (row: Connection, change: { action: "rename"; name: string } | { action: "archive"; archived: boolean }) => {
+    if (organizationRequest.current || unknownOrganization.current || error) return;
+    const request: OrganizationRequest = { action: change.action, controller: new AbortController() };
+    organizationRequest.current = request;
+    setOrganizing(change.action); setOrganizeError("");
+    // A list read already in progress must not restore the pre-write revision.
+    generation.current++;
+    registryRequest.current?.abort(); registryRequest.current = null; setReading(false);
+    const deadline = AbortSignal.any([request.controller.signal, AbortSignal.timeout(12_000)]);
+    try {
+      const body = change.action === "rename" ? { expected_revision: row.revision, name: change.name }
+        : { expected_revision: row.revision, archived: change.archived };
+      const result = await postJson<Change>(path + "/" + encodeURIComponent(row.id) + "/" + change.action, body, deadline);
+      if (organizationRequest.current !== request) return;
+      deadline.throwIfAborted();
+      if (result.connection?.id !== row.id || (change.action === "rename" ? result.connection.name !== change.name : result.connection.archived !== change.archived)) throw new Error();
+      const updated = updateConnection(result.connection);
+      if (change.action === "rename") setRenaming(null);
+      if (updated) setRefresh(n => n + 1);
+    } catch {
+      if (organizationRequest.current !== request) return;
+      unknownOrganization.current = request;
+      setOrganizeUnknown(true);
+      if (change.action === "rename") setRenaming(null);
+      setOrganizeError(`${change.action === "rename" ? "改名" : "归档"}结果未确认，更改可能已生效。请重新读取列表核对，避免重复提交。`);
+    } finally {
+      if (organizationRequest.current === request) {
+        organizationRequest.current = null;
+        setOrganizing(null);
+      }
+    }
+  };
+  const archive = (row: Connection) => organize(row, { action: "archive", archived: !row.archived });
   const rename = async () => {
     if(!renaming || savingName || !draftName.trim())return;
-    setSavingName(true);setOrganizeError("");
-    try {
-      const result=await postJson<Change>(path+"/"+encodeURIComponent(renaming.id)+"/rename",{expected_revision:renaming.revision,name:draftName.trim()});
-      if(result.connection.id!==renaming.id)throw new Error();
-      setRenaming(null);setRefresh(n=>n+1);
-    } catch {setRenaming(null);setOrganizeError("改名未确认，已刷新列表。请核对当前名称后再试。");setRefresh(n=>n+1);}
-    finally {setSavingName(false)}
+    await organize(renaming, { action: "rename", name: draftName.trim() });
   };
   const notices = new Map<string, string>();
   for (const row of connections) {
@@ -472,7 +610,7 @@ export function ClientConnections({ active, readFailed, serving, onGateway, onTo
   }
   const lastFor = (id: string) => registry?.latest_receipts == null ? undefined : registry.latest_receipts[id] ?? null;
   const signals = new Map(connections.map(row => [row.id, appSignal(row, lastFor(row.id), registry?.budgets?.[row.id], Math.floor(now / 1000), watch.prefs.threshold)]));
-  const unresolved = (row: Connection) => signals.get(row.id)!.priority <= 6 && (!row.archived || clientStatus(row)==="已授权");
+  const unresolved = (row: Connection) => signals.get(row.id)!.priority <= 4 && (!row.archived || clientStatus(row)==="已授权");
   const issues = connections.filter(unresolved).length;
   const [sorting,setSorting] = useState("default");
   const matches=connections.filter(c=>{
@@ -512,35 +650,48 @@ export function ClientConnections({ active, readFailed, serving, onGateway, onTo
   const first = registry != null && connections.length === 0;
   const needsSource = sources.providers != null && !sources.providers.some(sourceReady);
   const hasSource = sources.providers?.some(hasCredential);
-  const refreshAccess = () => { setRefresh(value => value + 1); sources.onRefresh(); };
-  const stage = readFailed ? "error" : !sources.providers || !sources.settings ? "loading" : needsSource ? "source" :
+  const refreshAccess = () => { setRefresh(value => value + 1); void sources.onRefresh().catch(() => {}); };
+  const stage = error || readFailed ? "error" : !sources.providers || !sources.settings ? "loading" : needsSource ? "source" :
     sources.settings.cost_intent && !sources.settings.cost_policy_issue ? "issue" : "cost";
   const show = (value: string) => { setQuery(""); setSorting("default"); setFilter(value); };
   return <section className="client-connections" aria-label="应用连接" data-has-connections={connections.length > 0}>
+    <div className="task-workspace-pane" hidden={view !== "home"}>
+      <ApplicationHome active={active && view === "home"} registry={registry} endpoint={endpoint} readFailed={readFailed || error} reading={reading}
+        serving={serving} providers={sources.providers} settings={sources.settings} onRefresh={reconcile}
+        onSources={sources.onSources} onOpenSource={onOpenSource} onGateway={onGateway} onTools={onTools} onManage={onManage} onUsage={onUsage} onBusyChange={onTaskBusyChange}
+        manualDraftName={manualDraft ? manualDraft.name || "其他应用" : undefined} onResumeManual={() => create()}
+        onCreateGeneric={() => create()} onOpen={(row, section, request) => setEditing({ id: row.id, name: row.name, section, request })} />
+    </div>
+    <div className="task-workspace-pane" hidden={view !== "manage"}>
     <div className="page-heading connection-heading">
-      <div><h2>应用连接</h2>
+      <div><h2>我的应用</h2>
         <p className="gateway-state" data-serving={serving}>{serving == null ? "网关状态待确认" : serving ? "本机网关运行中" : "本机网关已暂停"}
           {!first && registry && <span> · {connections.filter(c => clientStatus(c) === "已授权").length} 份有效授权</span>}
         </p>
       </div>
       <div className="actions">
-        <button className="ghost" onClick={onTools}><SymbolIcon name="tools"/>命令行工具</button>
+        <button className="ghost" onClick={() => onTools()}><SymbolIcon name="tools"/>命令行工具</button>
         {!first && <button className="ghost" ref={usageButtonRef} onClick={onViewUsage}><SymbolIcon name="usage"/>按应用看用量</button>}
         <button className={first ? "ghost" : "button-primary"} disabled={error || !registry} onClick={() => create()}><SymbolIcon name="plus"/>连接其他应用</button>
       </div>
     </div>
     {serving === false && <aside className="alert gateway-paused">所有应用的新消息已暂停。现有 Key 可以保留。
       <button onClick={onGateway}>前往代理恢复</button></aside>}
-    {error ? <div role="alert">暂时无法读取应用连接。 <button className="ghost" onClick={() => { resetGatewayAccess(); setRefresh(value => value + 1); }}>重新读取</button></div> :
-      !registry ? <p role="status">正在读取应用连接…</p> : <>
+    {error && <div role="alert">暂时无法读取应用连接。{registry && "当前保留上次读取的列表，状态可能已变化。"} <button className="ghost" disabled={reading} onClick={() => { resetGatewayAccess(); setRefresh(value => value + 1); }}>重新读取</button></div>}
+    {reading && registry && <p role="status">正在刷新应用连接，当前显示上次读取结果…</p>}
+    {manualDraft && <div className="alert" role="status">继续连接 {manualDraft.name || "其他应用"} · 草稿已保留
+      <button className="ghost" disabled={error || !registry} onClick={() => create()}>继续手工连接</button>
+      <button className="ghost" onClick={() => { setManualDraft(null); setDraftStorageFailed(!writeManualDraft(endpoint, null)); }}>清除草稿</button>
+    </div>}
+    {!registry ? !error && <p role="status">正在读取应用连接…</p> : <>
 
         {registry.mode === "compat" && <div className="panel-heading"><p className="muted">当前兼容旧接入。单独停用只影响应用专属凭据，旧凭据在切换严格模式后失效。</p>
           <button className="ghost" onClick={() => setMigration(true)}>预览旧安装迁移</button></div>}
         <div className="home-summary">
-          <InstalledAgents active={active} serving={serving} settings={sources.settings} providers={sources.providers}
+          <InstalledAgents active={active && view === "manage"} serving={serving} settings={sources.settings} providers={sources.providers}
             hasSource={!!hasSource} ready={!needsSource} onSources={sources.onSources} onTools={onTools} onChanged={refreshAccess}
             fallback={first && <FirstConnection stage={stage} hasSource={!!hasSource} onSources={sources.onSources} create={()=>create()} />} />
-          {active && <AnalyticsOverview />}
+          {active && view === "manage" && <AnalyticsOverview />}
         </div>
         {connections.length > 0 &&
           <>
@@ -559,7 +710,7 @@ export function ClientConnections({ active, readFailed, serving, onGateway, onTo
                 <option value="default">默认排序</option><option value="recent" disabled={!registry.latest_receipts}>最近调用</option>
                 <option value="usage" disabled={!calendar}>今日回执最多</option><option value="expiry">最早到期</option>
               </select>
-              <button className="ghost" title="刷新连接状态" aria-label="刷新连接状态" onClick={() => setRefresh(n => n + 1)}><SymbolIcon name="refresh" /></button>
+              <button className="ghost" title="刷新连接状态" aria-label="刷新连接状态" disabled={reading || organizing !== null} onClick={() => setRefresh(n => n + 1)}><SymbolIcon name="refresh" /></button>
             </div>
             <div className="connection-filters">
               <button aria-pressed={filter==="issues"} className="ghost" onClick={()=>show(filter==="issues" ? "current" : "issues")}>待处理（{issues}）</button>
@@ -573,7 +724,8 @@ export function ClientConnections({ active, readFailed, serving, onGateway, onTo
               {connections.length > 1 && <button className="ghost" disabled={!registry.budgets} onClick={()=>setBatch(true)}>批量保护</button>}
               <FindAppReceipt connections={connections} endpoint={endpoint} onOpen={(row, request) => setEditing({id: row.id, name: row.name, request, section: 3})} />
             </div>
-            {organizeError && <p role="alert">{organizeError}</p>}
+            {organizing === "archive" && <p role="status">正在保存归档状态… <button className="ghost" onClick={stopOrganization}>停止等待</button></p>}
+            {organizeError && <p role="alert">{organizeError}{organizeUnknown && <button className="ghost" disabled={reading} onClick={() => { resetGatewayAccess(); setRefresh(n => n + 1); }}>重新读取列表</button>}</p>}
             {filter==="attention" && !registry.budgets ? <p role="status">暂时无法读取用量提醒，请刷新连接状态。</p> :
               !matches.length && <p className="empty-state">{filter==="attention" && !query.trim() ? "当前没有触发用量提醒的已授权应用。" : "没有符合条件的应用。可更换关键词或查看全部连接。"}</p>}
             <ul className="client-registry">{matches.map(row =>
@@ -581,7 +733,7 @@ export function ClientConnections({ active, readFailed, serving, onGateway, onTo
                 number={duplicateNames.has(row.name) ? duplicatePrefixes.has(row.id.slice(0,8)) ? row.id : row.id.slice(0,8) : undefined}
                 last={lastFor(row.id)} budget={registry.budgets?.[row.id]}
                 today={calendar ? today.get(row.id) ?? null : undefined} month={calendar ? month.get(row.id) ?? null : undefined}
-                onRename={()=>{setRenaming(row);setDraftName(row.name);setOrganizeError("");}} onArchive={()=>void archive(row)}
+                onRename={()=>{if (organizationRequest.current || unknownOrganization.current || error) return; setRenaming(row);setDraftName(row.name);setOrganizeError("");}} onArchive={()=>void archive(row)}
                 onOpen={budget => setEditing({
                   id: row.id, name: row.name, budget, request: lastFor(row.id)?.request_id,
                   section: budget ? 1 : clientStatus(row) !== "已授权" ? 0 : undefined,
@@ -590,19 +742,21 @@ export function ClientConnections({ active, readFailed, serving, onGateway, onTo
             <p className="muted registry-footnote">授权仅表示 Key 有效。今日按本机日期统计回执，限额按 UTC 重置。展开用量明细可核对差异。</p>
           </>}
       </>}
-    {active && renaming && <Dialog label="修改应用名称" busy={savingName} onClose={()=>setRenaming(null)}><div className="modal-header"><h2>修改应用名称</h2></div><div className="modal-body">
-      <p>连接编号 <code>{renaming.id}</code>。改名会保留原凭据、用量和限额。</p><label>新名称<input maxLength={80} value={draftName} onChange={e=>setDraftName(e.target.value)}/></label></div>
-      <div className="modal-actions"><button disabled={savingName} onClick={()=>setRenaming(null)}>取消</button><button className="button-primary" disabled={savingName||!draftName.trim()} onClick={()=>void rename()}>保存名称</button></div></Dialog>}
+    </div>
+    {draftStorageFailed && <p role="status">当前草稿暂未保存到本机。此窗口内可继续；关闭或重启前，请核对名称与限制值，并确认本机存储可用。</p>}
+    {active && renaming && <Dialog label="修改应用名称" onClose={stopOrganization}><div className="modal-header"><h2>修改应用名称</h2></div><div className="modal-body">
+      <p>连接编号 <code>{renaming.id}</code>。改名会保留原凭据、用量和限额。</p><label>新名称<input maxLength={80} value={draftName} disabled={savingName} onChange={e=>setDraftName(e.target.value)}/></label>
+      {savingName && <p role="status">正在保存名称… 停止等待不会撤回已发送的更改。</p>}</div>
+      <div className="modal-actions"><button onClick={stopOrganization}>{savingName ? "停止等待" : "取消"}</button><button className="button-primary" disabled={savingName||!draftName.trim()} onClick={()=>void rename()}>保存名称</button></div></Dialog>}
     {active && batch && registry && <BatchProfiles registry={registry} onRead={reconcile} onClose={()=>setBatch(false)}/>}
     {active && migration && <ConnectionMigration settings={sources.settings} onChanged={refreshAccess}
       onClose={() => { setMigration(false); refreshAccess(); }}
       onConnect={() => { setMigration(false); create(); }} />}
-    {active && registry && editing && <ClientEditor key={editing.id} {...sources} registry={registry} endpoint={endpoint} id={editing.id} initialName={editing.name} initialDraft={editing.draft} initialSection={editing.section} initialRequest={editing.request} openBudget={editing.budget}
-      onKeepDraft={(name, draft, section) => setEditing({ ...editing, name, draft, section })} onReconnect={create} onRead={reconcile}
+    {active && registry && editing && <ClientEditor key={editing.id} {...sources} registry={registry} receipt={lastFor(editing.id)} endpoint={endpoint} id={editing.id} initialName={editing.name} initialDraft={editing.draft} initialSection={editing.section} initialRequest={editing.request} openBudget={editing.budget}
+      onKeepDraft={(name, draft, section) => setEditing({ ...editing, name, draft, section })} onDraftChanged={rememberDraft} onReconnect={reconnect} onRead={reconcile}
       onInspect={row => setEditing({id:row.id, name:row.name})} onClose={() => { setEditing(null); setRefresh(n => n + 1); }} onUpdate={updated => {
-        generation.current++;
-        setRegistry(current => current && { ...current, connections: [...current.connections.filter(item => item.id !== updated.id), updated] });
-        if (updated.kind !== "generic") sources.onRefresh();
+        updateConnection(updated);
+        if (updated.kind !== "generic") void sources.onRefresh().catch(() => {});
       }} />}
   </section>;
 }

@@ -168,31 +168,52 @@ function GroupForm({
   );
 }
 
-export function RoutePreviewResult({ name, tools, clientAccess, clientId, onReady, compact }: {
+export function RoutePreviewResult({ name, tools, clientAccess, clientId, onReady, compact, emptyAdvice }: {
   name: string; tools: boolean; clientAccess?: "registered" | "registered_free_only"; clientId?: string;
-  compact?: boolean; onReady?: (available: boolean | null) => void;
+  compact?: boolean; onReady?: (available: boolean | null) => void; emptyAdvice?: string;
 }) {
-  const [result, setResult] = useState<ModelGroupPreview | { error: string } | null>(null);
+  const [result, setResult] = useState<ModelGroupPreview | { error: string; stopped?: boolean } | null>(null);
   const [revision, setRevision] = useState(0);
   const [expanded, setExpanded] = useState(false);
+  const previewRequest = useRef<AbortController | null>(null);
 
   useEffect(() => {
     const request = new AbortController();
+    previewRequest.current = request;
+    let active = true;
+    let timedOut = false;
+    const timer = window.setTimeout(() => { timedOut = true; request.abort(); }, 8000);
+    let onAbort: () => void = () => {};
+    const cancelled = new Promise<never>((_, reject) => {
+      onAbort = () => reject(request.signal.reason);
+      request.signal.addEventListener("abort", onAbort, { once: true });
+    });
     setResult(null);
     const query = new URLSearchParams({ model: name });
     if (tools) query.set("tools", "true");
     if (clientAccess) query.set("client_access", clientAccess);
     if (clientId) query.set("client_id", clientId);
-    fetchJson<ModelGroupPreview>(`/admin/routing/preview?${query}`, {
+    Promise.race([fetchJson<ModelGroupPreview>(`/admin/routing/preview?${query}`, {
       signal: request.signal,
       cache: "no-store",
-    }).then(data => {
-      if (!request.signal.aborted) setResult(data.model === name && Array.isArray(data.candidates) && Array.isArray(data.skipped)
+    }), cancelled]).then(data => {
+      if (active && !request.signal.aborted) setResult(data.model === name && Array.isArray(data.candidates) && Array.isArray(data.skipped)
         ? data : { error: "预览数据不完整，请重新检查。" });
     }).catch(e => {
-      if (!request.signal.aborted) setResult({ error: e instanceof Error ? e.message : String(e) });
+      if (active) setResult(request.signal.aborted
+        ? { error: timedOut ? "读取路由预览超过 8 秒，请重试。" : "已停止等待路由预览，未发送模型请求。", stopped: !timedOut }
+        : { error: e instanceof Error ? e.message : String(e) });
+    }).finally(() => {
+      window.clearTimeout(timer);
+      request.signal.removeEventListener("abort", onAbort);
+      if (previewRequest.current === request) previewRequest.current = null;
     });
-    return () => request.abort();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      request.abort();
+      if (previewRequest.current === request) previewRequest.current = null;
+    };
   }, [name, tools, clientAccess, clientId, revision]);
 
   const candidateLabel = ({ id, model, kind }: ModelGroupPreview["candidates"][number]) =>
@@ -213,14 +234,15 @@ export function RoutePreviewResult({ name, tools, clientAccess, clientId, onRead
 
   return (
     <>
-      {result === null && <p role="status">正在读取候选…</p>}
-      {result && "error" in result && <p role="alert">读取路由预览失败 · {result.error} <button className="ghost" onClick={() => setRevision(n => n + 1)}>重试预览</button></p>}
+      {result === null && <p role="status">正在读取候选… <button className="ghost" onClick={() => previewRequest.current?.abort()}>停止等待</button></p>}
+      {result && "error" in result && <p role={result.stopped ? "status" : "alert"}>{!result.stopped && "读取路由预览失败 · "}{result.error} <button className="ghost" onClick={() => setRevision(n => n + 1)}>重试预览</button></p>}
       {clientAccess && plan && <div className="setup-route">
         <p role="status"><strong>{plan.serving === false ? "网关已暂停接收消息" : plan.cost_policy_issue ? "费用范围需要确认" :
           !plan.candidates.length ? "当前没有能接收消息的模型" : plan.serving === true ? "当前有可尝试的模型" : "网关运行状态尚未确认"}</strong></p>
         <p>{plan.serving === false ? "到「代理」恢复接收后再发消息。应用凭据可以保留。" :
           plan.cost_policy_issue ? fmtRouteReason(plan.cost_policy_issue) :
           plan.candidates.length ? `普通文本请求将优先尝试 ${plan.candidates[0].id} / ${plan.candidates[0].model}。实际使用的来源请看调用回执。` :
+          emptyAdvice ? emptyAdvice :
           reasons.has("cost-client-free-only") ? "此应用仅使用确认免费的模型。请在模型源核对免费依据，或查看上方的应用费用范围。" :
           reasons.has("cost-unconfirmed-free") ? "当前缺少可信的免费价格依据。在模型源刷新 OpenRouter 免费目录，或核对智谱官方价格，再重新检查。" :
           reasons.has("cost-subscription-not-authorized") ? "可在全局费用范围核对是否授权自己的订阅，也可以添加符合免费条件的来源。" :

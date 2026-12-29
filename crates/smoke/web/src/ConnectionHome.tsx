@@ -59,6 +59,30 @@ export function appSignal(row: Connection, last: LastReceipt | null | undefined,
     : { kind: "inactive", label: "上次已取消", tone: "neutral", priority: 8 };
 }
 
+export function ConnectionProgress({row,last,budget,onReceipt,onObserve,onBudget,onHistory}:{
+  row:Connection;last:LastReceipt|null|undefined;budget?:ClientBudgetReport;
+  onReceipt:(id:string)=>void;onObserve:()=>void;onBudget:()=>void;onHistory:()=>void;
+}) {
+  if(clientStatus(row)!=="已授权")return null;
+  const current=currentReceipt(row,last);
+  const blocked=!!budget?.block;
+  if(current===undefined&&!blocked)return <div className="client-first-message first-message" aria-label="接入下一步">
+    <strong>接入进度暂不可核对</strong><p>最近回执暂不可读取，请先查看调用记录，再决定是否发送消息。</p>
+    <button type="button" className="button-primary" onClick={onHistory}>查看调用记录</button>
+  </div>;
+  const failed=current&&current.outcome!=="ok"&&current.outcome!=="cancelled";
+  const title=blocked?"先处理用量限制":failed?"上次消息未完成":current?.outcome==="ok"?"网关收到过成功回复":"下一步：在原应用发送消息";
+  return <div className="client-first-message first-message" aria-label="接入下一步">
+    <strong>{title}</strong>
+    <p>{blocked?budgetNotice(budget!,80):current?.outcome==="ok"?"请在原应用核对回复。配置变更后，需要再发消息确认。":
+      failed?"打开这次回执，按诊断处理。修复后继续使用原连接。":
+      "Key 已签发。填入或开启代理后，从原应用发一条短消息；基础验证不代表原应用已接通。"}</p>
+    <button type="button" className="button-primary" onClick={blocked?onBudget:current?()=>onReceipt(current.request_id):onObserve}>
+      {blocked?"处理用量限制":failed?"查看失败并处理":current?"核对最近回执":"等待原应用消息"}
+    </button>
+  </div>;
+}
+
 function Allowance({ report }: { report?: ClientBudgetReport }) {
   if (!report) return <span>限额未知</span>;
   const periods = [

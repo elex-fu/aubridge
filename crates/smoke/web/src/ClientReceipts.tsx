@@ -8,6 +8,8 @@ import { projectTrace, RequestTrace } from "./Proxy";
 import { ClientBudget } from "./ClientBudget";
 import { ReceiptSourceLimits } from "./ReceiptSourceLimits";
 import { ReceiptSupportDiagnostic } from "./ReceiptSupportDiagnostic";
+import { ModelCheckEvidence } from "./ModelCheckEvidence";
+import { receiptDuration } from "./receipt-diagnosis";
 
 type ClientDecision = DecisionRow & { client_id: string };
 type Usage = {
@@ -23,7 +25,9 @@ type History = {
 
 export async function readHistory(client: string, signal: AbortSignal, filters: Record<string, string> = {}) {
   const query = new URLSearchParams({ client_id: client, limit: "20", ...filters });
+  signal = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
   const page = await fetchJson<History>(`/admin/gateway?${query}`, { signal, cache: "no-store" });
+  signal.throwIfAborted();
   if (page.history_status !== "available" || !Array.isArray(page.requests) ||
       page.requests.some(row => row.client_id !== client || !row.request_id) ||
       (filters.request_id && (!Array.isArray(page.usage) || page.requests.some(row => row.request_id !== filters.request_id)))) {
@@ -58,9 +62,10 @@ function ReceiptModels({ row }: { row: ClientDecision }) {
   </section>;
 }
 
-export function ReceiptDetail({ client, requestId, focusVersion = 0, disabled = false, onSources, onAppCosts, onObserve, budgetRevision, onBudgetSaved }: {
+export function ReceiptDetail({ client, requestId, focusVersion = 0, disabled = false, onSources, onAppCosts, onConnection, onObserve, onReceipt, budgetRevision, onBudgetSaved }: {
   client: string; requestId: string; onSources?: () => void; onAppCosts?: () => void;
   disabled?: boolean; onObserve: () => void; budgetRevision?: number; onBudgetSaved?: () => void; focusVersion?: number;
+  onConnection?:()=>void;onReceipt?:(id:string)=>void;
 }) {
   const [detail, setDetail] = useState<History | null>(null);
   const [error, setError] = useState(false);
@@ -100,7 +105,13 @@ export function ReceiptDetail({ client, requestId, focusVersion = 0, disabled = 
       <>
         <p>{fmtTime(row.ts)} · {outcomeLabel(row.outcome)} · 网关记录的来源 {row.provider || "未记录"}</p>
         <ReceiptModels row={row}/>
-        <ReceiptDiagnosis row={row}/>
+        <ModelCheckEvidence client={client} request={requestId} revision={revision} onReceipt={onReceipt}/>
+        <ReceiptDiagnosis row={row} onSources={onSources} onAppCosts={onAppCosts} onConnection={onConnection}/>
+        <dl className="request-facts">
+          <div className="request-fact"><dt>总耗时</dt><dd>{receiptDuration(row.duration_ms)}</dd></div>
+          <div className="request-fact"><dt>首段就绪</dt><dd>{receiptDuration(row.first_content_ms)}</dd></div>
+        </dl>
+        <p className="muted">首段就绪从进入推理路由开始计算；非流式请求表示完整响应就绪，不代表原应用已显示回复。</p>
         <ReceiptSupportDiagnostic decision={row}/>
         <ReceiptSourceLimits key={requestId} decision={row}/>
         {(row.outcome === "client-token-limit" || row.outcome === "client-call-limit") &&
@@ -110,7 +121,7 @@ export function ReceiptDetail({ client, requestId, focusVersion = 0, disabled = 
         {guidance && <div className="alert">这次请求已到达本机网关。{guidance}
           {(appFreeOnly ? onAppCosts : onSources) && <button className="ghost" onClick={appFreeOnly ? onAppCosts : onSources}>{appFreeOnly ? "查看此应用费用范围" : "查看模型源与费用"}</button>}
         </div>}
-        <p>请求用途 {row.purpose ?? "未知（客户端未提供）"}</p><RequestTrace decision={row} />
+        <p>请求用途 {row.request_path === "/v1/aubridge/verify-model" ? "模型验证（计入用量）" : row.purpose ?? "未知（客户端未提供）"}</p><RequestTrace decision={row} />
         <h4>本次用量</h4>
         {detail.usage?.length ? <ul className="client-usage-list">{detail.usage.map((usage, index) => <li key={index}>
           <strong>{usage.provider || "未知来源"} / {usage.model || "未知模型"}</strong>
@@ -122,9 +133,10 @@ export function ReceiptDetail({ client, requestId, focusVersion = 0, disabled = 
   </section>;
 }
 
-export function ClientReceipts({ client, name, disabled, onSources, onAppCosts, initialRequest, sectionRef, readPlan, setReadPlan, budgetRevision, onBudgetSaved }: {
+export function ClientReceipts({ client, name, disabled, onSources, onAppCosts, onConnection, initialRequest, sectionRef, readPlan, setReadPlan, budgetRevision, onBudgetSaved }: {
   client: string; name: string; disabled: boolean; onSources?: () => void; initialRequest?: string;
   onAppCosts?: () => void; budgetRevision?: number; onBudgetSaved?: () => void;
+  onConnection?:()=>void;
   sectionRef?: Ref<HTMLElement>; readPlan: { observe: boolean; includeExisting?: boolean }; setReadPlan: (plan: { observe: boolean }) => void;
 }) {
   const [rows, setRows] = useState<ClientDecision[]>([]);
@@ -139,6 +151,7 @@ export function ClientReceipts({ client, name, disabled, onSources, onAppCosts, 
     setSelected(id);
     setFocusVersion(version => version + 1);
   }
+  useEffect(()=>{if(initialRequest&&!readPlan.observe)showRequest(initialRequest);},[initialRequest,readPlan]);
   const [lookup, setLookup] = useState("");
   const loadMore = useRef<AbortController | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -151,6 +164,7 @@ export function ClientReceipts({ client, name, disabled, onSources, onAppCosts, 
     const deadline = Date.now() + 60_000;
     let ended = false;
     let received = false;
+    let loaded = false;
     const observe = readPlan.observe && !disabled;
     setWatching(observe);
     setNewIds(new Set());
@@ -159,9 +173,11 @@ export function ClientReceipts({ client, name, disabled, onSources, onAppCosts, 
     } else setMessage("");
     setStatus("loading"); setRows([]); setBefore(null);
     async function read() {
+      if (request.signal.aborted || ended) return;
       try {
         const page = await readHistory(client, request.signal);
         if (request.signal.aborted || ended) return;
+        loaded = true;
         setRows(page.requests); setBefore(page.next ?? null); setStatus("ready");
         if (!observe) return;
         const ids = page.requests.filter(row=>row.request_path!=="/v1/aubridge/verify-model").map(row => row.request_id!);
@@ -187,10 +203,11 @@ export function ClientReceipts({ client, name, disabled, onSources, onAppCosts, 
     const end = observe ? window.setTimeout(() => {
       if (ended) return;
       ended = true; setWatching(false); request.abort();
-      if (!baseline) setStatus("error");
+      window.clearTimeout(timer);
+      setStatus(loaded ? "ready" : "error");
       if (!received) setMessage(`等候已结束，尚未看到新回执。请核对「${name}」中的地址、凭据和模型，或在长回复结束后刷新。`);
     }, 60_000) : undefined;
-    return () => { request.abort(); loadMore.current?.abort(); window.clearTimeout(timer); window.clearTimeout(end); };
+    return () => { request.abort(); loadMore.current?.abort(); loadMore.current = null; window.clearTimeout(timer); window.clearTimeout(end); };
   }, [client, name, readPlan, disabled]);
 
   const older = async () => {
@@ -199,7 +216,7 @@ export function ClientReceipts({ client, name, disabled, onSources, onAppCosts, 
     setStatus("loading");
     try {
       const page = await readHistory(client, request.signal, { before });
-      if (request.signal.aborted) return;
+      if (request.signal.aborted || loadMore.current !== request) return;
       setRows(prior => {
         const seen = new Set(prior.map(row => row.request_id));
         return [...prior, ...page.requests.filter(row => !seen.has(row.request_id))];
@@ -214,6 +231,7 @@ export function ClientReceipts({ client, name, disabled, onSources, onAppCosts, 
       {isCherryStudioName(name) && <OpenCherryStudio/>}</div>}
     {message && <p role="status">{message}</p>}
     {selected && <ReceiptDetail key={selected} client={client} requestId={selected} focusVersion={focusVersion} disabled={disabled} onSources={onSources} onAppCosts={onAppCosts}
+      onConnection={onConnection} onReceipt={showRequest}
       onObserve={() => setReadPlan({observe:true})} budgetRevision={budgetRevision} onBudgetSaved={onBudgetSaved} />}
     {selected && <h4>回执列表</h4>}
     {status === "loading" && <p role="status">正在读取回执…</p>}

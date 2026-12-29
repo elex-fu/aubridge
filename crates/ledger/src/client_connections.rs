@@ -66,6 +66,8 @@ pub struct PendingClientMigration {
     pub kind: String,
     pub name: String,
     pub secret_hash: String,
+    /// A reconnect replaces exactly this revision; None reserves a new connection.
+    pub expected_revision: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -159,10 +161,17 @@ pub(super) fn migrate(tx: &Transaction<'_>, fresh_mode: &str) -> rusqlite::Resul
         (1, 2) => {
             read_mode(tx)?;
         }
+        (8, 3) => {
+            read_mode(tx)?;
+            tx.prepare("SELECT free_only,archived,allowed_models,expires_at,paused FROM client_connections LIMIT 0")?;
+            tx.prepare("SELECT expected_revision FROM pending_client_migrations LIMIT 0")?;
+            return super::client_budget::check_schema(tx);
+        }
         (7, 3) => {
             read_mode(tx)?;
             tx.prepare("SELECT free_only,archived,allowed_models,expires_at,paused FROM client_connections LIMIT 0")?;
-            return super::client_budget::check_schema(tx);
+            super::client_budget::check_schema(tx)?;
+            return migrate_pending_reconnect(tx);
         }
         (6, 3) => {
             read_mode(tx)?;
@@ -229,6 +238,15 @@ fn migrate_pause(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         "ALTER TABLE client_connections ADD COLUMN paused INTEGER NOT NULL DEFAULT 0
         CHECK (paused IN (0,1) AND (paused=0 OR (kind='generic' AND disabled_at IS NULL)));
         PRAGMA user_version=7;",
+    )?;
+    migrate_pending_reconnect(tx)
+}
+
+fn migrate_pending_reconnect(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "ALTER TABLE pending_client_migrations ADD COLUMN expected_revision INTEGER
+        CHECK(expected_revision IS NULL OR expected_revision >= 1);
+        PRAGMA user_version=8;",
     )
 }
 
@@ -815,7 +833,7 @@ impl Ledger {
 
     pub fn pending_client_migrations(&self) -> rusqlite::Result<Vec<PendingClientMigration>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id,kind,name,credential_hash FROM pending_client_migrations ORDER BY kind",
+            "SELECT id,kind,name,credential_hash,expected_revision FROM pending_client_migrations ORDER BY kind",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(PendingClientMigration {
@@ -823,6 +841,7 @@ impl Ledger {
                 kind: r.get(1)?,
                 name: r.get(2)?,
                 secret_hash: r.get(3)?,
+                expected_revision: r.get(4)?,
             })
         })?;
         rows.collect()
@@ -838,7 +857,18 @@ impl Ledger {
         new_hash: &str,
         expected_pending_hash: Option<&str>,
     ) -> Result<(), ClientConnectionError> {
-        self.reserve_agent(id, kind, name, new_hash, expected_pending_hash, true)
+        self.reserve_agent(
+            &PendingClientMigration {
+                id: id.into(),
+                kind: kind.into(),
+                name: name.into(),
+                secret_hash: new_hash.into(),
+                expected_revision: None,
+            },
+            expected_pending_hash,
+            true,
+            0,
+        )
     }
 
     /// A fresh install always writes a registered key, even in strict mode.
@@ -847,25 +877,17 @@ impl Ledger {
         &mut self,
         grant: &PendingClientMigration,
         expected_pending_hash: Option<&str>,
+        now: i64,
     ) -> Result<(), ClientConnectionError> {
-        self.reserve_agent(
-            &grant.id,
-            &grant.kind,
-            &grant.name,
-            &grant.secret_hash,
-            expected_pending_hash,
-            false,
-        )
+        self.reserve_agent(grant, expected_pending_hash, false, now)
     }
 
     fn reserve_agent(
         &mut self,
-        id: &str,
-        kind: &str,
-        name: &str,
-        new_hash: &str,
+        grant: &PendingClientMigration,
         expected_pending_hash: Option<&str>,
         legacy: bool,
+        now: i64,
     ) -> Result<(), ClientConnectionError> {
         let tx = self
             .conn
@@ -873,10 +895,28 @@ impl Ledger {
         if read_mode(&tx)? != "compat" && legacy {
             return Err(ClientConnectionError::Conflict);
         }
+        let PendingClientMigration {
+            id,
+            kind,
+            name,
+            secret_hash: new_hash,
+            expected_revision,
+        } = grant;
+        if let Some(revision) = expected_revision {
+            let current = get_connection(&tx, id)?;
+            if current.kind != *kind
+                || current.revision != *revision
+                || !current.active_at(now)
+                || current.archived
+            {
+                return Err(ClientConnectionError::Conflict);
+            }
+        }
         let collides: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM client_connections
-                            WHERE id=?1 OR kind=?2 OR credential_hash=?3)",
-            params![id, kind, new_hash],
+                WHERE credential_hash=?3 OR ((id=?1 OR kind=?2)
+                  AND NOT (id=?1 AND kind=?2 AND ?4 IS NOT NULL)))",
+            params![id, kind, new_hash, expected_revision],
             |r| r.get(0),
         )?;
         if collides {
@@ -885,16 +925,16 @@ impl Ledger {
         match expected_pending_hash {
             None => {
                 tx.execute(
-                    "INSERT INTO pending_client_migrations(id,kind,name,credential_hash)
-                       VALUES(?1,?2,?3,?4)",
-                    params![id, kind, name, new_hash],
+                    "INSERT INTO pending_client_migrations(id,kind,name,credential_hash,expected_revision)
+                       VALUES(?1,?2,?3,?4,?5)",
+                    params![id, kind, name, new_hash, expected_revision],
                 )?;
             }
             Some(expected) => {
                 let updated = tx.execute(
                     "UPDATE pending_client_migrations SET credential_hash=?4
-                       WHERE id=?1 AND kind=?2 AND credential_hash=?3",
-                    params![id, kind, expected, new_hash],
+                       WHERE id=?1 AND kind=?2 AND credential_hash=?3 AND expected_revision IS ?5",
+                    params![id, kind, expected, new_hash, expected_revision],
                 )?;
                 if updated != 1 {
                     return Err(ClientConnectionError::Conflict);
@@ -919,7 +959,7 @@ impl Ledger {
         if read_mode(&tx)? != "compat" {
             return Err(ClientConnectionError::Conflict);
         }
-        Self::publish_agent(tx, id, expected_hash, now)
+        Self::publish_agent(tx, id, expected_hash, now, false)
     }
 
     pub fn finish_agent_install(
@@ -932,7 +972,7 @@ impl Ledger {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         read_mode(&tx)?;
-        Self::publish_agent(tx, id, expected_hash, now)
+        Self::publish_agent(tx, id, expected_hash, now, true)
     }
 
     fn publish_agent(
@@ -940,14 +980,44 @@ impl Ledger {
         id: &str,
         expected_hash: &str,
         now: i64,
+        allow_reconnect: bool,
     ) -> Result<ClientConnection, ClientConnectionError> {
-        let inserted = tx.execute(
-            "INSERT INTO client_connections(id,kind,name,revision,created_at,credential_hash)
-                SELECT id,kind,name,1,?3,credential_hash FROM pending_client_migrations
-                WHERE id=?1 AND credential_hash=?2",
-            params![id, expected_hash, now],
-        )?;
-        if inserted != 1 {
+        let (kind, revision): (String, Option<i64>) = tx
+            .query_row(
+                "SELECT kind,expected_revision FROM pending_client_migrations
+                 WHERE id=?1 AND credential_hash=?2",
+                params![id, expected_hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(ClientConnectionError::Conflict)?;
+        let changed = if let Some(revision) = revision {
+            if !allow_reconnect {
+                return Err(ClientConnectionError::Conflict);
+            }
+            let current = get_connection(&tx, id)?;
+            if current.kind != kind
+                || current.revision != revision
+                || !current.active_at(now)
+                || current.archived
+            {
+                return Err(ClientConnectionError::Conflict);
+            }
+            tx.execute(
+                "UPDATE client_connections SET credential_hash=?4,revision=revision+1,rotated_at=?5
+                 WHERE id=?1 AND kind=?2 AND revision=?3 AND disabled_at IS NULL
+                   AND paused=0 AND archived=0 AND (expires_at IS NULL OR expires_at>?5)",
+                params![id, kind, revision, expected_hash, now],
+            )?
+        } else {
+            tx.execute(
+                "INSERT INTO client_connections(id,kind,name,revision,created_at,credential_hash)
+                    SELECT id,kind,name,1,?3,credential_hash FROM pending_client_migrations
+                    WHERE id=?1 AND credential_hash=?2 AND expected_revision IS NULL",
+                params![id, expected_hash, now],
+            )?
+        };
+        if changed != 1 {
             return Err(ClientConnectionError::Conflict);
         }
         tx.execute("DELETE FROM pending_client_migrations WHERE id=?1", [id])?;
@@ -1080,11 +1150,12 @@ mod tests {
                 kind: "codex".into(),
                 name: "Codex".into(),
                 secret_hash: "a".repeat(64),
+                expected_revision: None,
             };
             assert!(db
                 .stage_client_migration("first", "codex", "Codex", &grant.secret_hash, None)
                 .is_err());
-            db.stage_agent_install(&grant, None).unwrap();
+            db.stage_agent_install(&grant, None, 9).unwrap();
             drop(db);
             let mut db = Ledger::open_personal(path).unwrap();
             assert!(db
@@ -1101,7 +1172,266 @@ mod tests {
             assert_eq!(connection.kind, "codex");
             assert_eq!(db.client_mode().unwrap(), "registered");
             assert!(db.pending_client_migrations().unwrap().is_empty());
-            assert!(db.stage_agent_install(&grant, None).is_err());
+            assert!(db.stage_agent_install(&grant, None, 11).is_err());
+        });
+    }
+
+    fn installed_codex(db: &mut Ledger) -> ClientConnection {
+        let grant = PendingClientMigration {
+            id: "tool".into(),
+            kind: "codex".into(),
+            name: "Codex".into(),
+            secret_hash: "a".repeat(64),
+            expected_revision: None,
+        };
+        db.stage_agent_install(&grant, None, 1).unwrap();
+        db.finish_agent_install(&grant.id, &grant.secret_hash, 1)
+            .unwrap()
+    }
+
+    fn reconnect_grant(connection: &ClientConnection) -> PendingClientMigration {
+        PendingClientMigration {
+            id: connection.id.clone(),
+            kind: connection.kind.clone(),
+            name: connection.name.clone(),
+            secret_hash: "b".repeat(64),
+            expected_revision: Some(connection.revision),
+        }
+    }
+
+    #[test]
+    fn reconnect_reservation_survives_reopen_and_keeps_identity_scope_and_usage() {
+        with_database(|path| {
+            let mut db = Ledger::open_personal(path).unwrap();
+            let initial = installed_codex(&mut db);
+            let before = db
+                .set_client_cost_scope(&initial.id, initial.revision, true)
+                .unwrap();
+            let policy = Policy {
+                daily_calls: Some(12),
+                ..Default::default()
+            };
+            db.conn
+                .execute(
+                    "INSERT INTO client_budget_config VALUES('tool',3,?1)",
+                    [serde_json::to_string(&policy).unwrap()],
+                )
+                .unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO client_budget_daily VALUES('tool',0,2,32,0,0,0,2)",
+                    [],
+                )
+                .unwrap();
+            let grant = reconnect_grant(&before);
+            db.stage_agent_install(&grant, None, 3).unwrap();
+            assert_eq!(
+                db.client_records().unwrap()[0].secret_hash,
+                Some("a".repeat(64))
+            );
+            drop(db);
+
+            let mut db = Ledger::open_personal(path).unwrap();
+            let pending = db.pending_client_migrations().unwrap().pop().unwrap();
+            assert_eq!(pending.id, before.id);
+            assert_eq!(pending.expected_revision, Some(before.revision));
+            let restored = db
+                .finish_agent_install(&grant.id, &grant.secret_hash, 5)
+                .unwrap();
+            let mut expected = before;
+            expected.revision += 1;
+            expected.rotated_at = Some(5);
+            assert_eq!(restored, expected);
+            assert!(db.pending_client_migrations().unwrap().is_empty());
+            assert!(matches!(
+                db.finish_agent_install(&grant.id, &grant.secret_hash, 6),
+                Err(ClientConnectionError::Conflict)
+            ));
+            let budget = db.client_budget(&grant.id, 6).unwrap();
+            assert_eq!(budget.policy, policy);
+            assert_eq!(
+                (budget.revision, budget.day.calls, budget.day.tokens),
+                (3, 2, 32)
+            );
+            drop(db);
+
+            let db = Ledger::open_personal(path).unwrap();
+            let records = db.client_records().unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].connection, expected);
+            assert_eq!(
+                records[0].secret_hash.as_deref(),
+                Some(grant.secret_hash.as_str())
+            );
+            assert!(db.pending_client_migrations().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn reconnect_publish_and_pending_deletion_are_one_commit() {
+        let mut db = Ledger::open(":memory:").unwrap();
+        let initial = installed_codex(&mut db);
+        let grant = reconnect_grant(&initial);
+        db.stage_agent_install(&grant, None, 2).unwrap();
+        assert!(matches!(
+            db.finish_client_migration(&grant.id, &grant.secret_hash, 3),
+            Err(ClientConnectionError::Conflict)
+        ));
+        db.conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_pending_delete BEFORE DELETE ON pending_client_migrations
+             BEGIN SELECT RAISE(ABORT,'simulated commit failure'); END;",
+        ).unwrap();
+        assert!(db
+            .finish_agent_install(&grant.id, &grant.secret_hash, 3)
+            .is_err());
+        let record = db.client_records().unwrap().pop().unwrap();
+        assert_eq!(record.connection, initial);
+        assert_eq!(record.secret_hash, Some("a".repeat(64)));
+        assert_eq!(db.pending_client_migrations().unwrap().len(), 1);
+        db.conn
+            .execute_batch("DROP TRIGGER reject_pending_delete")
+            .unwrap();
+        assert!(db
+            .finish_agent_install(&grant.id, &grant.secret_hash, 4)
+            .is_ok());
+        assert_eq!(db.client_records().unwrap().len(), 1);
+        assert!(db.pending_client_migrations().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reconnect_does_not_consume_changed_or_revoked_authorization() {
+        for change in ["scope", "disabled", "archived"] {
+            let mut db = Ledger::open_personal(":memory:").unwrap();
+            let initial = installed_codex(&mut db);
+            let grant = reconnect_grant(&initial);
+            db.stage_agent_install(&grant, None, 2).unwrap();
+            let changed = match change {
+                "scope" => db.set_client_cost_scope(&initial.id, initial.revision, true),
+                "disabled" => db.mutate_client(&initial.id, initial.revision, None, 3),
+                _ => db.archive_client(&initial.id, initial.revision, true),
+            }
+            .unwrap();
+            assert!(matches!(
+                db.finish_agent_install(&grant.id, &grant.secret_hash, 4),
+                Err(ClientConnectionError::Conflict)
+            ));
+            let fresh = reconnect_grant(&changed);
+            assert!(matches!(
+                db.stage_agent_install(&fresh, Some(&grant.secret_hash), 4),
+                Err(ClientConnectionError::Conflict)
+            ));
+            assert_eq!(db.client_records().unwrap()[0].connection, changed);
+            assert_eq!(
+                db.pending_client_migrations().unwrap()[0].expected_revision,
+                Some(initial.revision)
+            );
+            if change != "scope" {
+                db.discard_client_migration(&grant.id, &grant.secret_hash)
+                    .unwrap();
+                assert!(matches!(
+                    db.stage_agent_install(&fresh, None, 5),
+                    Err(ClientConnectionError::Conflict)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn reconnect_reservation_requires_exact_kind_revision_and_unclaimed_verifier() {
+        let mut db = Ledger::open_personal(":memory:").unwrap();
+        let initial = installed_codex(&mut db);
+        let mut grant = reconnect_grant(&initial);
+        grant.kind = "gemini".into();
+        assert!(matches!(
+            db.stage_agent_install(&grant, None, 2),
+            Err(ClientConnectionError::Conflict)
+        ));
+        grant.kind = initial.kind.clone();
+        grant.expected_revision = Some(initial.revision + 1);
+        assert!(matches!(
+            db.stage_agent_install(&grant, None, 2),
+            Err(ClientConnectionError::Conflict)
+        ));
+        grant.expected_revision = Some(initial.revision);
+        grant.secret_hash = "a".repeat(64);
+        assert!(matches!(
+            db.stage_agent_install(&grant, None, 2),
+            Err(ClientConnectionError::Conflict)
+        ));
+        grant.secret_hash = "b".repeat(64);
+        db.create_client("manual", "Manual", &grant.secret_hash, 2)
+            .unwrap();
+        assert!(matches!(
+            db.stage_agent_install(&grant, None, 2),
+            Err(ClientConnectionError::Conflict)
+        ));
+        grant.secret_hash = "c".repeat(64);
+        let other = PendingClientMigration {
+            id: "other".into(),
+            kind: "gemini".into(),
+            name: "Gemini".into(),
+            secret_hash: grant.secret_hash.clone(),
+            expected_revision: None,
+        };
+        db.stage_agent_install(&other, None, 2).unwrap();
+        assert!(matches!(
+            db.stage_agent_install(&grant, None, 2),
+            Err(ClientConnectionError::Conflict)
+        ));
+        grant.secret_hash = "d".repeat(64);
+        db.stage_agent_install(&grant, None, 2).unwrap();
+        let previous = grant.secret_hash.clone();
+        grant.secret_hash = "e".repeat(64);
+        assert!(matches!(
+            db.stage_agent_install(&grant, Some(&"f".repeat(64)), 2),
+            Err(ClientConnectionError::Conflict)
+        ));
+        db.stage_agent_install(&grant, Some(&previous), 2).unwrap();
+        assert!(matches!(
+            db.finish_agent_install(&grant.id, &previous, 3),
+            Err(ClientConnectionError::Conflict)
+        ));
+        db.finish_agent_install(&grant.id, &grant.secret_hash, 3)
+            .unwrap();
+    }
+
+    #[test]
+    fn version_seven_keeps_pending_installs_and_rejects_future_or_incomplete_schema() {
+        with_database(|path| {
+            let mut db = Ledger::open_personal(path).unwrap();
+            let grant = PendingClientMigration {
+                id: "old-pending".into(),
+                kind: "codex".into(),
+                name: "Codex".into(),
+                secret_hash: "a".repeat(64),
+                expected_revision: None,
+            };
+            db.stage_agent_install(&grant, None, 1).unwrap();
+            db.conn.execute_batch(
+                "ALTER TABLE pending_client_migrations DROP COLUMN expected_revision; PRAGMA user_version=7;",
+            ).unwrap();
+            drop(db);
+            let mut db = Ledger::open_personal(path).unwrap();
+            assert_eq!(
+                db.conn
+                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                8
+            );
+            let pending = db.pending_client_migrations().unwrap().pop().unwrap();
+            assert_eq!(pending.expected_revision, None);
+            assert_eq!(pending.secret_hash, grant.secret_hash);
+            db.finish_agent_install(&pending.id, &pending.secret_hash, 2)
+                .unwrap();
+            db.conn.pragma_update(None, "user_version", 9).unwrap();
+            drop(db);
+            assert!(Ledger::open_personal(path).is_err());
+            let corrupt = Connection::open(path).unwrap();
+            corrupt.execute_batch(
+                "PRAGMA user_version=8; ALTER TABLE pending_client_migrations DROP COLUMN expected_revision;",
+            ).unwrap();
+            drop(corrupt);
+            assert!(Ledger::open_personal(path).is_err());
         });
     }
 
@@ -1278,7 +1608,8 @@ mod tests {
                 .unwrap();
             db.conn
                 .execute_batch(
-                    "ALTER TABLE client_connections DROP COLUMN paused;
+                    "ALTER TABLE pending_client_migrations DROP COLUMN expected_revision;
+                     ALTER TABLE client_connections DROP COLUMN paused;
                      ALTER TABLE client_connections DROP COLUMN expires_at; PRAGMA user_version=5;",
                 )
                 .unwrap();
@@ -1409,7 +1740,8 @@ mod tests {
                 .unwrap();
             db.conn
                 .execute_batch(
-                    "ALTER TABLE client_connections DROP COLUMN paused; PRAGMA user_version=6;",
+                    "ALTER TABLE pending_client_migrations DROP COLUMN expected_revision;
+                     ALTER TABLE client_connections DROP COLUMN paused; PRAGMA user_version=6;",
                 )
                 .unwrap();
             drop(db);
@@ -1480,7 +1812,7 @@ mod tests {
                 db.conn
                     .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                     .unwrap(),
-                7
+                8
             );
             let row = db.client_records().unwrap().pop().unwrap();
             assert_eq!(row.secret_hash, Some(hash));

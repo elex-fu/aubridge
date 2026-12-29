@@ -46,7 +46,7 @@ pub fn client_auth_requirements(data_dir: &Path) -> rusqlite::Result<ClientAuthR
             Err(rusqlite::Error::InvalidQuery)
         };
     }
-    if tables != 2 || !(0..=7).contains(&version) {
+    if tables != 2 || !(0..=8).contains(&version) {
         return Err(rusqlite::Error::InvalidQuery);
     }
     let registered = match conn

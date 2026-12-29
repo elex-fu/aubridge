@@ -5,6 +5,11 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+mod activity;
+mod sessions;
+pub use activity::AnalyticsActivity;
+pub use sessions::{AnalyticsSession, AnalyticsSessionFilter, AnalyticsSessionPage};
+
 pub struct AnalyticsContext<'a> {
     pub now: u64,
     pub retention_since: u64,
@@ -188,6 +193,8 @@ pub struct AnalyticsReport {
     pub days: Vec<Day>,
     pub groups: Groups,
     pub applications: Vec<AppReceipts>,
+    /// Request-side facts, independently counted from usage records.
+    pub activity: AnalyticsActivity,
     pub comparison: Option<Comparison>,
 }
 
@@ -494,6 +501,7 @@ impl Ledger {
         for app in &mut applications {
             app.failure_reasons = Some(reasons.remove(&app.id).unwrap_or_default());
         }
+        let activity = self.activity_window(&window)?;
         transaction.commit()?;
         Ok(AnalyticsReport {
             pending_settlement: context
@@ -501,6 +509,7 @@ impl Ledger {
                 .iter()
                 .any(|at| (window.start_ts..window.end_ts).contains(at)),
             applications,
+            activity,
             window,
             summary,
             days,
